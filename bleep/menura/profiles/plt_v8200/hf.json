@@ -1,0 +1,10 @@
+{
+  "name": "plt-v8200",
+  "role": "hf",
+  "source": "AT-captured live 2026-10-11: PLT V8200 (fw 5.52) connected as HF to BLEEP's HFP-AG and sent AT+BRSF=793 (0x319). Replaces the earlier profile-derived guess.",
+  "hf_features": ["ecnr", "voice_recognition", "remote_volume", "hf_indicators", "esco_s4"],
+  "hf_features_mask": 793,
+  "codecs": ["cvsd"],
+  "captured": true,
+  "note": "HF persona for present-as-a-headset: drives the AT+BRSF HF mask + AT+BAC codecs BLEEP advertises to an AG when probing/emulating with --personality plt_v8200. Mask 0x319 = ECNR + Voice-Recognition + Remote-Volume + HF-Indicators + eSCO-S4. Codec Negotiation bit (7) is NOT set and the headset sent no AT+BAC, so it is CVSD narrowband only — no mSBC/WBS (the prior guess of msbc/codec_neg was wrong). Also observed: AT+NREC=0, AT+VGS=11/AT+VGM=15, AT+BIA=1,1,0,0,0,0,1,0, AT+XAPL (Apple), AT+XEVENT (Plantronics user-agent)."
+}

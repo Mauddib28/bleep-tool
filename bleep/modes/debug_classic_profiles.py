@@ -344,16 +344,16 @@ def cmd_cspp(args: List[str], state: DebugState) -> None:
         if not info.get("registered"):
             print("[*] SPP profile not registered")
         else:
-            print(f"  Registered : True")
+            print("  Registered : True")
             print(f"  UUID       : {info.get('uuid', '?')}")
             print(f"  Name       : {info.get('name', '?')}")
             print(f"  Role       : {info.get('role', '?')}")
             print(f"  Channel    : {info.get('channel') or 'auto'}")
             print(f"  Path       : {info.get('profile_path', '?')}")
             if state.rfcomm_sock:
-                print(f"  Data socket: open (csend/crecv ready)")
+                print("  Data socket: open (csend/crecv ready)")
             else:
-                print(f"  Data socket: not connected yet")
+                print("  Data socket: not connected yet")
 
     else:
         print(f"[-] Unknown SPP sub-command: {subcmd}")

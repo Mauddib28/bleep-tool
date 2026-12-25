@@ -15,7 +15,10 @@ from __future__ import annotations
 import argparse
 import json
 import sys
-from typing import Optional
+from typing import Optional, TYPE_CHECKING
+
+if TYPE_CHECKING:  # annotation-only; avoids importing the audio stack at module load
+    from bleep.ble_ops.audio.audio_tools import AudioToolsHelper  # noqa: F401
 
 from bleep.core.log import print_and_log, LOG__DEBUG, LOG__GENERAL, LOG__USER
 

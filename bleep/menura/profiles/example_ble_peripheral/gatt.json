@@ -1,0 +1,13 @@
+{
+  "services": [
+    {
+      "uuid": "12345678-1234-5678-1234-56789abcdef0",
+      "primary": true,
+      "characteristics": [
+        {"uuid": "12345678-1234-5678-1234-56789abcdef1", "flags": ["read"], "value_hex": "48656c6c6f"},
+        {"uuid": "12345678-1234-5678-1234-56789abcdef2", "flags": ["write"]},
+        {"uuid": "12345678-1234-5678-1234-56789abcdef3", "flags": ["notify"]}
+      ]
+    }
+  ]
+}

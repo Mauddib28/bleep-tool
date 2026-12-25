@@ -6,14 +6,15 @@ bus).
 
 Reference docs
 --------------
-* ``workDir/BlueZDocs/org.bluez.Network.rst``
-* ``workDir/BlueZDocs/org.bluez.NetworkServer.rst``
-* ``workDir/BlueZScripts/test-network``
-* ``workDir/BlueZScripts/test-nap``
+* ``BlueZDocs/org.bluez.Network.rst``
+* ``BlueZDocs/org.bluez.NetworkServer.rst``
+* ``BlueZScripts/test-network``
+* ``BlueZScripts/test-nap``
 """
 
 from __future__ import annotations
 
+import os
 import time
 from typing import Any, Dict, List, Optional
 
@@ -31,11 +32,12 @@ from bleep.bt_ref.constants import (
     PAN_GN_UUID,
 )
 from bleep.bt_ref.utils import device_address_to_path
-from bleep.core.log import print_and_log, LOG__DEBUG
+from bleep.core.log import print_and_log, LOG__DEBUG, LOG__GENERAL
 from bleep.core.errors import (
     map_dbus_error,
     ConnectionError as _ConnectionError,
     InvalidArgumentError as _InvalidArgumentError,
+    NotSupportedError as _NotSupportedError,
 )
 
 # Canonical short-name → full 128-bit UUID mapping for the three PAN roles.
@@ -83,6 +85,58 @@ def normalize_pan_role(role: str) -> str:
 def pan_role_uuid(role: str) -> str:
     """Return the full 128-bit UUID for a PAN role (short name or UUID)."""
     return _ROLE_UUIDS[normalize_pan_role(role)]
+
+
+# ---------------------------------------------------------------------------
+# Kernel netdev reporting (E4) — the BNEP link BlueZ sets up surfaces as a
+# ``bnepX`` Linux netdev. ``Network1.Interface`` names it, but the operational
+# state (up/down, bridge enslavement, MTU) lives in sysfs. This is a read-only
+# snapshot of ``/sys/class/net/<iface>`` — it NEVER mutates host networking.
+# Ref: Linux ``Documentation/ABI/testing/sysfs-class-net`` (operstate, carrier,
+# mtu, address, master symlink); BlueZ ``profiles/network/connection.c`` (netdev).
+# ---------------------------------------------------------------------------
+
+def _sysfs_read(base: str, name: str) -> Optional[str]:
+    """Read one sysfs attribute, returning None on any error (e.g. a down iface
+    whose ``carrier`` read returns EINVAL)."""
+    try:
+        with open(os.path.join(base, name), encoding="utf-8") as fh:
+            return fh.read().strip()
+    except OSError:
+        return None
+
+
+def describe_netdev(iface: Optional[str]) -> Optional[Dict[str, Any]]:
+    """Return a read-only snapshot of the kernel netdev *iface*, or None.
+
+    None when *iface* is falsy (no interface to describe). When *iface* is set
+    but absent from sysfs, returns ``{"exists": False}`` (BlueZ reported an
+    interface the kernel no longer has — e.g. the BNEP link dropped). Otherwise
+    reports ``exists``/``operstate``/``carrier``/``mtu``/``mac``/``master``
+    (the bridge it is enslaved to, if any). Purely informational; never mutates.
+    """
+    if not iface:
+        return None
+    base = f"/sys/class/net/{iface}"
+    if not os.path.isdir(base):
+        return {"exists": False}
+    mtu_raw = _sysfs_read(base, "mtu")
+    carrier_raw = _sysfs_read(base, "carrier")
+    master = None
+    master_link = os.path.join(base, "master")
+    if os.path.islink(master_link):
+        try:
+            master = os.path.basename(os.readlink(master_link))
+        except OSError:
+            master = None
+    return {
+        "exists": True,
+        "operstate": _sysfs_read(base, "operstate"),
+        "carrier": {"0": False, "1": True}.get(carrier_raw),
+        "mtu": int(mtu_raw) if mtu_raw and mtu_raw.isdigit() else None,
+        "mac": _sysfs_read(base, "address"),
+        "master": master,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -147,6 +201,21 @@ class NetworkClient:
         try:
             iface_name = str(self._net.Connect(role))
         except dbus.exceptions.DBusException as exc:
+            err_name = exc.get_dbus_name() or ""
+            if err_name in ("org.freedesktop.DBus.Error.UnknownMethod",
+                            "org.freedesktop.DBus.Error.UnknownInterface"):
+                # BlueZ instantiates org.bluez.Network1 on a device object ONLY when
+                # the peer advertises a PAN role (NAP/GN/PANU) in SDP. UnknownMethod /
+                # UnknownInterface here means there is no Network1 interface at all —
+                # the device advertises no reachable PAN role (or a decoy PAN UUID with
+                # no service behind it, as on the lab honeypot). Surface an actionable
+                # NotSupportedError (not a raw D-Bus UnknownMethod) so pan.connect()'s
+                # profile fallback engages and the operator gets a clear reason.
+                msg = (f"org.bluez.Network1.Connect on {self.mac}: no Network1 "
+                       f"interface — the device advertises no reachable PAN role "
+                       f"(NAP/GN/PANU) in SDP (UnknownMethod)")
+                print_and_log(f"[PAN] {msg}", LOG__GENERAL)
+                raise _NotSupportedError(msg) from exc
             raise map_dbus_error(exc) from exc
 
         if verify and not self._verify_connected(verify_timeout):

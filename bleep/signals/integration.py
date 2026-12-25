@@ -137,20 +137,17 @@ def integrate_with_bluez_signals(signals_instance: Optional[system_dbus__bluez_s
 
 
 def patch_signal_capture_class() -> None:
-    """Patch the SignalCapture class to automatically route captures.
-    
-    This function monkey patches the SignalCapture.__init__ method to automatically
-    route new signal captures through the signal capture system.
+    """DEPRECATED no-op shim (SIG-1 / D-SIG-1).
+
+    SignalCapture now auto-routes through its own ``__post_init__``
+    (``bleep.dbuslayer.signals``) instead of this import-time monkey-patch of
+    ``__init__``. This shim is retained so legacy callers don't break; it simply
+    (re-)enables the in-class auto-routing. Do not re-introduce ``__init__`` patching —
+    it would double-route every capture.
     """
-    original_init = SignalCapture.__init__
-    
-    def _patched_init(self, *args, **kwargs):
-        # Call the original __init__
-        original_init(self, *args, **kwargs)
-        
-        # Process the signal capture
-        process_signal_capture(self)
-    
-    # Apply the monkey patch
-    SignalCapture.__init__ = _patched_init
+    try:
+        from bleep.dbuslayer.signals import set_signal_autoroute
+        set_signal_autoroute(True)
+    except Exception:  # noqa: BLE001
+        pass
 

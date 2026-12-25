@@ -165,11 +165,12 @@ def call_method_with_timeout(
     method_name: str,
     args: Tuple = (),
     timeout: float = DEFAULT_TIMEOUTS["default"],
-    device_address: Optional[str] = None
+    device_address: Optional[str] = None,
+    quiet: bool = False
 ) -> Any:
     """
     Call a D-Bus method with timeout enforcement.
-    
+
     Parameters
     ----------
     proxy : dbus.proxies.Interface
@@ -182,7 +183,11 @@ def call_method_with_timeout(
         Timeout in seconds
     device_address : Optional[str]
         MAC address of the device for error reporting and recovery
-    
+    quiet : bool
+        R-7: when True, log a timeout at ``LOG__DEBUG`` instead of ``LOG__GENERAL``.
+        For best-effort/advisory callers (e.g. the deep endpoint-contention probe)
+        whose timeout is expected non-fatal diagnostic noise, not a user-facing error.
+
     Returns
     -------
     Any
@@ -226,22 +231,34 @@ def call_method_with_timeout(
         
         GLib.idle_add(run_sync)
     
-    # Set up timeout
-    timeout_id = GLib.timeout_add_seconds(int(timeout), lambda: loop.quit())
-    
+    # Set up timeout. The callback is one-shot (returns False), so GLib removes the
+    # source itself the moment it fires — removing it again below would raise a
+    # GLib-CRITICAL "Source ID N was not found" (R-7). Track whether it fired and
+    # only remove the source when the method completed first. Mirrors the proven
+    # guard in bleep/dbuslayer/_dbus_wait.py.
+    timed_out = {"fired": False}
+
+    def _on_timeout() -> bool:
+        timed_out["fired"] = True
+        loop.quit()
+        return False
+
+    timeout_id = GLib.timeout_add_seconds(int(timeout), _on_timeout)
+
     # Run loop until completion or timeout
     loop.run()
-    
-    # Clean up timeout source
-    GLib.source_remove(timeout_id)
-    
+
+    # Clean up timeout source only if it is still pending (never fired)
+    if not timed_out["fired"]:
+        GLib.source_remove(timeout_id)
+
     # Handle result
     if not result["completed"]:
         # Operation timed out
         print_and_log(
             f"[-] D-Bus method {method_name} timed out after {timeout}s"
             + (f" on device {device_address}" if device_address else ""),
-            LOG__GENERAL
+            LOG__DEBUG if quiet else LOG__GENERAL
         )
         
         # Check if this might be a controller stall (NoReply)

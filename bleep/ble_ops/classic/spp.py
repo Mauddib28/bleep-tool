@@ -23,6 +23,8 @@ def register(
     name: str = "BLEEP SPP",
     role: str = "server",
     require_auth: bool = True,
+    uuid: Optional[str] = None,
+    features: Optional[int] = None,
     on_connect: Optional[Callable] = None,
     on_disconnect: Optional[Callable] = None,
 ) -> None:
@@ -31,17 +33,26 @@ def register(
     *on_connect(device_path, sock, fd_properties)* is called when a
     remote device connects.  The *sock* is a ready-to-use Python socket
     for bidirectional data exchange.
+
+    *uuid* selects the advertised service UUID (defaults to SPP ``0x1101``);
+    override it to present a phone-like personality (e.g. HFP-AG ``0x111F``).
+    *features* sets the Profile1 ``Features`` option (HFP/HSP SDP SupportedFeatures
+    bitmap) so BlueZ builds a correct HFP-AG service record.
     """
+    from bleep.bt_ref.constants import SPP_UUID
+
     global _manager
     if _manager is not None and _manager.registered:
         raise OperationInProgressError("SPP profile registration")
 
     print_and_log(f"[SPP] Registering profile (role={role}, channel={channel or 'auto'})", LOG__GENERAL)
     _manager = SppManager(
+        uuid=uuid or SPP_UUID,
         channel=channel,
         name=name,
         role=role,
         require_auth=require_auth,
+        features=features,
         on_connect=on_connect,
         on_disconnect=on_disconnect,
     )

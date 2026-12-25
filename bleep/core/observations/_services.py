@@ -75,6 +75,18 @@ def upsert_services(mac: str, svc_list: List[Dict[str, Any]]) -> Dict[str, int]:
                     sid = row["id"]  # type: ignore[index]
             if sid:
                 ids[original_uuid] = sid
+    # W-ID6: a fresh GATT enumeration is the strongest fingerprint input — once
+    # the services are written, (re)compute and persist the device's durable
+    # UUID-set hashes + W-ID3 product hint. Best-effort: never block or fail a
+    # service write on fingerprinting, and it touches only the three additive
+    # devices columns (no last_seen / device_type change).
+    if svc_list:
+        try:
+            from bleep.ble_ops.le.fingerprint import persist_identity_fingerprint
+
+            persist_identity_fingerprint(mac)
+        except Exception:  # noqa: BLE001 — enrichment must never break persistence
+            pass
     return ids
 
 
@@ -415,7 +427,9 @@ def get_sdp_timeline(
     with _db_cursor() as cur:
         try:
             rows = cur.execute(sql, params).fetchall()
-        except Exception:  # noqa: BLE001 - tolerate very old schemas
+        except Exception as exc:  # noqa: BLE001 - tolerate very old schemas
+            # T-DBUS-1: an empty result from a query error must not read as "no SDP timeline".
+            print_and_log(f"[observations] get_sdp_timeline query failed ({exc})", LOG__DEBUG)
             return []
         for row in rows:
             out.append({
@@ -433,6 +447,45 @@ def get_sdp_timeline(
                 "supported_features": row["supported_features"],
                 "source": row["source"],
                 "ts": row["ts"],
+            })
+    if limit is not None:
+        out = out[:limit]
+    return out
+
+
+def get_sdp_timeline_devices(limit: int | None = None) -> list[dict]:
+    """Return devices that have at least one *SDP change* (a logical service with >1
+    retained snapshot), for the no-MAC ``db timeline --sdp`` overview. Read-only.
+
+    Each entry: ``{mac, snapshots, services, changed_services, first_ts, last_ts}``,
+    ordered by most changed services then most-recent activity. A "logical service" is a
+    distinct ``(uuid, channel)`` within a device; a service with >1 snapshot has changed
+    over time (see :func:`upsert_sdp_record`, which only appends on a genuine content change).
+    """
+    sql = (
+        "SELECT mac, SUM(cnt) AS snapshots, COUNT(*) AS services, "
+        "SUM(CASE WHEN cnt > 1 THEN 1 ELSE 0 END) AS changed_services, "
+        "MIN(first_ts) AS first_ts, MAX(last_ts) AS last_ts FROM ("
+        "  SELECT mac, uuid, channel, COUNT(*) AS cnt, MIN(ts) AS first_ts, MAX(ts) AS last_ts"
+        "  FROM sdp_records GROUP BY mac, uuid, channel"
+        ") GROUP BY mac HAVING changed_services > 0 "
+        "ORDER BY changed_services DESC, last_ts DESC"
+    )
+    out: list[dict] = []
+    with _db_cursor() as cur:
+        try:
+            rows = cur.execute(sql).fetchall()
+        except Exception as exc:  # noqa: BLE001 - tolerate very old schemas
+            print_and_log(f"[observations] get_sdp_timeline_devices query failed ({exc})", LOG__DEBUG)
+            return []
+        for row in rows:
+            out.append({
+                "mac": row["mac"],
+                "snapshots": row["snapshots"],
+                "services": row["services"],
+                "changed_services": row["changed_services"],
+                "first_ts": row["first_ts"],
+                "last_ts": row["last_ts"],
             })
     if limit is not None:
         out = out[:limit]
@@ -475,3 +528,83 @@ def upsert_pbap_metadata(mac: str, repo: str, entries: int, vcf_hash: str):
             """,
             (mac, repo, entries, vcf_hash, utc_now_iso()),
         )
+
+
+# ---------------------------------------------------------------------------
+# HFP/HSP AT-command surface (schema v21)
+# ---------------------------------------------------------------------------
+def store_hfp_observation(report: Any, adapter: str | None = None) -> None:
+    """Persist an HFP-AG probe result (:class:`HfpAgReport` or a plain dict).
+
+    Stores the AT-command fingerprint — BRSF features, SLC layout (CIND/CHLD/
+    codecs), identity (CGMI/CGMM/CGMR/CGSN as disclosed), network/SIM state,
+    findings and the raw transcript — so a device's AT surface is tracked over
+    time and comparable across devices. Best-effort: logs and returns on error.
+    """
+    import json
+
+    def _get(obj, key, default=None):
+        if isinstance(obj, dict):
+            return obj.get(key, default)
+        return getattr(obj, key, default)
+
+    try:
+        mac = _normalize_mac(_get(report, "mac"))
+        if mac is None:
+            return
+        slc = _get(report, "slc", {}) or {}
+        brsf = None
+        if isinstance(slc, dict):
+            brsf = slc.get("brsf") or slc.get("ag_features") or slc.get("brsf_value")
+        row = {
+            "mac": mac,
+            "ts": utc_now_iso(),
+            "profile": _get(report, "profile"),
+            "channel": _get(report, "channel"),
+            "reachable": 1 if _get(report, "reachable") else 0,
+            "brsf": brsf if isinstance(brsf, int) else None,
+            "slc": json.dumps(slc),
+            "identity": json.dumps(_get(report, "identity", {}) or {}),
+            "network": json.dumps(_get(report, "network", {}) or {}),
+            "findings": json.dumps(_get(report, "findings", []) or []),
+            "raw": json.dumps(_get(report, "raw", []) or []),
+            "adapter": adapter,
+        }
+    except Exception as exc:  # noqa: BLE001
+        print_and_log(f"store_hfp_observation: skipped ({exc})", LOG__DEBUG)
+        return
+
+    with _db_cursor() as cur:
+        _ensure_device_exists(cur, mac)
+        cols = ",".join(row.keys())
+        ph = ",".join("?" for _ in row)
+        cur.execute(
+            f"INSERT INTO hfp_observations({cols}) VALUES ({ph})",
+            tuple(row.values()),
+        )
+
+
+def get_hfp_observations(mac: str, limit: int = 20) -> List[Dict[str, Any]]:
+    """Return recent HFP observations for *mac*, newest first."""
+    import json
+    mac = _normalize_mac(mac)
+    out: List[Dict[str, Any]] = []
+    with _db_cursor() as cur:
+        rows = cur.execute(
+            "SELECT ts,profile,channel,reachable,brsf,slc,identity,network,"
+            "findings,raw,adapter FROM hfp_observations WHERE mac=? "
+            "ORDER BY ts DESC LIMIT ?",
+            (mac, limit),
+        ).fetchall()
+    for r in rows:
+        out.append({
+            "ts": r[0], "profile": r[1], "channel": r[2],
+            "reachable": bool(r[3]), "brsf": r[4],
+            "slc": json.loads(r[5]) if r[5] else {},
+            "identity": json.loads(r[6]) if r[6] else {},
+            "network": json.loads(r[7]) if r[7] else {},
+            "findings": json.loads(r[8]) if r[8] else [],
+            "raw": json.loads(r[9]) if r[9] else [],
+            "adapter": r[10],
+        })
+    return out

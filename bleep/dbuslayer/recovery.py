@@ -31,6 +31,48 @@ from bleep.dbuslayer.bluez_monitor import get_monitor, register_stall_callback, 
 RecoveryCallback = Callable[[str, str], None]
 
 
+def _reset_controller_via_dbus(adapter_name: str) -> bool:
+    """A5c Phase 2: native controller reset via BlueZ ``Adapter1.Powered`` toggle (off → on).
+
+    bluetoothd-mediated, so it works **unprivileged** (unlike ``hciconfig down/up``). Used only as a
+    fallback when ``hciconfig`` is absent; a short per-call timeout keeps a stalled daemon from
+    hanging recovery. Returns ``True`` on a clean toggle, ``False`` on any failure."""
+    try:
+        bus = dbus.SystemBus()
+        props = dbus.Interface(
+            bus.get_object("org.bluez", f"/org/bluez/{adapter_name}"),
+            "org.freedesktop.DBus.Properties")
+        props.Set("org.bluez.Adapter1", "Powered", dbus.Boolean(False), timeout=5)
+        time.sleep(1)
+        props.Set("org.bluez.Adapter1", "Powered", dbus.Boolean(True), timeout=5)
+        time.sleep(2)
+        return True
+    except Exception as e:  # noqa: BLE001 — fallback is best-effort
+        print_and_log(
+            f"[-] Controller reset via D-Bus Adapter1.Powered failed: {e}", LOG__DEBUG)
+        return False
+
+
+def _reset_controller_via_mgmt(adapter_name: str) -> bool:
+    """A5c Phase 2: native controller reset via mgmt ``Set Powered (0x0005)`` off → on.
+
+    Needs ``CAP_NET_ADMIN`` (root); used as a second fallback when ``hciconfig`` is absent and the
+    D-Bus toggle did not succeed. Returns ``True`` on success, ``False`` on any failure."""
+    try:
+        from bleep.hardware.mgmt import MgmtSocket, adapter_index, MGMT_OP_SET_POWERED
+        idx = adapter_index(adapter_name)
+        with MgmtSocket() as m:
+            m.command(MGMT_OP_SET_POWERED, idx, b"\x00")
+            time.sleep(1)
+            m.command(MGMT_OP_SET_POWERED, idx, b"\x01")
+            time.sleep(2)
+        return True
+    except Exception as e:  # noqa: BLE001 — fallback is best-effort
+        print_and_log(
+            f"[-] Controller reset via mgmt Set Powered failed: {e}", LOG__DEBUG)
+        return False
+
+
 class RecoveryStage(Enum):
     """Enum representing stages in the recovery process."""
     DISCONNECT_RECONNECT = 1  # Simple disconnect/reconnect
@@ -289,28 +331,53 @@ class ConnectionResetManager:
             True if recovery was successful, False otherwise
         """
         try:
-            # Get adapter interface
-            adapter_object = bus.get_object(BLUEZ_SERVICE_NAME, adapter_path)
-            adapter_interface = dbus.Interface(adapter_object, ADAPTER_INTERFACE)
-            
-            # Turn adapter off and on
+            # Turn adapter off and on via the version-aware compatibility helper.
+            # Modern BlueZ (5.x) requires org.freedesktop.DBus.Properties.Set;
+            # the BlueZ-4 Adapter1.SetProperty used previously here was removed in
+            # 5.x and always failed. compat.set_adapter_property selects the
+            # correct call for the detected version and logs the choice.
+            from bleep.core import compat
+
             print_and_log(
                 "[*] Resetting Bluetooth adapter via BlueZ...",
                 LOG__USER
             )
+            # P6: split the off/on and retry the power-ON once, reported
+            # distinctly — mirrors the already-fixed adapter.power_cycle(): a
+            # recovery routine that leaves the adapter dark is worse than the
+            # fault it was called for. Power OFF first.
             try:
-                adapter_interface.SetProperty("Powered", dbus.Boolean(False))
-                time.sleep(1)
-                adapter_interface.SetProperty("Powered", dbus.Boolean(True))
-                time.sleep(2)
-            except dbus.exceptions.DBusException as e:
+                compat.set_adapter_property(
+                    adapter_path, "Powered", dbus.Boolean(False), bus=bus
+                )
+            except Exception as e:
                 print_and_log(
-                    f"[-] Adapter reset via BlueZ failed: {e}",
-                    LOG__DEBUG
+                    f"[-] Adapter reset: power-off failed: {e}", LOG__DEBUG
                 )
                 return False
-            
-            return True
+            time.sleep(1)
+
+            # Power ON — retried once. On persistent failure, log at USER level
+            # (operator-visible) that the adapter was LEFT POWERED OFF and return
+            # False so recover_connection escalates to CONTROLLER_RESET next.
+            last_error = None
+            for attempt in (1, 2):
+                try:
+                    compat.set_adapter_property(
+                        adapter_path, "Powered", dbus.Boolean(True), bus=bus
+                    )
+                    time.sleep(2)
+                    return True
+                except Exception as e:
+                    last_error = e
+                    if attempt == 1:
+                        time.sleep(1)
+            print_and_log(
+                f"[-] Adapter power-on failed after retry ({last_error}) — adapter "
+                f"LEFT POWERED OFF; escalating to controller reset",
+                LOG__USER,
+            )
+            return False
         except Exception as e:
             print_and_log(
                 f"[-] Adapter reset recovery failed: {e}",
@@ -320,8 +387,9 @@ class ConnectionResetManager:
     
     def _recover_controller_reset(self, adapter_name: str) -> bool:
         """
-        Reset controller via hciconfig.
-        
+        Reset the controller: ``hciconfig down/up`` when present, else a native fallback
+        (D-Bus ``Adapter1.Powered`` toggle, then mgmt ``Set Powered``) — A5c Phase 2.
+
         Parameters
         ----------
         adapter_name : str
@@ -338,13 +406,39 @@ class ConnectionResetManager:
                 LOG__USER
             )
             
-            # Down/up controller using hciconfig (requires root/sudo)
+            # Down/up controller using hciconfig (requires root/sudo).
+            from bleep.core.tooling import tool_path
+            if tool_path("hciconfig") is None:
+                # A5c Phase 2: hciconfig is deprecated/absent on newer BlueZ — fall back to a native
+                # reset instead of giving up. Additive: this branch previously just returned False,
+                # so the hciconfig-present path below is entirely unchanged. Try the unprivileged
+                # D-Bus Powered toggle first, then the root-only mgmt Set Powered.
+                print_and_log(
+                    "[*] hciconfig absent — attempting native D-Bus/mgmt controller reset...",
+                    LOG__DEBUG,
+                )
+                if _reset_controller_via_dbus(adapter_name):
+                    print_and_log(
+                        "[+] Controller reset via D-Bus Adapter1.Powered", LOG__DEBUG)
+                    return True
+                if _reset_controller_via_mgmt(adapter_name):
+                    print_and_log(
+                        "[+] Controller reset via mgmt Set Powered", LOG__DEBUG)
+                    return True
+                print_and_log(
+                    "[-] Controller reset unavailable: hciconfig absent and native D-Bus/mgmt "
+                    "reset failed.",
+                    LOG__DEBUG,
+                )
+                return False
             try:
                 subprocess.run(["hciconfig", adapter_name, "down"], check=True, timeout=5)
                 time.sleep(1)
                 subprocess.run(["hciconfig", adapter_name, "up"], check=True, timeout=5)
                 time.sleep(2)
-            except subprocess.SubprocessError as e:
+            except (subprocess.SubprocessError, OSError) as e:
+                # OSError/FileNotFoundError covers a race where hciconfig vanishes
+                # after the which() check; SubprocessError covers non-zero/timeout.
                 print_and_log(
                     f"[-] Controller reset via hciconfig failed: {e}",
                     LOG__DEBUG
@@ -571,20 +665,27 @@ class DeviceStateTracker:
         }
         
         # Collect additional state if available
+        _dev_id = getattr(device, 'mac_address', '<device>')
         try:
             state['connected'] = device.is_connected()
-        except (AttributeError, Exception):
-            pass
-        
+        except (AttributeError, Exception) as exc:
+            print_and_log(
+                f"[recovery] {_dev_id}: connected-state capture failed "
+                f"(omitted from state snapshot): {exc}", LOG__DEBUG)
+
         try:
             state['services_resolved'] = device.services_resolved()
-        except (AttributeError, Exception):
-            pass
-        
+        except (AttributeError, Exception) as exc:
+            print_and_log(
+                f"[recovery] {_dev_id}: services_resolved capture failed "
+                f"(omitted from state snapshot): {exc}", LOG__DEBUG)
+
         try:
             state['trusted'] = device.is_trusted()
-        except (AttributeError, Exception):
-            pass
+        except (AttributeError, Exception) as exc:
+            print_and_log(
+                f"[recovery] {_dev_id}: trusted-state capture failed "
+                f"(omitted from state snapshot): {exc}", LOG__DEBUG)
         
         # Save device type flags if available
         if hasattr(device, 'device_type_flags'):

@@ -172,7 +172,7 @@ class SignalCapture:
 - **FORWARD** - Forward signals to external systems
 - **TRANSFORM** - Transform signals before processing
 
-> **Caveat:** `FORWARD` and `TRANSFORM` are currently **stubs** — `ActionExecutor._execute_forward` / `_execute_transform` in `bleep/signals/router.py` only log `"Would forward…"` / `"Would apply…"` and perform no actual forwarding or transformation yet.
+> **Note:** `FORWARD` and `TRANSFORM` are **implemented** (SIG-7, `[3.4.32]`). `ActionExecutor._execute_forward` egresses the JSON-safe signal to a Unix socket (`transport=unix`, `path=…`) or the local syslog (`transport=syslog`, `ident=…`); `_execute_transform` decodes the value (`type` = `hex`/`ascii`/`int`/`int_le`/`int_be`/`profile`) and stores it under `signal_data["transformed"]` so chained LOG/SAVE/FORWARD actions can use it (the value itself is left intact). Both live in `bleep/signals/router.py` and never raise (failures are logged). (This note previously described them as unimplemented stubs.)
 
 ### Code References:
 

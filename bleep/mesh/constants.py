@@ -1,6 +1,6 @@
 """Bluetooth Mesh D-Bus constants derived from BlueZ ``mesh-api.txt``.
 
-Reference: ``workDir/bluez/doc/mesh-api.txt`` (BlueZ 5.66+).
+Reference: ``bluez/doc/mesh-api.txt`` (BlueZ 5.66+).
 
 All daemon-side interfaces live under the ``org.bluez.mesh`` well-known name.
 Application-side interfaces (Application1, Element1, Provisioner1,

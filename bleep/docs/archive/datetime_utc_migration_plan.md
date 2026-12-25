@@ -4,7 +4,7 @@
 > `todo_tracker.md` (see that entry for execution results). This document is the
 > original plan + proof-of-concept + citations, retained for provenance. The
 > `utc_now()` / `utc_now_iso()` helpers now live in `bleep/core/time_utils.py`
-> and are the canonical timestamp source across the codebase; all 28 `utcnow()`
+> and are the canonical timestamp source across the codebase; all 29 `utcnow()`
 > sites were migrated, the full suite is green, and the naive-UTC format was
 > live-verified against a temp DB.
 

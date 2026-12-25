@@ -313,7 +313,7 @@ def _gen_dict_block(var: str, yaml_data: dict, *, key_style: str = "uuid") -> st
         
         # Handle structured appearance data with categories and subcategories
         if first_key == "appearance_values" and var == "SPEC_ID_NAMES__APPEARANCE_VALUES":
-            print(f"[*] Processing appearance values with categories and subcategories")
+            print("[*] Processing appearance values with categories and subcategories")
             appearances = yaml_data["appearance_values"]
             for entry in appearances:
                 if "category" in entry and "name" in entry:
@@ -336,7 +336,7 @@ def _gen_dict_block(var: str, yaml_data: dict, *, key_style: str = "uuid") -> st
         
         # Handle coding format data
         elif first_key == "coding_formats" and var == "SPEC_ID_NAMES__CODING_FORMATS":
-            print(f"[*] Processing coding format data")
+            print("[*] Processing coding format data")
             formats = yaml_data["coding_formats"]
             for entry in formats:
                 if "value" in entry and "name" in entry:
@@ -347,7 +347,7 @@ def _gen_dict_block(var: str, yaml_data: dict, *, key_style: str = "uuid") -> st
         
         # Handle namespace data
         elif first_key == "namespace" and var == "SPEC_ID_NAMES__NAMESPACE_DESCS":
-            print(f"[*] Processing namespace data")
+            print("[*] Processing namespace data")
             namespaces = yaml_data["namespace"]
             for entry in namespaces:
                 if "value" in entry and "name" in entry:
@@ -358,7 +358,7 @@ def _gen_dict_block(var: str, yaml_data: dict, *, key_style: str = "uuid") -> st
         
         # Handle PSM data
         elif first_key == "psms" and var == "SPEC_ID_NAMES__PSM":
-            print(f"[*] Processing PSM data")
+            print("[*] Processing PSM data")
             psms = yaml_data["psms"]
             for entry in psms:
                 if "psm" in entry and "name" in entry:
@@ -373,7 +373,7 @@ def _gen_dict_block(var: str, yaml_data: dict, *, key_style: str = "uuid") -> st
         # branch below would emit a 128-bit UUID key (key_style="uuid") or 4-digit
         # hex, neither of which the resolver can find.
         elif first_key == "core_version" and var == "SPEC_ID_NAMES__CORE_VERSION":
-            print(f"[*] Processing core specification version data")
+            print("[*] Processing core specification version data")
             for entry in yaml_data["core_version"]:
                 if "value" in entry and "name" in entry:
                     # PyYAML (YAML 1.1) parses ``0x0A`` as the int 10, so

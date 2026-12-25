@@ -16,8 +16,8 @@ Architecture
 * **BatteryProviderManager** — thin wrapper around
   ``BatteryProviderManager1`` on the adapter.
 
-Reference: ``workDir/BlueZDocs/org.bluez.BatteryProvider.rst``,
-``workDir/BlueZDocs/org.bluez.BatteryProviderManager.rst``.
+Reference: ``BlueZDocs/org.bluez.BatteryProvider.rst``,
+``BlueZDocs/org.bluez.BatteryProviderManager.rst``.
 """
 
 from __future__ import annotations
@@ -164,6 +164,12 @@ class BatteryProviderManager:
 
     def register(self, app: BatteryProviderApp) -> bool:
         """Register *app* with bluetoothd.  Returns True on success."""
+        from bleep.core import compat
+        compat.warn_if_unsupported(
+            "battery_provider",
+            "BatteryProviderManager.RegisterBatteryProvider",
+            adapter=self.adapter_path,
+        )
         try:
             self._mgr_iface.RegisterBatteryProvider(app.get_path())
             print_and_log(

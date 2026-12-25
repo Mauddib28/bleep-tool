@@ -42,6 +42,7 @@ from bleep.dbuslayer._obex_common import (
     poll_obex_transfer as _poll_transfer,
     unwrap_dbus as _unwrap,
     obex_session_error as _obex_session_error,
+    build_session_args as _build_session_args,
 )
 from bleep.core.errors import BLEEPError, NotSupportedError, map_dbus_error
 from bleep.bt_ref.constants import RESULT_ERR_WRONG_STATE
@@ -72,10 +73,17 @@ class BipSession:
                 RESULT_ERR_WRONG_STATE,
             ) from exc
 
+        # Modular interaction-path gate: confirm obexd/session-bus reachability
+        # before creating the BIP session. BIP is experimental in obexd; the gate
+        # surfaces that as a logged caveat (never a hard block) and only hard-fails
+        # when obexd cannot be reached at all.
+        from bleep.core.interaction import require_path
+        require_path("obex-bip")
+
         print_and_log(f"[BIP] Creating session → {self.mac}", LOG__DEBUG)
         try:
             self._session_path = self._client.CreateSession(
-                self.mac, {"Target": "bip-avrcp"}
+                self.mac, _build_session_args("bip-avrcp")
             )
         except dbus.exceptions.DBusException as exc:
             raise _obex_session_error(

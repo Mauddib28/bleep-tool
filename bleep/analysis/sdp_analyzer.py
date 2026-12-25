@@ -442,14 +442,14 @@ class SDPAnalyzer:
         
         # Protocol Analysis
         proto_analysis = self.analysis["protocol_analysis"]
-        lines.append(f"\n--- Protocol Analysis ---")
+        lines.append("\n--- Protocol Analysis ---")
         lines.append(f"Protocols Found: {', '.join(proto_analysis['protocols_found']) or 'None'}")
         if proto_analysis.get("rfcomm_channels"):
             lines.append(f"RFCOMM Channels: {', '.join(map(str, proto_analysis['rfcomm_channels']))}")
         
         # Profile Analysis
         profile_analysis = self.analysis["profile_analysis"]
-        lines.append(f"\n--- Profile Analysis ---")
+        lines.append("\n--- Profile Analysis ---")
         lines.append(f"Unique Profiles: {profile_analysis['unique_profiles']}")
         if profile_analysis.get("version_distribution"):
             lines.append("Profile version distribution (per-profile spec hints, NOT the device core spec):")
@@ -460,7 +460,7 @@ class SDPAnalyzer:
         # #8: distinguish the authoritative HCI/LMP core-spec version from the
         # SDP profile-version inference (which only reflects profile revisions).
         version_inf = self.analysis["version_inference"]
-        lines.append(f"\n--- Bluetooth Core Specification ---")
+        lines.append("\n--- Bluetooth Core Specification ---")
         if authoritative_spec:
             _lmp = f" (LMP {lmp_version})" if lmp_version is not None else ""
             lines.append(f"Core Spec (authoritative, HCI Read Remote Version): {authoritative_spec}{_lmp}")
@@ -501,13 +501,13 @@ class SDPAnalyzer:
             for anomaly in anomalies:
                 lines.append(f"  [{anomaly['severity'].upper()}] {anomaly['type']}: {anomaly['description']}")
         else:
-            lines.append(f"\n--- Anomalies ---")
+            lines.append("\n--- Anomalies ---")
             lines.append("  No anomalies detected")
         
         # Service Relationships
         relationships = self.analysis["service_relationships"]
         if relationships.get("related_services"):
-            lines.append(f"\n--- Service Relationships ---")
+            lines.append("\n--- Service Relationships ---")
             for group in relationships["related_services"]:
                 lines.append(f"  Related Services: {', '.join(group)}")
         

@@ -37,6 +37,7 @@ from bleep.core.constants import (
     BT_DEVICE_TYPE_DUAL
 )
 import json as _json
+import os
 from typing import Any, Dict, Optional
 
 
@@ -112,6 +113,26 @@ def _native_scan(
         view = [e for e in raw if str(e.get("address", "")).upper() == _want]
     else:
         view = raw
+    # A-11 / W-ID5: honour the active device filter (allow/block/ignore/proximity,
+    # the latter now incl. service-data UUIDs) for DISPLAY and the returned set,
+    # mirroring survey/db. Persistence stays governed solely by the ignore-list
+    # write chokepoint, so the recorded set is unchanged. No filter flags → no-op.
+    try:
+        from bleep.core import filters as _filters
+
+        _df = _filters.get_active()
+        if not _df.is_noop:
+            view = [
+                e for e in view
+                if _df.allowed(
+                    e.get("address"),
+                    uuids=e.get("uuids"),
+                    manufacturer_data=e.get("manufacturer_data"),
+                    service_data=e.get("service_data"),
+                )
+            ]
+    except Exception:  # noqa: BLE001 - filtering must never break the scan
+        pass
     persist_src = view if (device and filter_record) else raw
 
     # Only print output if not in quiet mode
@@ -139,7 +160,22 @@ def _native_scan(
                 # frequently 'random' (resolvable-private) addresses, and
                 # showing it helps explain identity churn across scans.
                 atype = entry.get("address_type")
-                atype_disp = f" [{atype}]" if atype else ""
+                # W-ID4: sub-classify a random address (NRPA / RPA / static-random,
+                # Core Vol 6 Part B §1.3) so a rotating privacy advertiser is
+                # identifiable at a glance — e.g. ``[random/nrpa]`` vs ``[random/rpa]``.
+                atype_disp = ""
+                if atype:
+                    subtype = None
+                    try:
+                        from bleep.analysis.identity import classify_ble_address
+                        subtype = classify_ble_address(addr, atype)
+                    except Exception:  # noqa: BLE001 - display enrichment only
+                        subtype = None
+                    if subtype and subtype not in ("public", "unknown") \
+                            and subtype != str(atype).lower():
+                        atype_disp = f" [{atype}/{subtype}]"
+                    else:
+                        atype_disp = f" [{atype}]"
                 # N4: BlueZ reports ``Address`` as the *Identity Address after
                 # pairing* (org.bluez.Device.rst:226), so a bonded device seen via
                 # a resolvable-private address yields a second D-Bus object whose
@@ -149,8 +185,11 @@ def _native_scan(
                 # surface the path/adv MAC when it differs from the resolved Address.
                 _path = entry.get("path") or ""
                 _path_mac = _path.rsplit("/dev_", 1)[-1].replace("_", ":").upper() if "/dev_" in _path else ""
+                # A-15: mask only the *displayed* MACs; the comparison below uses the real
+                # addresses, and the returned device dict (keyed by real MAC) is untouched.
+                from bleep.core import demo as _demo
                 ident_disp = (
-                    f" [identity; adv/RPA {_path_mac}]"
+                    f" [identity; adv/RPA {_demo.mask(_path_mac)}]"
                     if _path_mac and _path_mac != str(addr).upper()
                     else ""
                 )
@@ -172,19 +211,33 @@ def _native_scan(
                         beacon_disp = f" {_summary}"
                 except Exception:  # noqa: BLE001 - display enrichment must not break scanning
                     beacon_disp = ""
+                # Menagerie fingerprint: tag advertisements that match a known
+                # creature so the vendor/product registry is discoverable in scan
+                # output (best-effort — never blocks the scan).
+                menagerie_disp = ""
+                try:
+                    from bleep import menagerie as _menagerie
+                    _hits = _menagerie.match(
+                        name=name,
+                        service_uuids=entry.get("uuids") or [],
+                    )
+                    if _hits:
+                        menagerie_disp = f" [menagerie: {', '.join(e.name for e in _hits)}]"
+                except Exception:  # noqa: BLE001 - display enrichment must not break scanning
+                    menagerie_disp = ""
                 # #10/#11: a missing RSSI means BlueZ has the device cached but it
                 # is not advertising right now — tag it (and note any existing
                 # bond) so it isn't mistaken for a freshly-seen device whose RSSI
                 # read merely failed.
                 if rssi_val is not None:
                     print_and_log(
-                        f"  {addr} ({name}){atype_disp}{ident_disp} - RSSI: {rssi_val} dBm{beacon_disp}",
+                        f"  {_demo.mask(addr)} ({name}){atype_disp}{ident_disp} - RSSI: {rssi_val} dBm{beacon_disp}{menagerie_disp}",
                         LOG__GENERAL,
                     )
                 else:
                     tag = "bonded, cached" if (entry.get("bonded") or entry.get("paired")) else "cached, not advertising"
                     print_and_log(
-                        f"  {addr} ({name}){atype_disp}{ident_disp} - RSSI: n/a [{tag}]{beacon_disp}",
+                        f"  {_demo.mask(addr)} ({name}){atype_disp}{ident_disp} - RSSI: n/a [{tag}]{beacon_disp}{menagerie_disp}",
                         LOG__GENERAL,
                     )
     
@@ -261,10 +314,19 @@ def _native_scan(
                 if entry.get("bonded") is not None:
                     device_info['bonded'] = bool(entry["bonded"])
 
-                _obs.upsert_device(addr, **device_info)
+                _obs.upsert_device(addr, source="scan", **device_info)
 
-                # P2-B8: persist raw advertisement report
-                if rssi_val is not None:
+                # P2-B8: persist raw advertisement report.
+                # DB-7: persist when RSSI is present OR the advert carries payload
+                # (mfr/service-data/UUIDs/AD) — a "cached, not advertising" device can
+                # still ship a fresh payload with no RSSI, and dropping it loses that
+                # sample from the change-over-time history. insert_adv dedups on
+                # (data, decoded, adapter), so a NULL rssi is safe.
+                _has_adv_payload = bool(
+                    entry.get("manufacturer_data") or entry.get("service_data")
+                    or adv_uuids or entry.get("advertising_data")
+                )
+                if rssi_val is not None or _has_adv_payload:
                     adv_raw = entry.get("advertising_data") or {}
                     adv_blob = b''
                     if adv_raw:
@@ -297,6 +359,12 @@ def _native_scan(
                         if any(dissection.get(k) for k in
                                ("manufacturer_data", "service_data", "service_uuids", "advertising_data")):
                             decoded["adv_dissection"] = dissection
+                        # RV-FUTURE-2: when AD 0x27 (LE Supported Features) yields a
+                        # minimum BT version, gap-fill bt_spec_version (never clobbers
+                        # an authoritative LMP-queried value; see helper docstring).
+                        _min_ver = (dissection.get("summary") or {}).get("min_bt_version")
+                        if _min_ver:
+                            _obs.promote_inferred_bt_version(addr, _min_ver)
                     except Exception:  # noqa: BLE001 - enrichment must not break scanning
                         pass
                     _obs.insert_adv(addr, rssi_val, adv_blob, decoded, adapter=adapter_name)
@@ -697,7 +765,7 @@ def _extract_dis_version_data(mac: str, mapping: Dict[str, Any]):
         try:
             from bleep.core.time_utils import utc_now_iso
             update_fields["version_queried_at"] = utc_now_iso()
-            _obs.upsert_device(mac, **update_fields)
+            _obs.upsert_device(mac, source="dis", **update_fields)
         except Exception as exc:
             print_and_log(f"[-] DIS version persist failed: {exc}", LOG__DEBUG)
 
@@ -728,6 +796,72 @@ def _parse_pnp_id(value, fields: Dict[str, Any]):
         fields["pnp_product_version"] = product_version
     except (ValueError, TypeError):
         pass
+
+
+def _le_remote_version_enabled() -> bool:
+    """Opt-in gate for the authoritative LE Core-version capture (Gap 2, default off).
+
+    The capture reuses the RV-FUTURE-1 method chain, whose active/privileged
+    members have their own sub-gates (``BLEEP_REMOTE_VERSION_HCI_SOCKET`` /
+    ``BLEEP_REMOTE_VERSION_BTMON``); this master gate keeps a plain enum from
+    issuing any version probe at all.
+    """
+    return os.getenv("BLEEP_LE_REMOTE_VERSION", "0").lower() in {"1", "true", "yes", "on"}
+
+
+def _capture_le_remote_version(mac: str, adapter_name: str | None) -> None:
+    """Authoritative LE Core-version capture during a connected enum (Gap 2).
+
+    While the ACL link is still up (called post-enumeration), reuse the
+    RV-FUTURE-1 method chain to obtain the remote device's version/identity and
+    persist it **authoritatively** — ``hci_socket`` actively issues HCI
+    Read_Remote_Version on the live LE connection handle (works on LE handles,
+    not only BR/EDR); ``btmon`` passively observes; ``bluetoothctl`` fills PnP.
+    An authoritative ``lmp_version`` read writes ``bt_spec_version`` +
+    ``version_queried_at`` (overwriting any prior RV-FUTURE-2 ``≥ … (inferred)``
+    lower bound — authoritative wins), mirroring ``classic_enum``.
+
+    **Off by default** (``BLEEP_LE_REMOTE_VERSION``) and **guarded** — any failure
+    degrades silently so it can never break enumeration. The default method set is
+    LE-appropriate (``hci_socket``/``bluetoothctl``/``btmon`` — *not* ``hcitool``,
+    whose BR/EDR ``info`` probe would stall on an LE-only device); an operator
+    ``BLEEP_REMOTE_VERSION_METHODS`` override still takes precedence.
+    """
+    if not _obs or not _le_remote_version_enabled():
+        return
+    try:
+        from bleep.ble_ops.classic.version import query_remote_version
+        from bleep.bt_ref.constants import ADAPTER_NAME
+
+        methods = None if os.getenv("BLEEP_REMOTE_VERSION_METHODS") else [
+            "hci_socket", "bluetoothctl", "btmon",
+        ]
+        info = query_remote_version(mac, adapter_name or ADAPTER_NAME, methods=methods)
+        if not info:
+            return
+
+        fields: Dict[str, Any] = {}
+        if info.get("lmp_version") is not None:
+            from bleep.core.time_utils import utc_now_iso
+
+            fields.update(
+                lmp_version=info["lmp_version"],
+                lmp_subversion=info.get("lmp_subversion"),
+                bt_manufacturer=info.get("manufacturer"),
+                bt_spec_version=info.get("lmp_spec"),
+                version_queried_at=utc_now_iso(),
+            )
+            if info.get("features_raw"):
+                fields["lmp_features"] = info["features_raw"]
+        for _pnp_key in (
+            "pnp_vendor_source", "pnp_vendor_id", "pnp_product_id", "pnp_product_version",
+        ):
+            if info.get(_pnp_key) is not None:
+                fields[_pnp_key] = info[_pnp_key]
+        if fields:
+            _obs.upsert_device(mac, source="scan", **fields)
+    except Exception as exc:  # noqa: BLE001 - enrichment must never break enum
+        print_and_log(f"[-] LE remote-version capture failed: {exc}", LOG__DEBUG)
 
 
 def _collect_device_props(device) -> dict:
@@ -761,16 +895,23 @@ def _collect_device_props(device) -> dict:
     return props
 
 
-def _base_enum(target_bt_addr: str, *, deep: bool = False, adapter_name: str | None = None, skip_scan: bool = False):
+def _base_enum(target_bt_addr: str, *, deep: bool = False, adapter_name: str | None = None, skip_scan: bool = False, timeout: int | None = None):
     """Connect & enumerate, return (device, mapping, mine_map, perm_map, device_props).
 
     *adapter_name* selects the BlueZ controller (F5b); ``None`` keeps the default.
     *skip_scan* skips PRE-FLIGHT discovery when Device1 already exists on the adapter.
+    *timeout* (seconds), when set, bounds both the connect wait and service resolution
+    (the per-phase timeout the controller's ``passive`` path exposes).
     """
     from bleep.ble_ops.le.connect import connect_and_enumerate__bluetooth__low_energy as _connect_enum
-    
+
+    _connect_kwargs: Dict[str, Any] = {}
+    if timeout is not None:
+        _connect_kwargs["timeout_connect"] = timeout
+        _connect_kwargs["timeout_services"] = timeout
     device, mapping, mine_map, perm_map = _connect_enum(
-        target_bt_addr, deep_enumeration=deep, adapter_name=adapter_name, skip_scan=skip_scan
+        target_bt_addr, deep_enumeration=deep, adapter_name=adapter_name, skip_scan=skip_scan,
+        **_connect_kwargs,
     )
     
     device_props = _collect_device_props(device)
@@ -797,13 +938,19 @@ def _base_enum(target_bt_addr: str, *, deep: bool = False, adapter_name: str | N
             # v10 enrichment from Device1 D-Bus properties
             _enrich_device_info_from_props(device_info, device_props)
 
-            _obs.upsert_device(addr, **device_info)
+            _obs.upsert_device(addr, source="scan", **device_info)
             
             # STEP 2: Save services and characteristics (creates more classification evidence)
             _persist_mapping(addr, mapping)
 
             # STEP 2b: Extract Device Information Service version data if present
             _extract_dis_version_data(addr, mapping)
+
+            # STEP 2c: Authoritative LE Core-version capture (Gap 2, opt-in). While
+            # the ACL link is still up, reuse the RV-FUTURE-1 chain to read and
+            # persist an authoritative bt_spec_version (overwrites the RV-FUTURE-2
+            # inferred lower bound). Off by default; never breaks enum.
+            _capture_le_remote_version(addr, adapter_name)
             
             # STEP 3: Perform classification with full context (including services)
             # Use 'naggy' mode since we just connected and enumerated
@@ -851,9 +998,9 @@ def _base_enum(target_bt_addr: str, *, deep: bool = False, adapter_name: str | N
     return device, mapping, mine_map, perm_map, device_props
 
 
-def passive_enum(target_bt_addr: str, *, deep: bool = False, adapter_name: str | None = None, skip_scan: bool = False):
+def passive_enum(target_bt_addr: str, *, deep: bool = False, adapter_name: str | None = None, skip_scan: bool = False, timeout: int | None = None):
     device, mapping, mine_map, perm_map, device_props = _base_enum(
-        target_bt_addr, deep=deep, adapter_name=adapter_name, skip_scan=skip_scan
+        target_bt_addr, deep=deep, adapter_name=adapter_name, skip_scan=skip_scan, timeout=timeout
     )
     return {"device": device, "mapping": mapping, "mine_map": mine_map, "perm_map": perm_map,
             "device_props": device_props}
@@ -979,12 +1126,16 @@ def brute_enum(
             landmine_map=mine_map,
         )
 
+    # DB-2: surface the per-characteristic / per-payload write-acceptance map (the
+    # whole point of brute enumeration). Previously computed then dropped from the
+    # return dict — never returned, displayed, or persisted.
     return {
         "device": device,
         "mapping": mapping,
         "mine_map": mine_map,
         "perm_map": perm_map,
         "device_props": device_props,
+        "write_result": write_result,
     }
 
 # Public export list -----------------------------------------------------------------------------

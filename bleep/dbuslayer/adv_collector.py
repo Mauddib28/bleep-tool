@@ -143,13 +143,19 @@ def register_listen_monitors(
 class AdvMonitorOverlay:
     """Per-adapter Found/Lost buffer for survey union-merge."""
 
-    def __init__(self, adapter_name: str):
+    def __init__(self, adapter_name: str, *, presence_sinks=None):
         self.adapter_name = adapter_name
         self._lock = threading.Lock()
         self._found: Dict[str, Dict[str, Any]] = {}
         self._app: Optional[AdvMonitorApp] = None
         self._mgr: Optional[AdvMonitorManager] = None
         self._bus: Optional[dbus.SystemBus] = None
+        # MA-1 (#3): optional presence tracking — route Found/Lost to PresenceMonitor sinks so this
+        # overlay surfaces arrival/**departure** events (the union-merge path otherwise drops Lost).
+        self._presence = None
+        if presence_sinks:
+            from bleep.dbuslayer.presence import PresenceMonitor
+            self._presence = PresenceMonitor(adapter_name, sinks=list(presence_sinks), bus=None)
 
     def start(
         self,
@@ -162,9 +168,11 @@ class AdvMonitorOverlay:
             if self.adapter_name.startswith("/")
             else f"/org/bluez/{self.adapter_name}"
         )
+        if self._presence is not None:
+            self._presence.bus = self._bus
         cbs = MonitorCallbacks(
             on_device_found=self._on_found,
-            on_device_lost=lambda _p: None,
+            on_device_lost=self._on_lost,
             on_release=lambda: print_and_log(
                 f"[-] AdvMonitor overlay released on {self.adapter_name}",
                 LOG__DEBUG,
@@ -185,6 +193,11 @@ class AdvMonitorOverlay:
         return n
 
     def _on_found(self, device_path: str) -> None:
+        if self._presence is not None:
+            try:
+                self._presence._on_found(device_path)   # structured arrival → presence sinks
+            except Exception:  # noqa: BLE001 — presence is a side-channel, never breaks the census
+                pass
         if self._bus is None:
             return
         entry = device_entry_from_path(self._bus, device_path)
@@ -195,6 +208,14 @@ class AdvMonitorOverlay:
             return
         with self._lock:
             self._found[mac] = entry
+
+    def _on_lost(self, device_path: str) -> None:
+        # The census union-merge ignores Lost, but presence tracking surfaces it as a departure.
+        if self._presence is not None:
+            try:
+                self._presence._on_lost(device_path)
+            except Exception:  # noqa: BLE001
+                pass
 
     def take_found(self) -> Dict[str, Dict[str, Any]]:
         with self._lock:

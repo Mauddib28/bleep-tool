@@ -9,7 +9,7 @@ Split from ``debug_classic_data.py`` to keep file sizes manageable.
 from __future__ import annotations
 
 import argparse
-from typing import Any, List, Optional
+from typing import Any, Dict, List, Optional
 
 import os
 import shutil
@@ -115,33 +115,29 @@ def _print_obex_error_hints(exc: Exception, *, operation: str = "") -> None:
 # ---------------------------------------------------------------------------
 
 
-def _extract_opp_channel(mapping) -> Optional[int]:
-    """Extract OPP RFCOMM channel from the Classic service mapping."""
-    if not mapping:
-        return None
-    for key, entry in mapping.items():
-        low = key.lower()
-        if "1105" in low or "object push" in low or "opp" in low:
-            if isinstance(entry, int):
-                return entry
-            if isinstance(entry, dict):
-                return entry.get("channel")
-    return None
-
-
 def _resolve_opp_channel(mapping, mac: str) -> Optional[int]:
-    """Resolve OPP RFCOMM channel: SDP cache first, then targeted sdptool search."""
-    channel = _extract_opp_channel(mapping)
-    if channel is not None:
-        return channel
+    """Resolve the OPP (0x1105) RFCOMM channel (T3 — shares the one resolver).
+
+    Cache-first: the shared :func:`resolve_rfcomm_channel` over the cached SDP service
+    map (``state.current_mapping``), matched by UUID 0x1105 or the OPP name hints, and
+    now dict- *or* int-valued (via ``channel_resolve._entry_channel``). On a cache miss
+    the existing live fallback is PRESERVED — ``discover_service_channel_ex`` (native +
+    sdptool, now host-down aware) — so no interaction path is lost.
+    """
+    from bleep.ble_ops.classic.channel_resolve import resolve_rfcomm_channel
+    cached = resolve_rfcomm_channel(mac, 0x1105, svc_map=(mapping or {}),
+                                    name_hints=("object push", "opp"))
+    if cached.ok:
+        return cached.channel
     try:
-        from bleep.ble_ops.classic.sdp import discover_service_channel
-        channel = discover_service_channel(mac, "0x1105")
-        if channel is not None:
-            print(f"[*] OPP RFCOMM channel {channel} discovered via sdptool search")
+        from bleep.ble_ops.classic.sdp import discover_service_channel_ex
+        res = discover_service_channel_ex(mac, "0x1105")
+        if res.ok:
+            print(f"[*] OPP RFCOMM channel {res.channel} discovered via live SDP")
+            return res.channel
     except Exception:
         pass
-    return channel
+    return None
 
 
 def _obex_staging_path(filename: str) -> str:
@@ -349,7 +345,7 @@ def _validate_bmsg_length(text: str, raw: bytes) -> None:
     if declared != actual:
         print(f"[!] Warning: bMessage LENGTH field is {declared} but actual")
         print(f"    content (BEGIN:MSG … END:MSG) is {actual} bytes.")
-        print(f"    BLEEP will auto-normalize LENGTH before pushing.")
+        print("    BLEEP will auto-normalize LENGTH before pushing.")
 
 
 _last_map_folder: Optional[str] = None
@@ -713,7 +709,7 @@ def cmd_cmap(args: List[str], state: DebugState) -> None:
                 print(f"\n    Current folder context: '{folder}'")
                 print("    Handle-based commands use the folder from the last 'cmap list'")
                 print("    call.  If this handle belongs to a different folder, re-run:")
-                print(f"      cmap list <correct_folder>")
+                print("      cmap list <correct_folder>")
                 print(f"      cmap get {handle}")
 
     elif subcmd == "push":
@@ -734,8 +730,10 @@ def cmd_cmap(args: List[str], state: DebugState) -> None:
                     print("    to silently discard the content.")
                 else:
                     _validate_bmsg_length(text, raw)
-            except Exception:
-                pass
+            except Exception as exc:
+                print_and_log(
+                    f"[cmap] {mac}: bMessage read/length-validation failed "
+                    f"(skipped for this object): {exc}", LOG__DEBUG)
         try:
             from bleep.ble_ops.classic.map import push_message
             push_message(mac, filepath, folder, instance=instance)
@@ -931,9 +929,9 @@ def cmd_cmap(args: List[str], state: DebugState) -> None:
             return
         flag = args[2].lower() != "false" if len(args) > 2 else True
         if folder and "inbox" not in folder.lower():
-            print(f"[!] Warning: readStatus is typically only meaningful for inbox messages.")
+            print("[!] Warning: readStatus is typically only meaningful for inbox messages.")
             print(f"    Current folder context is '{folder}'.")
-            print(f"    Some devices reject readStatus changes on sent/draft/outbox messages.")
+            print("    Some devices reject readStatus changes on sent/draft/outbox messages.")
         try:
             from bleep.dbuslayer.obex_map import MapSession
             with MapSession(mac, instance=instance) as sess:

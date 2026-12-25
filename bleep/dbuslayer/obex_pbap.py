@@ -31,8 +31,10 @@ from bleep.bt_ref.constants import (
 from bleep.dbuslayer._obex_common import (
     poll_obex_transfer as _poll_transfer,
     obex_session_error as _obex_session_error,
+    build_session_args as _build_session_args,
 )
 from bleep.core.errors import BLEEPError, map_dbus_error
+from bleep.core.log import print_and_log, LOG__DEBUG
 
 
 # ---------------------------------------------------------------------------
@@ -52,7 +54,8 @@ def pull_phonebook_vcf(
     """
 
     mac_address = mac_address.strip().upper()
-    bus = dbus.SessionBus()
+    from bleep.dbuslayer._obex_common import obex_session_bus
+    bus = obex_session_bus()   # F-4: clear remediation on the sudo/headless session-bus failure
 
     # 1. Get Client interface
     try:
@@ -68,7 +71,7 @@ def pull_phonebook_vcf(
 
     # 2. Create PBAP session – first param destination, second param options dict
     try:
-        session_path = client.CreateSession(mac_address, {"Target": "PBAP"})
+        session_path = client.CreateSession(mac_address, _build_session_args("PBAP"))
     except dbus.exceptions.DBusException as exc:
         raise _obex_session_error(
             exc, mac_address, profile="PBAP", service_hint="PBAP (0x112F)",
@@ -82,9 +85,12 @@ def pull_phonebook_vcf(
     try:
         pbap.Select("int", "pb")  # internal memory, main phonebook
     except dbus.exceptions.DBusException as exc:
-        print("[DEBUG] PBAP Select failed: ", exc)
+        # F5a: record to the DEBUG channel (file-only) instead of a bare print that
+        # reached no log and corrupted --json. Select is optional — many PSEs don't
+        # support it — so this stays a swallowed best-effort step; the breadcrumb just
+        # makes the "why" recoverable when a later PullAll misbehaves.
+        print_and_log(f"[obex_pbap] PBAP Select failed (continuing): {exc}", LOG__DEBUG)
         # Ignore if not supported / already selected
-        pass
 
     # 4. Start transfer – PullAll ensures full phonebook even if PB.vcf path unsupported
     # Note: "Too short header" error can also occur during PullAll (not just CreateSession).

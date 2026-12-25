@@ -762,6 +762,26 @@ _VENDOR_UART_UUIDS = {
     "6E400001-B5A3-F393-E0A9-E50E24DCCA9E",  # Nordic UART
 }
 
+# Item E — curated community (non-SIG) vendor service UUIDs sourced from the
+# single catalogue in ``bt_ref.community_uuids`` (Nordic UART/DFU, Apple
+# ANCS/AMS). Every entry is a vendor-proprietary **LE-only** GATT service/
+# characteristic that never appears on Classic/BR-EDR, so an advertised/resolved
+# match is STRONG LE evidence — exactly like ``_VENDOR_UART_UUIDS`` / the beacon
+# heuristics. Deriving the set from the catalogue (instead of re-hardcoding)
+# keeps the classifier feed and the UUID-name resolver from drifting: adding a
+# community UUID in one place teaches both. See docs/device_type_classification.md
+# ("Community UUID feed") and docs/observation_db.md (UUID tiers).
+def _build_community_le_uuids() -> Dict[str, str]:
+    try:
+        from bleep.bt_ref.community_uuids import load_community_uuids
+
+        return load_community_uuids()
+    except Exception:  # noqa: BLE001 - enrichment must never break classification
+        return {}
+
+
+_COMMUNITY_LE_SERVICE_UUIDS = _build_community_le_uuids()
+
 # BLE-advertisement protocols that, when decoded from ManufacturerData, are a
 # strong indicator the device is LE-capable. ManufacturerData also appears in
 # Classic EIR, so only these *BLE-specific* decoded protocols count as LE
@@ -852,6 +872,27 @@ class LEServiceDataCollector(EvidenceCollector):
                 )
                 break  # one hit is enough
 
+        # Item E — curated community (non-SIG) vendor services → STRONG LE.
+        # Mirrors the vendor-UART / beacon heuristics: these are publicly
+        # documented LE-only vendor GATT services (Nordic UART/DFU, Apple
+        # ANCS/AMS) sourced from ``bt_ref.community_uuids``, so one advertised/
+        # resolved match is strong evidence the device is LE. This lets a
+        # Nordic dev-kit or an iOS peripheral exposing ANCS/AMS classify as LE
+        # from the advertisement alone (no GATT connection). Curated +
+        # authoritative (unlike the observed feed below), so STRONG and not
+        # promotion-gated. UUIDs already matched above are skipped to avoid a
+        # duplicate evidence item for the same UUID.
+        for u in uuids:
+            label = _COMMUNITY_LE_SERVICE_UUIDS.get(u)
+            if label and u not in _VENDOR_UART_UUIDS:
+                evidence.add(
+                    EvidenceType.LE_ADVERTISING_DATA,
+                    EvidenceWeight.STRONG,
+                    "community_le_service",
+                    label,
+                    {"uuid": u, "evidence_source": "community_catalogue"},
+                )
+
         # "Seen in the wild" feed: advertised UUIDs the curated beacon/UART sets
         # don't recognise but that we have *observed under a name* before (LE/Classic
         # service or SDP tables). See docs/observation_db.md (observed-UUID tier).
@@ -866,7 +907,7 @@ class LEServiceDataCollector(EvidenceCollector):
         # measured as a Classic/SDP service adds STRONG CLASSIC_SERVICE_UUIDS. These
         # are verdict-affecting, so promotion is deliberately opt-in and provenance
         # tagged (``evidence_source="observed_catalogue"``, ``promoted=True``).
-        already_matched = set(_VENDOR_UART_UUIDS) | {fe05_uuid}
+        already_matched = set(_VENDOR_UART_UUIDS) | {fe05_uuid} | set(_COMMUNITY_LE_SERVICE_UUIDS)
         promote = _observed_promotion_enabled(context)
         try:
             if promote:

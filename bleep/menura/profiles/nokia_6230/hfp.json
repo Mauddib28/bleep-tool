@@ -1,0 +1,23 @@
+{
+  "name": "nokia-6230",
+  "manufacturer": "Nokia",
+  "model": "6230",
+  "revision": "V 04.43 20-07-04",
+  "fallback": "ERROR",
+  "imei": "350945100012345",
+  "operator": "O2",
+  "subscriber_number": "+447700900123",
+  "hfp": {
+    "ag_features": ["3way", "ecnr", "reject", "ecs"],
+    "codecs": ["cvsd"],
+    "indicators": {"service": 1, "signal": 3, "roam": 0, "battchg": 4},
+    "chld": ["0", "1", "2", "3"]
+  },
+  "responses": {
+    "AT+CGMI": "Nokia",
+    "AT+CGMM": "Nokia 6230",
+    "AT+CGMR": "V 04.43",
+    "AT+CPBS=?": "+CPBS: (\"ME\",\"SM\",\"DC\",\"MC\",\"RC\")",
+    "AT+CPBS?": "+CPBS: \"SM\",12,250"
+  }
+}

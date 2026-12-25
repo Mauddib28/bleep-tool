@@ -516,10 +516,19 @@ class MediaTransport:
         bool
             True if successful, False otherwise
         """
-        if not 0 <= volume <= 127:
-            print_and_log(f"[-] Volume must be between 0 and 127", LOG__DEBUG)
+        # The valid range depends on the transport profile: A2DP MediaTransport1.Volume
+        # is 0..127 (AVRCP absolute volume, 7-bit), while LE-Audio / BAP (VCS) is 0..255
+        # (org.bluez.MediaTransport.rst). Gate on the transport UUID so A2DP keeps its
+        # 7-bit ceiling and BAP transports can use the full 8-bit range (F9: the old
+        # flat 0..127 cap rejected valid BAP volumes 128..255). Unknown UUID → permissive
+        # 255 (A2DP transports reliably report their UUID, so this only affects LE/edge).
+        from bleep.bt_ref.constants import A2DP_SOURCE_UUID, A2DP_SINK_UUID
+        uuid = (self.get_uuid() or "").upper()
+        max_volume = 127 if uuid in (A2DP_SOURCE_UUID.upper(), A2DP_SINK_UUID.upper()) else 255
+        if not 0 <= volume <= max_volume:
+            print_and_log(f"[-] Volume must be between 0 and {max_volume}", LOG__DEBUG)
             return False
-            
+
         try:
             self._properties.Set(MEDIA_TRANSPORT_INTERFACE, "Volume", dbus.UInt16(volume))
             print_and_log(f"[+] Set volume to {volume}", LOG__GENERAL)
@@ -557,9 +566,119 @@ class MediaTransport:
             )
             raise map_dbus_error(e)
     
+    def try_acquire(self) -> Tuple[int, int, int]:
+        """Non-initiating acquire — org.bluez.MediaTransport1.TryAcquire().
+
+        Unlike :meth:`acquire`, ``TryAcquire`` grants the fd **only if the
+        transport is already in the ``pending`` state** (streaming but not yet
+        acquired by any owner).  If it is not ``pending`` (e.g. ``idle`` — not
+        streaming, or ``active`` — already owned), BlueZ sends **no** request to
+        the remote device and the call fails with ``org.bluez.Error.NotAvailable``
+        (mapped to :class:`NotAvailableError`).  This is the passive variant: it
+        attaches to an in-progress stream without initiating one, so it never
+        drives AVDTP ``Start`` on an idle transport.
+
+        Ref: BlueZ ``doc/org.bluez.MediaTransport.rst`` (TryAcquire / State).
+
+        Returns
+        -------
+        Tuple[int, int, int]
+            ``(fd, read_mtu, write_mtu)``
+
+        Raises
+        ------
+        BLEEPError
+            Mapped from the D-Bus error (``NotAvailableError`` when not pending).
+        """
+        try:
+            fd, read_mtu, write_mtu = self._interface.TryAcquire()
+            raw_fd = fd.take() if isinstance(fd, dbus.types.UnixFd) else int(fd)
+            return raw_fd, int(read_mtu), int(write_mtu)
+        except dbus.exceptions.DBusException as e:
+            print_and_log(
+                f"[-] Failed to try-acquire transport ({self.transport_path}): {e.get_dbus_name()}: {e.get_dbus_message() or ''}",
+                LOG__DEBUG,
+            )
+            raise map_dbus_error(e)
+
+    def snapshot(self) -> Dict[str, Any]:
+        """Read a non-mutating property snapshot for pre-acquire logging/decisions.
+
+        Returns a dict with ``state``, ``codec`` (id), ``codec_name``,
+        ``configuration`` (hex str or None), ``volume``, ``uuid``, ``uuid_name``,
+        ``delay``, and ``endpoint`` — each best-effort (missing values are None).
+        Never raises; intended to make the active-vs-passive acquisition decision
+        and its edge cases visible before any fd is taken.
+        """
+        from bleep.bt_ref.constants import get_profile_name, resolve_codec_name
+
+        uuid = self.get_uuid()
+        try:
+            codec = self.get_codec()
+        except Exception:  # noqa: BLE001
+            codec = None
+        cfg = None
+        try:
+            c = self.get_configuration()
+            cfg = c.hex() if c else None
+        except Exception:  # noqa: BLE001
+            cfg = None
+        codec_name = None
+        if codec is not None:
+            try:
+                blob = bytes.fromhex(cfg) if cfg else None
+                codec_name = resolve_codec_name(codec, blob)
+            except Exception:  # noqa: BLE001
+                codec_name = None
+        return {
+            "path": self.transport_path,
+            "state": self.get_state(),
+            "codec": codec,
+            "codec_name": codec_name,
+            "configuration": cfg,
+            "volume": self.get_volume(),
+            "uuid": uuid,
+            "uuid_name": get_profile_name(uuid) if uuid else None,
+            "delay": self.get_delay(),
+            "endpoint": self.get_endpoint(),
+        }
+
+    def select(self) -> bool:
+        """Activate a broadcast-sink transport (``MediaTransport1.Select``).
+
+        Applicable only to transports created by a **broadcast sink**: moves the
+        transport from ``idle`` to ``broadcasting`` (BlueZ ``org.bluez.MediaTransport.rst``).
+        Used on the BlueZ-managed LE-Audio broadcast path (``media_application.py``).
+        Returns True on success.
+        """
+        try:
+            self._interface.Select()
+            return True
+        except dbus.exceptions.DBusException as e:
+            print_and_log(
+                f"[-] MediaTransport.Select failed ({self.transport_path}): {e.get_dbus_name()}: {e.get_dbus_message() or ''}",
+                LOG__DEBUG,
+            )
+            return False
+
+    def unselect(self) -> bool:
+        """Deactivate a broadcast-sink transport (``MediaTransport1.Unselect``): move it
+        from ``broadcasting``/``active`` back to ``idle`` (broadcast-sink transports only).
+        Returns True on success.
+        """
+        try:
+            self._interface.Unselect()
+            return True
+        except dbus.exceptions.DBusException as e:
+            print_and_log(
+                f"[-] MediaTransport.Unselect failed ({self.transport_path}): {e.get_dbus_name()}: {e.get_dbus_message() or ''}",
+                LOG__DEBUG,
+            )
+            return False
+
     def release(self) -> None:
         """Release the transport file descriptor.
-        
+
         Raises
         ------
         BLEEPError
@@ -659,7 +778,10 @@ class MediaPlayer:
         """
         try:
             position = self._properties.Get(MEDIA_PLAYER_INTERFACE, "Position")
-            return int(position) if position else None
+            # Position 0 is a valid value (track at start) — distinguish it from a
+            # missing/failed read, which the except clause returns as None (F6: the
+            # old `if position else None` reported a genuine 0 as None).
+            return int(position) if position is not None else None
         except dbus.exceptions.DBusException as e:
             print_and_log(
                 f"[-] Failed to get MediaPlayer.Position ({self.player_path}): {e.get_dbus_name()}: {e.get_dbus_message() or ''}",
@@ -675,8 +797,11 @@ class MediaPlayer:
             Playback position in milliseconds. Must be between 0 and the
             maximum value of an unsigned 32-bit integer (2^32 − 1).
 
-            Note: Changing the position may generate additional events that will be sent to the remote device.
-                - Even if duration is not available in metadata it is possible to signal its end by setting the position to the maximum value of an unsigned 32-bit integer.
+            Note: ``MediaPlayer1.Position`` is read-only on standard BlueZ, so this is
+            **best-effort** — on most stacks the ``Set`` is rejected and the method
+            returns ``False`` (handled gracefully below). It is retained because some
+            players/BlueZ builds may accept it, and BLEEP must speak every BlueZ flavor
+            in the wild (finding F10 — kept, not removed; claim corrected).
         
         Raises
         ------
@@ -750,7 +875,7 @@ class MediaPlayer:
         """
         try:
             self._interface.Play()
-            print_and_log(f"[+] Started playback", LOG__GENERAL)
+            print_and_log("[+] Started playback", LOG__GENERAL)
             return True
         except dbus.exceptions.DBusException as e:
             print_and_log(
@@ -769,7 +894,7 @@ class MediaPlayer:
         """
         try:
             self._interface.Pause()
-            print_and_log(f"[+] Paused playback", LOG__GENERAL)
+            print_and_log("[+] Paused playback", LOG__GENERAL)
             return True
         except dbus.exceptions.DBusException as e:
             print_and_log(
@@ -788,7 +913,7 @@ class MediaPlayer:
         """
         try:
             self._interface.Stop()
-            print_and_log(f"[+] Stopped playback", LOG__GENERAL)
+            print_and_log("[+] Stopped playback", LOG__GENERAL)
             return True
         except dbus.exceptions.DBusException as e:
             print_and_log(
@@ -807,7 +932,7 @@ class MediaPlayer:
         """
         try:
             self._interface.Next()
-            print_and_log(f"[+] Skipped to next track", LOG__GENERAL)
+            print_and_log("[+] Skipped to next track", LOG__GENERAL)
             return True
         except dbus.exceptions.DBusException as e:
             print_and_log(
@@ -826,7 +951,7 @@ class MediaPlayer:
         """
         try:
             self._interface.Previous()
-            print_and_log(f"[+] Skipped to previous track", LOG__GENERAL)
+            print_and_log("[+] Skipped to previous track", LOG__GENERAL)
             return True
         except dbus.exceptions.DBusException as e:
             print_and_log(
@@ -845,7 +970,7 @@ class MediaPlayer:
         """
         try:
             self._interface.FastForward()
-            print_and_log(f"[+] Fast-forwarding", LOG__GENERAL)
+            print_and_log("[+] Fast-forwarding", LOG__GENERAL)
             return True
         except dbus.exceptions.DBusException as e:
             print_and_log(
@@ -864,7 +989,7 @@ class MediaPlayer:
         """
         try:
             self._interface.Rewind()
-            print_and_log(f"[+] Rewinding", LOG__GENERAL)
+            print_and_log("[+] Rewinding", LOG__GENERAL)
             return True
         except dbus.exceptions.DBusException as e:
             print_and_log(
@@ -1386,10 +1511,12 @@ def pretty_print_track_info(track: Dict[str, Any]) -> str:
     if album:
         parts.append(f"Album   : {album}")
 
-    duration_us = track.get("Duration") or track.get("duration")
-    if duration_us:
-        # BlueZ reports micro-seconds – convert to mm:ss
-        seconds = int(duration_us) // 1_000_000
+    duration_ms = track.get("Duration") or track.get("duration")
+    if duration_ms:
+        # BlueZ MediaPlayer1 Track.Duration is in MILLISECONDS (org.bluez.MediaPlayer.rst;
+        # same unit as Position above). The prior // 1_000_000 wrongly treated it as µs,
+        # rendering every duration 1000x too small (a 3:30 track showed 00:00).
+        seconds = int(duration_ms) // 1000
         parts.append(f"Duration: {seconds // 60:02d}:{seconds % 60:02d}")
 
     indexed_fields = ("Genre", "NumberOfTracks", "TrackNumber")

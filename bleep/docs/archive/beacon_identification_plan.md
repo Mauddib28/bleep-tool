@@ -1,6 +1,6 @@
 > **ARCHIVED — historical planning document (in-package copy).**
 > This is the package-internal home of the original beacon-identification plan
-> (validated 2026-08-12 against `ESP32-S3-Beacon` `10:20:BA:46:AE:D5`), relocated
+> (validated 2026-08-12 against `ESP32-S3-Beacon` `AA:BB:CC:DE:01:03`), relocated
 > here so all beacon documentation is contained within `bleep/`.
 >
 > **Implemented since:** `bleep beacon-identification` (S1); compact-iBeacon
@@ -13,7 +13,7 @@
 > **Authoritative, self-contained docs:** operator/reference guidance now lives in
 > [`../beacon_identification.md`](../beacon_identification.md) (scoring, output
 > JSON, flags, limitations) and [`../adv_dissection.md`](../adv_dissection.md)
-> (decoder semantics). The `workDir/…` and `/tmp/…` paths referenced below are
+> (decoder semantics). The project-level dev paths and `/tmp/…` paths referenced below are
 > historical, host-specific validation artifacts (outside `bleep/`) — prefer the
 > two in-package docs above.
 
@@ -24,13 +24,13 @@
 **Status:** Draft for review and acceptance  
 **Date:** 2026-08-12  
 **Scope:** `bleep/` codebase — discovery, identification, and enumeration of rotating Bluetooth LE beacons  
-**Origin:** Beacon identification exercise against deployed target `ESP32-S3-Beacon` (`10:20:BA:46:AE:D5`)
+**Origin:** Beacon identification exercise against deployed target `ESP32-S3-Beacon` (`AA:BB:CC:DE:01:03`)
 
 ---
 
 ## 1. Executive summary
 
-Live validation located the deployed beacon at **`10:20:BA:46:AE:D5`** (not the documented `10:20:BA:46:AE:D6`). bleep's RF observation path is **functionally correct** — it reads the same BlueZ `Device1` properties as reference scripts in `workDir/BlueZScripts/` and does not drop devices BlueZ exposes (parity test: 4/4 match, 0 drops).
+Live validation located the deployed beacon at **`AA:BB:CC:DE:01:03`** (not the documented `AA:BB:CC:DE:01:04`). bleep's RF observation path is **functionally correct** — it reads the same BlueZ `Device1` properties as reference scripts in `BlueZScripts/` and does not drop devices BlueZ exposes (parity test: 4/4 match, 0 drops).
 
 The failure mode is **beacon-specific operator experience**: discovery required a 5.5-minute generic survey, manual JSON inspection, and offline hex decoding. Automatic identification of major/minor, Eddystone phase, and rotation did not occur.
 
@@ -44,8 +44,8 @@ Use this profile for all acceptance tests unless a lab fixture specifies otherwi
 
 | Field | Value |
 |---|---|
-| **MAC (deployed)** | `10:20:BA:46:AE:D5` |
-| **MAC (documented — wrong)** | `10:20:BA:46:AE:D6` |
+| **MAC (deployed)** | `AA:BB:CC:DE:01:03` |
+| **MAC (documented — wrong)** | `AA:BB:CC:DE:01:04` |
 | **Local name** | `ESP32-S3-Beacon` |
 | **OUI** | `10:20:BA` |
 | **Rotation period** | ~98 seconds |
@@ -59,7 +59,7 @@ Use this profile for all acceptance tests unless a lab fixture specifies otherwi
 
 | Field | Value |
 |---|---|
-| MAC | `10:20:BA:46:1A:0D` |
+| MAC | `AA:BB:CC:DE:01:02` |
 | Name | `ESP32-S3-GW` |
 | UUID | `6E5F0005-B5A3-F393-E0A9-E50E24DCCA9E` |
 
@@ -80,9 +80,9 @@ Results:
 
 | MAC | Name | Sightings | RSSI avg | Beacon payloads |
 |---|---|---|---|---|
-| `10:20:BA:46:AE:D5` | ESP32-S3-Beacon | 11/11 | -34 dBm | FEAA UUID; mfg `0xFFFF`=`000100a9c5` |
-| `10:20:BA:46:1A:0D` | ESP32-S3-GW | 11/11 | -55 dBm | UUID `6E5F0005-...` only |
-| `10:20:BA:46:AE:D6` | — | **0** | — | **Never seen** |
+| `AA:BB:CC:DE:01:03` | ESP32-S3-Beacon | 11/11 | -34 dBm | FEAA UUID; mfg `0xFFFF`=`000100a9c5` |
+| `AA:BB:CC:DE:01:02` | ESP32-S3-GW | 11/11 | -55 dBm | UUID `6E5F0005-...` only |
+| `AA:BB:CC:DE:01:04` | — | **0** | — | **Never seen** |
 
 ### 3.2 What bleep did / did not do automatically
 
@@ -99,7 +99,7 @@ Results:
 ### 3.3 Proven not at fault
 
 - bleep ≡ BlueZ device enumeration (0 devices dropped in parity test)
-- Survey pipeline captures manufacturer/service data for other beacons (e.g. Apple mfg on `46:83:8B:55:44:3F`, Signify on `F0:98:7D:0A:05:07`)
+- Survey pipeline captures manufacturer/service data for other beacons (e.g. Apple mfg on `AA:BB:CC:DE:01:05`, Signify on `AA:BB:CC:DE:01:07`)
 - `adv_dissect.py` correctly decodes standard iBeacon and Eddystone when canonical payloads are present (20/20 unit tests pass)
 
 ---
@@ -181,7 +181,7 @@ if cid == COMPANY_ID__APPLE:
 _adapter.set_discovery_filter({"DuplicateData": False})
 ```
 
-BlueZ (`workDir/BlueZDocs/org.bluez.Adapter.5`): **`DuplicateData=true` disables duplicate suppression** and generates `PropertiesChanged` for each ManufacturerData/ServiceData discovery. Current naggy may be *less* chatty than passive, opposite of intent.
+BlueZ (`BlueZDocs/org.bluez.Adapter.5`): **`DuplicateData=true` disables duplicate suppression** and generates `PropertiesChanged` for each ManufacturerData/ServiceData discovery. Current naggy may be *less* chatty than passive, opposite of intent.
 
 **Affected:**
 
@@ -204,7 +204,7 @@ BlueZ (`workDir/BlueZDocs/org.bluez.Adapter.5`): **`DuplicateData=true` disables
 _Adapter().set_discovery_filter({"Address": target_mac.upper()})
 ```
 
-Reference: `workDir/BlueZDocs/org.bluez.Adapter.rst` — `Pattern` property.
+Reference: `BlueZDocs/org.bluez.Adapter.rst` — `Pattern` property.
 
 Filter is silently ignored; pokey scans all devices then client-filters.
 
@@ -232,7 +232,7 @@ Filter is silently ignored; pokey scans all devices then client-filters.
 
 ### G8 — AdvertisementMonitor unavailable / inconsistently documented
 
-**Problem:** `python -m bleep advertise-monitor caps` returned empty on validation host (no kernel pattern support). Best path for targeted iBeacon/Eddystone filtering (`workDir/BlueZScripts/example-adv-monitor`) unusable without BlueZ `-E`. Some docs still reference deprecated `bleep monitor` command name.
+**Problem:** `python -m bleep advertise-monitor caps` returned empty on validation host (no kernel pattern support). Best path for targeted iBeacon/Eddystone filtering (`BlueZScripts/example-adv-monitor`) unusable without BlueZ `-E`. Some docs still reference deprecated `bleep monitor` command name.
 
 **Affected:**
 
@@ -450,7 +450,7 @@ Fallback: if `SetDiscoveryFilter` rejects `Pattern`, log warning and rely on cli
 **Scan output format (proposed):**
 
 ```
-10:20:BA:46:AE:D5 (ESP32-S3-Beacon) [public] -34 dBm  [ibeacon_compact m=1/i=169 tx=-59] [feaa]
+AA:BB:CC:DE:01:03 (ESP32-S3-Beacon) [public] -34 dBm  [ibeacon_compact m=1/i=169 tx=-59] [feaa]
 ```
 
 **`db show` changes:**
@@ -462,7 +462,7 @@ Fallback: if `SetDiscoveryFilter` rejects `Pattern`, log warning and rely on cli
 **Survey `--live` additions:**
 
 ```
-[survey] round 3 | 6 devices | NEW 10:20:BA:46:AE:D5 [ibeacon_compact m=1/i=169] [feaa-pending]
+[survey] round 3 | 6 devices | NEW AA:BB:CC:DE:01:03 [ibeacon_compact m=1/i=169] [feaa-pending]
 ```
 
 **Files to modify:**
@@ -549,7 +549,7 @@ Fallback: if `SetDiscoveryFilter` rejects `Pattern`, log warning and rely on cli
 ```bash
 python -m bleep beacon-identification --oui 10:20:BA --duration 120 --live
 ```
-- [ ] Lists `10:20:BA:46:AE:D5` with name `ESP32-S3-Beacon`
+- [ ] Lists `AA:BB:CC:DE:01:03` with name `ESP32-S3-Beacon`
 - [ ] Finds D5 when operator passes wrong MAC `--oui 10:20:BA:46:AE` (D6 never required)
 - [ ] JSON output includes decoded beacon fields (not raw hex only)
 - [ ] Ranks D5 above GW (`46:1A:0D`) by beacon-evidence score
@@ -557,7 +557,7 @@ python -m bleep beacon-identification --oui 10:20:BA --duration 120 --live
 #### S2 — compact iBeacon decode
 
 ```bash
-python -m bleep db show 10:20:BA:46:AE:D5
+python -m bleep db show AA:BB:CC:DE:01:03
 ```
 - [ ] Shows `Protocols: ibeacon_compact` (or `ibeacon`)
 - [ ] Shows `Major: 1  Minor: 169  Tx: -59`
@@ -589,7 +589,7 @@ python -m bleep --check-env --probe-duplicate-data
 #### S6 — pokey Pattern
 
 ```bash
-python -m bleep scan --variant pokey --target 10:20:BA:46:AE:D5 --timeout 30
+python -m bleep scan --variant pokey --target AA:BB:CC:DE:01:03 --timeout 30
 ```
 - [ ] Output shows only AE:D5 (no unrelated MACs per round)
 - [ ] No `Address` key sent to SetDiscoveryFilter (verify via debug log)
@@ -597,7 +597,7 @@ python -m bleep scan --variant pokey --target 10:20:BA:46:AE:D5 --timeout 30
 #### S7 — inline detail
 
 ```bash
-python -m bleep scan -d 10:20:BA:46:AE:D5 --timeout 30
+python -m bleep scan -d AA:BB:CC:DE:01:03 --timeout 30
 ```
 - [ ] Single-line output includes `[ibeacon_compact m=1/i=169 tx=-59]` and `[feaa]`
 - [ ] `db show` (without `--full`) renders decoded block
@@ -626,7 +626,7 @@ python -m bleep uuid-lookup 6E5F0001-B5A3-F393-E0A9-E50E24DCCA9E
 
 ### 6.2 End-to-end acceptance scenario
 
-**Precondition:** Target beacon deployed and advertising at `10:20:BA:46:AE:D5`.
+**Precondition:** Target beacon deployed and advertising at `AA:BB:CC:DE:01:03`.
 
 **Command (single operator action, no manual JSON inspection):**
 
@@ -645,7 +645,7 @@ python -m bleep beacon-identification \
 
 | # | Criterion |
 |---|---|
-| 1 | Finds `10:20:BA:46:AE:D5` within 120 s |
+| 1 | Finds `AA:BB:CC:DE:01:03` within 120 s |
 | 2 | Reports `major=1 minor=169 tx=-59` without manual hex decode |
 | 3 | Reports Eddystone phase (`eddystone` with URL or `eddystone_pending`) |
 | 4 | Sets `fingerprint_changed: true` over 300 s |
@@ -676,7 +676,7 @@ python -m bleep beacon-identification \
   },
   "candidates": [
     {
-      "address": "10:20:BA:46:AE:D5",
+      "address": "AA:BB:CC:DE:01:03",
       "name": "ESP32-S3-Beacon",
       "score": 95,
       "sightings": 20,
@@ -763,10 +763,10 @@ python -m bleep beacon-identification \
 | Survey mode | `bleep/docs/survey_mode.md` |
 | BLE scan variants | `bleep/docs/ble_scan_modes.md` |
 | Adv monitor | `bleep/docs/adv_monitor.md` |
-| BlueZ Device1 properties | `workDir/BlueZDocs/org.bluez.Device.rst` |
-| BlueZ SetDiscoveryFilter | `workDir/BlueZDocs/org.bluez.Adapter.rst` |
-| BlueZ adv monitor example | `workDir/BlueZScripts/example-adv-monitor` |
-| BlueZ discovery example | `workDir/BlueZScripts/test-discovery` |
+| BlueZ Device1 properties | `BlueZDocs/org.bluez.Device.rst` |
+| BlueZ SetDiscoveryFilter | `BlueZDocs/org.bluez.Adapter.rst` |
+| BlueZ adv monitor example | `BlueZScripts/example-adv-monitor` |
+| BlueZ discovery example | `BlueZScripts/test-discovery` |
 | Dissector implementation | `bleep/analysis/adv_dissect.py` |
 | Survey implementation | `bleep/modes/survey.py` |
 | Scan implementation | `bleep/ble_ops/le/scan.py` |
@@ -792,4 +792,4 @@ python -m bleep beacon-identification \
 
 ---
 
-*Document version: 1.0 — generated from live beacon-identification validation against `10:20:BA:46:AE:D5` (2026-08-12).*
+*Document version: 1.0 — generated from live beacon-identification validation against `AA:BB:CC:DE:01:03` (2026-08-12).*

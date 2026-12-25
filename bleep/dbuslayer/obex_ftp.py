@@ -36,6 +36,7 @@ from bleep.dbuslayer._obex_common import (
     poll_obex_transfer as _poll_transfer,
     unwrap_dbus as _unwrap,
     obex_session_error as _obex_session_error,
+    build_session_args as _build_session_args,
 )
 from bleep.core.errors import BLEEPError, map_dbus_error
 from bleep.bt_ref.constants import RESULT_ERR_WRONG_STATE
@@ -65,10 +66,16 @@ class FtpSession:
                 RESULT_ERR_WRONG_STATE,
             ) from exc
 
+        # Modular interaction-path gate: confirm obexd/session-bus reachability
+        # before creating the FTP session (non-breaking — only hard-fails when
+        # obexd cannot be reached, which would fail CreateSession anyway).
+        from bleep.core.interaction import require_path
+        require_path("obex-ftp")
+
         print_and_log(f"[FTP] Creating session → {self.mac}", LOG__DEBUG)
         try:
             self._session_path = self._client.CreateSession(
-                self.mac, {"Target": "ftp"}
+                self.mac, _build_session_args("ftp")
             )
         except dbus.exceptions.DBusException as exc:
             raise _obex_session_error(

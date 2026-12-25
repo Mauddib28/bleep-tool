@@ -1,0 +1,17 @@
+{
+  "name": "iphone-se",
+  "manufacturer": "Apple",
+  "model": "iPhone SE",
+  "revision": "1.0",
+  "fallback": "ERROR",
+  "operator": "Verizon",
+  "subscriber_number": "+15555550123",
+  "hfp": {
+    "ag_features": ["3way", "ecnr", "reject", "ecs", "extended_errors", "codec_neg", "hf_indicators"],
+    "codecs": ["cvsd", "msbc"],
+    "indicators": {"service": 1, "signal": 5, "roam": 0, "battchg": 4},
+    "chld": ["0", "1", "1x", "2", "2x", "3"],
+    "unavailable": ["AT+CGSN"]
+  },
+  "scenario": "incoming_call"
+}

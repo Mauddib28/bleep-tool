@@ -4,6 +4,8 @@
 **Status:** Reference — findings from BlueZ 5.x source code audit and live testing
 **Scope:** `Network1.Connect()` client lifetime, `NetworkServer1.Register()` server
 lifetime, BNEP transport reliability, and comparison with Agent Pairing D-Bus issues
+**See also:** [`pan_privilege_model.md`](pan_privilege_model.md) — root/sudo requirements
+(PAN D-Bus calls need no root; only module/bridge/`btmon` do).
 
 ---
 
@@ -32,26 +34,37 @@ or immediately drops the PAN role negotiation.
 
 ## 2  BlueZ Source Evidence
 
-All file paths below are relative to the BlueZ source tree (`workDir/bluez/`).
+All file paths below are relative to the BlueZ source tree (`bluez/`).
 
 ### 2.1  Client: `profiles/network/connection.c`
 
 This file implements the `Network1` D-Bus interface (the client/per-device side).
 
-**Key function:** `connection_connect()` — handler for `Network1.Connect(role)`
+**Key functions:** the `Network1.Connect(role)` D-Bus method is dispatched to
+`local_connect()` (the `GDBUS_ASYNC_METHOD("Connect", …, local_connect)` entry
+in the method table, `connection.c:482-485`), **not** to `connection_connect()`.
+`local_connect()` (`connection.c:266`) resolves `btd_device_get_service(role_uuid)`
+and, if that is `NULL`, returns `org.bluez.Error.NotSupported` (`connection.c:288-290`)
+— this is the stale-SDP failure the bench harness guards against. Only on success
+does it call the **internal** `connection_connect()` (`connection.c:308`), which
+opens the L2CAP/BNEP socket to `BNEP_PSM` at `BT_IO_SEC_MEDIUM` (forcing a bond,
+`connection.c:329-330`) with the local role fixed to PANU
+(`bnep_new(sk, BNEP_SVC_PANU, …)`, `connection.c:245`). `connection_connect()` is
+also the `btd_profile.connect` callback wired for the panu/gn/nap profiles in
+`manager.c`.
 
 The connection flow is:
 
 ```
-Network1.Connect(role)
-  → connection_connect()         [connection.c]
-    → bt_bnep_connect()          [bnep.c — L2CAP socket + BNEP setup]
-      → bnep_setup_cb()          [callback on BNEP handshake completion]
-        → bnep_if_up()           [brings up the bnep0 interface]
+Network1.Connect(role)  [D-Bus method, table @ connection.c:482-485]
+  → local_connect()              [connection.c:266 — role→service lookup, NotSupported gate]
+    → connection_connect()       [connection.c:308 — internal L2CAP/BNEP, SEC_MEDIUM, local role PANU]
+      → bt_io_connect() → BNEP_PSM → BNEP setup → bnep interface up
 ```
 
-**Critical finding:** `connection_connect()` does **not** call
-`g_dbus_add_disconnect_watch()` on `dbus_message_get_sender(msg)`.  The
+**Critical finding:** the client connect path (`local_connect` / `connection_connect`)
+does **not** call `g_dbus_add_disconnect_watch()` on `dbus_message_get_sender(msg)`
+— unlike the server `Register` path, which does (`server.c`). The
 connection's lifetime is managed by:
 
 - `device_add_disconnect_watch()` — watches the **Bluetooth device** disconnect
@@ -113,11 +126,11 @@ earlier BlueZ version.
 
 The reference test scripts reinforce the confusion:
 
-- `workDir/BlueZScripts/test-network` (PAN client) — calls `time.sleep()` in a
+- `BlueZScripts/test-network` (PAN client) — calls `time.sleep()` in a
   loop after `Connect()`, suggesting the authors believed the connection needed
   the process alive.  However, based on the source code, this sleep is
   unnecessary for maintaining the BNEP connection itself.
-- `workDir/BlueZScripts/test-nap` (PAN server) — calls `mainloop.run()` after
+- `BlueZScripts/test-nap` (PAN server) — calls `mainloop.run()` after
   `Register()`.  This IS required because the server registration has a
   disconnect watch.
 
@@ -127,7 +140,7 @@ The reference test scripts reinforce the confusion:
 
 ### 3.1  Observed behaviour
 
-Testing against device `84:5F:04:45:36:12` from BLEEP debug mode:
+Testing against device `AA:BB:CC:DE:01:06` from BLEEP debug mode:
 
 ```
 cpan connect panu
@@ -272,7 +285,7 @@ phone (NAP server) for internet tethering.  In this case, BLEEP should connect
 with role `nap` (requesting the remote's NAP service):
 
 ```bash
-python -m bleep.cli classic-pan connect <PHONE_MAC> --role nap
+python -m bleep classic-pan connect <PHONE_MAC> --role nap
 ```
 
 ### 5.4  PAN server requirements (hosting from BLEEP)
@@ -321,7 +334,7 @@ When a PAN `connect` fails (post-verification catches it), run through:
 
 6. **Try the BlueZ reference script directly:**
    ```bash
-   sudo python3 workDir/BlueZScripts/test-network <MAC> nap
+   sudo python3 BlueZScripts/test-network <MAC> nap
    ```
    If this also fails, the issue is between BlueZ and the remote device — not
    in BLEEP's code.

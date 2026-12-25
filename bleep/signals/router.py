@@ -7,6 +7,8 @@ and executing the associated actions.
 import csv
 import json
 import os
+import socket
+import tempfile
 import threading
 import time
 from datetime import datetime
@@ -23,6 +25,81 @@ from bleep.signals.capture_config import (
     SignalType,
     ActionType,
 )
+
+
+# ---------------------------------------------------------------------------
+# SIG-7: FORWARD / TRANSFORM helpers (module-level, testable).
+# ---------------------------------------------------------------------------
+
+def _json_safe(signal_data: Dict[str, Any]) -> Dict[str, Any]:
+    """Shallow copy of *signal_data* with a bytes ``value`` hex-encoded (JSON-safe)."""
+    out = dict(signal_data)
+    v = out.get("value")
+    if isinstance(v, (bytes, bytearray)):
+        out["value"] = bytes(v).hex()
+    return out
+
+
+def transform_value(value: Any, ttype: str) -> Any:
+    """Decode a signal value per *ttype* (SIG-7 TRANSFORM). Pure; never raises.
+
+    ``hex`` (bytes→hex), ``ascii``/``utf8`` (bytes→text, replacement), ``int``/``int_le``
+    (little-endian), ``int_be`` (big-endian), ``profile`` (best-effort profile decode,
+    falling back to hex). Unknown types return the value unchanged.
+    """
+    b = bytes(value) if isinstance(value, (bytes, bytearray)) else None
+    try:
+        if ttype == "hex":
+            return b.hex() if b is not None else str(value)
+        if ttype in ("ascii", "utf8", "utf-8"):
+            return b.decode("utf-8", "replace") if b is not None else str(value)
+        if ttype in ("int", "int_le"):
+            return int.from_bytes(b, "little") if b is not None else int(value)
+        if ttype == "int_be":
+            return int.from_bytes(b, "big") if b is not None else int(value)
+        if ttype == "profile":
+            try:
+                from bleep.analysis.aoi_analyser import _try_profile_decode
+                decoded = _try_profile_decode("", b if b is not None else value)
+                if decoded:
+                    return decoded
+            except Exception:  # noqa: BLE001
+                pass
+            return b.hex() if b is not None else str(value)
+    except Exception:  # noqa: BLE001
+        return value
+    return value
+
+
+def _forward_unix(payload: str, params: Dict[str, Any]) -> None:
+    """Send *payload* to a Unix socket at ``params['path']`` (DGRAM, then STREAM)."""
+    path = params.get("path")
+    if not path:
+        raise ValueError("forward(unix) requires a 'path' parameter")
+    data = payload.encode("utf-8") + b"\n"
+    try:
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+        try:
+            s.sendto(data, path)
+        finally:
+            s.close()
+    except (ConnectionRefusedError, OSError):
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        try:
+            s.connect(path)
+            s.sendall(data)
+        finally:
+            s.close()
+
+
+def _forward_syslog(payload: str, params: Dict[str, Any]) -> None:
+    """Emit *payload* to the local syslog (ident ``bleep``)."""
+    import syslog
+    syslog.openlog(ident=params.get("ident", "bleep"))
+    try:
+        syslog.syslog(syslog.LOG_INFO, payload)
+    finally:
+        syslog.closelog()
 
 
 class ActionExecutor:
@@ -140,15 +217,15 @@ class ActionExecutor:
             filepath: Path to the CSV file
             signal_data: Signal data to save
         """
-        # Convert value to string if it's bytes
+        # Serialize from LOCAL copies — never mutate the routed signal_data. It is shared across
+        # every action of every matching route, so mutating 'value' (bytes->hex) here would corrupt
+        # a later TRANSFORM on the same signal (which decodes the original bytes). File output is
+        # unchanged (hex string).
         value = signal_data.get('value', None)
-        if isinstance(value, bytes):
-            signal_data['value'] = value.hex()
-        
-        # Add timestamp if not present
-        if 'timestamp' not in signal_data:
-            signal_data['timestamp'] = datetime.now().isoformat()
-        
+        value_out = value.hex() if isinstance(value, (bytes, bytearray)) else (
+            '' if value is None else value)
+        timestamp = signal_data.get('timestamp') or datetime.now().isoformat()
+
         # Get or create CSV writer
         if filepath not in self._csv_writers:
             # Check if file exists to determine if we need to write headers
@@ -170,14 +247,14 @@ class ActionExecutor:
         # Get writer
         writer = self._csv_writers[filepath]
         
-        # Write data row
+        # Write data row (from local copies; signal_data is left untouched)
         row = [
-            signal_data.get('timestamp', datetime.now().isoformat()),
+            timestamp,
             signal_data.get('signal_type', ''),
             signal_data.get('path', ''),
             signal_data.get('interface', ''),
             signal_data.get('property_name', ''),
-            signal_data.get('value', ''),
+            value_out,
             signal_data.get('device_mac', ''),
             signal_data.get('service_uuid', ''),
             signal_data.get('char_uuid', '')
@@ -192,15 +269,16 @@ class ActionExecutor:
             filepath: Path to the JSON file
             signal_data: Signal data to save
         """
-        # Convert value to string if it's bytes
-        value = signal_data.get('value', None)
-        if isinstance(value, bytes):
-            signal_data['value'] = value.hex()
-        
-        # Add timestamp if not present
-        if 'timestamp' not in signal_data:
-            signal_data['timestamp'] = datetime.now().isoformat()
-        
+        # Build a LOCAL record — never mutate the routed signal_data (shared across every action of
+        # every matching route; a later TRANSFORM must still see the original bytes). File output
+        # is unchanged (bytes->hex, timestamp filled).
+        record = dict(signal_data)
+        value = record.get('value', None)
+        if isinstance(value, (bytes, bytearray)):
+            record['value'] = bytes(value).hex()
+        if not record.get('timestamp'):
+            record['timestamp'] = datetime.now().isoformat()
+
         # Load existing data if file exists
         data = []
         if os.path.exists(filepath):
@@ -210,13 +288,27 @@ class ActionExecutor:
             except json.JSONDecodeError:
                 # File exists but is not valid JSON, start fresh
                 data = []
-        
+
         # Append new data
-        data.append(signal_data)
-        
-        # Write back to file
-        with open(filepath, 'w') as f:
-            json.dump(data, f, indent=2)
+        data.append(record)
+
+        # Write back atomically (P4): dump to a sibling temp file in the same
+        # directory, then os.replace() it into place. A crash / ENOSPC between
+        # truncate and flush can no longer corrupt or empty the existing capture
+        # file — the original stays intact until the atomic rename succeeds.
+        # (Same temp+os.replace precedent as the survey writer.)
+        dir_ = os.path.dirname(os.path.abspath(filepath)) or "."
+        fd, tmp = tempfile.mkstemp(prefix=".signal-", suffix=".json.tmp", dir=dir_)
+        try:
+            with os.fdopen(fd, 'w') as f:
+                json.dump(data, f, indent=2)
+            os.replace(tmp, filepath)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
     
     def _execute_callback(self, action: SignalAction, signal_data: Dict[str, Any]) -> None:
         """Execute a CALLBACK action.
@@ -250,28 +342,39 @@ class ActionExecutor:
             print_and_log(f"[ERROR] Failed to store signal in database: {e}", LOG__DEBUG)
     
     def _execute_forward(self, action: SignalAction, signal_data: Dict[str, Any]) -> None:
-        """Execute a FORWARD action.
-        
-        Args:
-            action: Action to execute
-            signal_data: Signal data to forward
+        """Execute a FORWARD action (SIG-7): egress the signal to an external sink.
+
+        ``action.parameters``: ``transport`` = ``unix`` (``path``) | ``syslog`` (``ident``).
+        The JSON payload is bytes-safe. Egress is ROE-sensitive, so a misconfigured or
+        failing transport is logged, never raised.
         """
-        # This would typically forward the signal to another system
-        # For now, just log that we would forward it
-        target = action.parameters.get('target', 'unknown')
-        print_and_log(f"[FORWARD] Would forward signal to {target}", LOG__DEBUG)
-    
+        params = action.parameters or {}
+        transport = params.get("transport", "unix")
+        try:
+            payload = json.dumps(_json_safe(signal_data), default=str)
+            if transport == "syslog":
+                _forward_syslog(payload, params)
+            elif transport in ("unix", "socket"):
+                _forward_unix(payload, params)
+            else:
+                print_and_log(f"[FORWARD] unknown transport {transport!r}", LOG__DEBUG)
+                return
+            print_and_log(f"[FORWARD] {transport}: {signal_data.get('path', '')}", LOG__DEBUG)
+        except Exception as e:  # noqa: BLE001
+            print_and_log(f"[FORWARD] failed ({transport}): {e}", LOG__DEBUG)
+
     def _execute_transform(self, action: SignalAction, signal_data: Dict[str, Any]) -> None:
-        """Execute a TRANSFORM action.
-        
-        Args:
-            action: Action to execute
-            signal_data: Signal data to transform
+        """Execute a TRANSFORM action (SIG-7): decode the value and annotate the signal.
+
+        ``action.parameters['type']`` selects the decode (``hex``/``ascii``/``int``/
+        ``int_le``/``int_be``/``profile``); the result is stored under
+        ``signal_data['transformed']`` so chained actions (LOG/SAVE/FORWARD) can use it.
         """
-        # This would typically transform the signal and then perform another action
-        # For now, just log that we would transform it
-        transform_type = action.parameters.get('type', 'unknown')
-        print_and_log(f"[TRANSFORM] Would apply {transform_type} transformation", LOG__DEBUG)
+        ttype = (action.parameters or {}).get("type", "hex")
+        decoded = transform_value(signal_data.get("value"), ttype)
+        signal_data["transformed"] = decoded
+        signal_data["transform_type"] = ttype
+        print_and_log(f"[TRANSFORM:{ttype}] {signal_data.get('path', '')}: {decoded}", LOG__DEBUG)
     
     def close(self) -> None:
         """Close all open file handles."""

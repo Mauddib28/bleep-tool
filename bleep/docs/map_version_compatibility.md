@@ -101,9 +101,42 @@ parsing capabilities rather than full OBEX-level negotiation.
    the remote device supports. Features beyond bit 5 are unavailable
    through BlueZ `obexd`.
 
+## Robust folder navigation & graceful errors (discovery-first, 2026-10-08)
+
+Devices differ in folder layout, stack behavior, and which operations they
+implement. BLEEP therefore **discovers structure before interacting** rather than
+assuming a fixed layout:
+
+- **Folder resolution (`resolve_folder`).** A shorthand such as `inbox` is resolved
+  against the device's *discovered* tree to its real absolute path (standard
+  devices: `telecom/msg/inbox`; non-standard devices: wherever it actually lives).
+  An ambiguous shorthand lists candidates; a miss lists the available folders.
+  Explicit paths (`telecom/msg/sent`) navigate directly. This fixes the historical
+  bare-`list` failure (default `inbox` was navigated relative to the MAS **root**,
+  where it does not exist).
+- **Portable navigation (`navigate_to`).** Resets to root, then descends **one
+  `SetFolder` per segment** — so it works whether or not a stack accepts a
+  multi-segment `SetFolder` in one call (the spec does not guarantee it). A failed
+  segment names the segment and lists the folders that *were* available there.
+- **Graceful, typed errors (`classify_map_error`).** `Not Found` → discovery hint;
+  **`Not Implemented` (e.g. UpdateInbox on many phones) → non-fatal**; permission
+  errors → "grant *Message Access* on the device"; transient `Timed out` → wake/
+  retry hint rather than an opaque failure.
+- **Capability-adaptive filters/instances.** A `--type` filter is dropped with a
+  warning when the device advertises `SupportedTypes` that exclude it (and passed
+  through when the device advertises none — common on older BlueZ, so it never
+  blocks). On multi-instance devices the SMS/MMS-capable MAS is preferred unless
+  `--instance` is given.
+
+**Samsung SM-G891A testbed (BlueDroid, MAP MSE 1.2):** standard `telecom/msg/*`
+tree; reports **no** `SupportedTypes` (gating passes through); **UpdateInbox →
+`Not Implemented`** (handled non-fatally); large `inbox` (100+) is prone to a
+transient obexd `Timed out waiting for response` under rapid sessions (retriable).
+
 ## Future Work
 
 - Investigate patching `obexd` or using an alternative OBEX library to
   include `MapSupportedFeatures` in the Connect request.
 - Consider a BLEEP-native OBEX/MAP implementation that bypasses `obexd`
   for full MAP version negotiation.
+- Apply the same discovery-first folder resolution to `get`/`download-all`.

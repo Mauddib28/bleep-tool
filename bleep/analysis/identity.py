@@ -39,9 +39,63 @@ __all__ = [
     "is_mac_shaped",
     "normalize_mac",
     "classify_name",
+    "classify_ble_address",
+    "ADDR_SUBTYPES",
 ]
 
 STRATEGIES = ("name", "name_mfr", "payload")
+
+# BLE address sub-types. A BR/EDR or LE *public* address is a global, stable
+# identifier. A *random* address encodes its kind in the top two bits of the
+# most-significant octet (Core spec, Vol 6 Part B §1.3):
+#   0b11 -> static random          (stable until power-cycle / re-randomise)
+#   0b01 -> resolvable private      (RPA; rotates, resolvable with the IRK)
+#   0b00 -> non-resolvable private  (NRPA; rotates, unlinkable without payload)
+# 0b10 is reserved. The sub-type drives address-type-aware retention: NRPA/RPA
+# adv-only rows are disposable; public / static-random / resolved are durable.
+ADDR_SUBTYPES = ("public", "static-random", "rpa", "nrpa", "unknown")
+
+
+def classify_ble_address(mac: Any, addr_type: Any = None, *, assume_random: bool = False) -> str:
+    """Return the BLE address sub-type for *mac* / *addr_type*.
+
+    One of :data:`ADDR_SUBTYPES`. A ``public`` ``addr_type`` is reported as
+    ``"public"`` without inspecting the bits. A ``random`` ``addr_type`` is
+    sub-classified from the top two bits of the MSB (Core Vol 6 Part B §1.3).
+
+    The top-two-bits sub-type (static-random / RPA / NRPA) is **only meaningful for a
+    random address** — a public (BR/EDR or LE-public) address's MSB bits are not an
+    address-type field. So when ``addr_type`` is **unknown / ``None`` / anything other
+    than ``public`` or ``random``** this returns ``"unknown"`` rather than guessing a
+    random sub-type from the bits (which previously mislabeled public/classic addresses,
+    e.g. a CSR ``00:01:95:…`` as ``nrpa`` — feeding address-type-aware retention). Pass
+    ``assume_random=True`` to force the bit sub-classification when the caller already
+    knows (or only cares) that the address is random — e.g. the IRK RPA-shape guard,
+    which must still detect an RPA from the bits alone. A malformed MAC yields
+    ``"unknown"``.
+    """
+    at = str(addr_type).strip().lower() if addr_type is not None else ""
+    if at == "public":
+        return "public"
+    if at != "random" and not assume_random:
+        # Unknown / None / non-random addr_type: do not guess a random sub-type from the
+        # MSB bits (they are not an address-type field for a public address).
+        return "unknown"
+    norm = normalize_mac(mac) if isinstance(mac, str) else ""
+    if len(norm) != 12:
+        return "unknown"
+    try:
+        msb = int(norm[0:2], 16)
+    except ValueError:
+        return "unknown"
+    top2 = msb >> 6
+    if top2 == 0b11:
+        return "static-random"
+    if top2 == 0b01:
+        return "rpa"
+    if top2 == 0b00:
+        return "nrpa"
+    return "unknown"  # 0b10 reserved
 
 _PLACEHOLDER_NAMES = frozenset({"", "unknown", "unknown device"})
 

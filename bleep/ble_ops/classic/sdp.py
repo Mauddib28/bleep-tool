@@ -68,7 +68,6 @@ if SDP discovery yields no records / *sdptool* exits with an error.
 """
 
 import re
-import shutil
 import subprocess
 import xml.etree.ElementTree as ET
 
@@ -97,6 +96,7 @@ _SDP_PRIMARY_LANG_BASE = 0x0100
 __all__ = [
     "build_svc_map",
     "discover_service_channel",
+    "discover_service_channel_ex",
     "discover_services_sdp",
     "discover_services_sdp_connectionless",
     "format_protocol_descriptors",
@@ -113,15 +113,38 @@ except ImportError:
 # ---------------------------------------------------------------------------
 
 
-def _discover_services_dbus(mac_address: str, timeout: int = 5) -> List[Dict[str, Any]]:
+def _sdptool_adapter_args(adapter: Optional[str]) -> List[str]:
+    """Return ``['-i', hciX]`` for an sdptool invocation when *adapter* is an hciN
+    controller name, else ``[]`` (M-1b).
+
+    sdptool's ``-i`` selects the local controller the SDP request originates from.
+    Only the bare ``hciN`` form is accepted; a BD-address or object-path form yields
+    no ``-i`` (sdptool uses the default controller), matching the global preflight.
+    """
+    if adapter and str(adapter).startswith("hci") and "/" not in str(adapter):
+        return ["-i", str(adapter)]
+    return []
+
+
+def _discover_services_dbus(
+    mac_address: str, timeout: int = 5, adapter: Optional[str] = None
+) -> List[Dict[str, Any]]:
     """Try to read SDP records via BlueZ Device1.GetServiceRecords.
 
     Returns empty list if the method is unavailable or record XML misses
     RFCOMM information.  Any exception is caught and logged at DEBUG level –
     callers decide whether to fall back to *sdptool*.
+
+    *adapter* (hciN, M-1b): when given, only a Device1 under that controller's path
+    is used (a bonded peer may have Device1 objects under several adapters); if the
+    device is not known to that adapter, returns ``[]`` so the sdptool ``-i`` path
+    handles it on the chosen controller.
     """
 
     mac_address = mac_address.strip().upper()
+    _want_prefix = None
+    if adapter and str(adapter).startswith("hci") and "/" not in str(adapter):
+        _want_prefix = f"/org/bluez/{adapter}/"
 
     try:
         bus = dbus.SystemBus()
@@ -132,8 +155,9 @@ def _discover_services_dbus(mac_address: str, timeout: int = 5) -> List[Dict[str
             if "org.bluez.Device1" not in ifaces:
                 continue
             if ifaces["org.bluez.Device1"].get("Address", "").upper() == mac_address:
-                device_path = path
-                break
+                if _want_prefix is None or path.startswith(_want_prefix):
+                    device_path = path
+                    break
 
         if not device_path:
             print_and_log("[classic_sdp] Device not found on bus for D-Bus SDP", LOG__DEBUG)
@@ -273,7 +297,7 @@ def _discover_services_dbus(mac_address: str, timeout: int = 5) -> List[Dict[str
                             supported_message_types = int(mt_elem.text, 0)
                         except (ValueError, AttributeError):
                             pass
-                elif attr_id == "0x0317":  # MapSupportedFeatures
+                elif attr_id in ("0x0317", "0x0311"):  # MAP / HFP SupportedFeatures
                     sf_elem = attr.find("uint32") or attr.find("uint16")
                     if sf_elem is not None:
                         try:
@@ -372,7 +396,8 @@ def format_protocol_descriptors(pdl: Optional[List[Dict[str, Any]]]) -> str:
 # Helpers
 # ---------------------------------------------------------------------------
 
-_SDPTOOL_PATH: Optional[str] = shutil.which("sdptool")
+from bleep.core.tooling import tool_path as _tool_path
+_SDPTOOL_PATH: Optional[str] = _tool_path("sdptool")
 
 
 def _ensure_sdptool() -> str:
@@ -382,21 +407,22 @@ def _ensure_sdptool() -> str:
     return _SDPTOOL_PATH
 
 
-def discover_service_channel(
+def _sdptool_service_channel(
     mac_address: str,
     uuid_short: str,
+    *,
     timeout: int = 15,
+    adapter: Optional[str] = None,
 ) -> Optional[int]:
-    """Run ``sdptool search --bdaddr <MAC> <UUID>`` to find the RFCOMM channel.
+    """Deprecated ``sdptool search`` RFCOMM-channel fallback (keyword search).
 
-    Targeted single-service lookup — more reliable than full ``browse`` on
-    devices whose SDP records confuse the bulk parser (e.g. SCH-U365).
-
-    Returns the RFCOMM channel number, or ``None`` if not found.
+    Extracted verbatim from :func:`discover_service_channel` (plan §2a T2) so that
+    helper AND :func:`discover_service_channel_ex` share ONE sdptool shell-out — the
+    sdptool invocation stays single-sourced (it was already the only one in the tree).
+    ``sdptool search`` accepts service *keywords* (HF/HS/…) and historically returned
+    ``None`` for a raw hex UUID; it remains purely as a fallback behind the native
+    UUID search. Returns the RFCOMM channel number, or ``None``. Never raises.
     """
-    mac_address = mac_address.strip().upper()
-    uuid_short = uuid_short.strip().upper().replace("0X", "0x")
-
     try:
         path = _ensure_sdptool()
     except (RuntimeError, NotSupportedError):
@@ -404,7 +430,7 @@ def discover_service_channel(
 
     try:
         proc = subprocess.run(
-            [path, "search", "--bdaddr", mac_address, uuid_short],
+            [path, *_sdptool_adapter_args(adapter), "search", "--bdaddr", mac_address, uuid_short],
             capture_output=True, text=True, timeout=timeout, check=False,
         )
     except subprocess.TimeoutExpired:
@@ -426,6 +452,130 @@ def discover_service_channel(
     return None
 
 
+def discover_service_channel_ex(
+    mac_address: str,
+    uuid_short: str,
+    timeout: int = 15,
+    adapter: Optional[str] = None,
+):
+    """Structured-outcome sibling of :func:`discover_service_channel` (plan §2a T2).
+
+    Returns a :class:`~bleep.ble_ops.classic.channel_resolve.ChannelResolution` that
+    distinguishes *host unreachable* (the SDP server never answered — device off / out
+    of range) from *profile absent* (device answered, no such service) — the
+    distinction the ``-> Optional[int]`` :func:`discover_service_channel` cannot
+    express.
+
+    Behaviour is a strict SUPERSET of :func:`discover_service_channel`, so no
+    resolution method is lost:
+
+    1. native SDP first, via
+       :func:`~bleep.ble_ops.classic.channel_resolve.resolve_rfcomm_channel` (the same
+       ServiceSearchAttributeRequest the old native path issued, now with the error
+       classification layered on);
+    2. on ANY native-miss — host-down included, exactly as
+       :func:`discover_service_channel` does today — the SAME deprecated
+       ``sdptool search`` fallback (:func:`_sdptool_service_channel`); a channel found
+       there overrides the native non-answer.
+
+    Never raises.
+    """
+    from bleep.ble_ops.classic.channel_resolve import (
+        resolve_rfcomm_channel, ChannelResolution,
+    )
+    mac_norm = mac_address.strip().upper()
+    uuid_norm = uuid_short.strip().upper().replace("0X", "0x")
+
+    # (1) Native SDP. resolve_rfcomm_channel defaults to the same ~10 s the old
+    # native_service_channel path used — the ``timeout`` arg historically fed only the
+    # sdptool subprocess, never the native query, so native behaviour is unchanged.
+    resolve = resolve_rfcomm_channel(mac_norm, uuid_norm, adapter=adapter)
+    if resolve.ok:
+        return resolve
+
+    # (2) Deprecated sdptool fallback on EVERY native-miss (preserve today's path —
+    # keyword search may still find a channel the native UUID search missed).
+    ch = _sdptool_service_channel(mac_norm, uuid_norm, timeout=timeout, adapter=adapter)
+    if ch is not None:
+        return ChannelResolution(
+            ch, "found", f"{uuid_norm} via sdptool search", "sdptool", resolve.uuid)
+    return resolve
+
+
+def discover_service_channel(
+    mac_address: str,
+    uuid_short: str,
+    timeout: int = 15,
+    adapter: Optional[str] = None,
+) -> Optional[int]:
+    """Find the RFCOMM channel for a service UUID — **native SDP first**, then sdptool.
+
+    Targeted single-service lookup. The native path
+    (:func:`bleep.ble_ops.classic.sdp_native.native_service_channel`) issues a UUID
+    ServiceSearchAttributeRequest, which **fixes the long-standing bug** where this
+    helper fed a raw hex UUID to ``sdptool search`` — a command that only accepts
+    service *keywords* (HF/HS/…) and so always returned ``None`` for a UUID. The
+    deprecated sdptool search remains as a fallback.
+
+    As of plan §2a T2 this is a thin compatibility wrapper over
+    :func:`discover_service_channel_ex` — identical native+sdptool resolution, with
+    the signature and ``-> Optional[int]`` contract unchanged — so every existing
+    caller (including the SCO audio path in ``hfp_audio.py``) is untouched. Callers
+    that need to tell host-down from profile-absent call ``_ex`` directly.
+
+    Returns the RFCOMM channel number, or ``None`` if not found.
+    """
+    return discover_service_channel_ex(
+        mac_address, uuid_short, timeout=timeout, adapter=adapter).channel
+
+
+# GOEP 2.0 L2CAP PSM is SDP attribute 0x0200 ("GoepL2capPsm") inside a GOEP
+# profile record — PBAP 1.2 §7.1.2, MAP 1.4.3 §7.1.3, FTP/OPP/BIP GOEP 2.1 §9.
+# NOTE 0x0200 is context-dependent (it is GroupID in a BrowseGroupDescriptor
+# record), so it is only meaningful read from within the profile's OWN service
+# record — which is why this searches by the profile UUID, not the whole DB.
+_ATTR_GOEP_L2CAP_PSM = 0x0200
+
+
+def discover_goep_l2cap_psm(
+    mac_address: str,
+    uuid_short: str,
+    timeout: int = 10,
+    adapter: Optional[str] = None,
+) -> Optional[int]:
+    """Return the GOEP 2.0 L2CAP PSM (``GoepL2capPsm``, SDP attr 0x0200) advertised
+    by service *uuid_short*, or ``None`` when the record has none (a GOEP-1.x /
+    RFCOMM-only device, so the caller falls back to RFCOMM).  Never raises.
+
+    Uses the native SDP client (``SdpClient``) with a UUID
+    ServiceSearchAttributeRequest scoped to attribute 0x0200, then reads the PSM
+    from the matched record via :func:`attr_map` — keeping the context-dependent
+    0x0200 collision with BrowseGroupDescriptor GroupID impossible (we only ever
+    read it out of the profile's own record).
+    """
+    mac_address = mac_address.strip().upper()
+    try:
+        uuid_int = int(uuid_short.strip().upper().replace("0X", ""), 16)
+    except (ValueError, AttributeError):
+        return None
+    try:
+        from bleep.ble_ops.classic.sdp_native import SdpClient, attr_map, SdpError
+        with SdpClient(mac_address, adapter=adapter, timeout=float(timeout)) as c:
+            # 32-bit attribute range hi16<<16|lo16 == exactly attr 0x0200.
+            records = c.service_search_attr([uuid_int], [0x02000200])
+    except (OSError, SdpError) as exc:
+        print_and_log(
+            f"[classic_sdp] GoepL2capPsm lookup on {mac_address} for "
+            f"0x{uuid_int:04x} failed ({exc})", LOG__DEBUG)
+        return None
+    for rec in records:
+        if isinstance(rec, list):
+            psm = attr_map(rec).get(_ATTR_GOEP_L2CAP_PSM)
+            if isinstance(psm, int) and psm > 0:
+                return psm
+    return None
+
+
 _SVC_START_RE = re.compile(r"^Service Name:\s*(.*)$", re.MULTILINE)
 _UUID128_RE = re.compile(r"UUID.*?([0-9a-fA-F\-]{36})")  # 128-bit
 # First 16-bit UUID inside "(0xXXXX)" capture group
@@ -434,6 +584,14 @@ _UUID16_RE = re.compile(r"\(0x([0-9A-Fa-f]{4})\)")
 _RFCOMM_RE = re.compile(r"Channel(?:/Port)?[^:]*:\s*(0x[0-9A-Fa-f]+|\d+)")
 # Profile Descriptor List - matches "Version: X" or "Version (Integer): X" or "Version: 0xXX"
 _PROFILE_VERSION_RE = re.compile(r"Version(?:.*?)?:\s*(0x[0-9A-Fa-f]+|\d+)", re.IGNORECASE)
+# One Profile-Descriptor-List entry in sdptool text: a UUID token ("Name" (0xUUID)
+# or a 128-bit UUID) followed by its Version line. [^()]*? keeps the match from
+# spilling into the next entry's UUID parenthesis.
+_PROFILE_DESC_ENTRY_RE = re.compile(
+    r"\(((?:0x)?[0-9A-Fa-f]{4}|[0-9A-Fa-f]{8}-[0-9A-Fa-f]{4}-[0-9A-Fa-f]{4}-"
+    r"[0-9A-Fa-f]{4}-[0-9A-Fa-f]{12})\)[^()]*?Version(?:.*?)?:\s*(0x[0-9A-Fa-f]+|\d+)",
+    re.IGNORECASE | re.DOTALL,
+)
 # Service Version - matches "Service Version: X" or similar
 _SERVICE_VERSION_RE = re.compile(r"Service\s+Version(?:.*?)?:\s*(0x[0-9A-Fa-f]+|\d+)", re.IGNORECASE)
 # Service Description
@@ -498,23 +656,25 @@ def _parse_records(raw_output: str) -> List[Dict[str, Any]]:
             except (ValueError, AttributeError):
                 pass
         
-        # Extract profile descriptors (may appear multiple times in block)
+        # Extract profile descriptors from the "Profile Descriptor List" section.
+        # sdptool prints each profile as:  "Name" (0xUUID)\n    Version: 0xNNNN
+        # The profile UUID is NOT the service-class UUID (e.g. A2DP service 0x110A
+        # -> profile 0x110D, HFP-AG 0x111F -> 0x111E), so parse the section's own
+        # UUID instead of reusing uuid_value.
         profile_descriptors: Optional[List[Dict[str, Any]]] = None
-        profile_versions = _PROFILE_VERSION_RE.findall(block)
-        if profile_versions and uuid_value:
-            # If we found profile versions and have a UUID, create profile descriptors
+        pdl_idx = block.find("Profile Descriptor List")
+        if pdl_idx != -1:
+            pdl_text = block[pdl_idx:]
             profile_list: List[Dict[str, Any]] = []
-            for ver_match in profile_versions:
-                ver_str = ver_match if isinstance(ver_match, str) else (ver_match[0] if ver_match else None)
-                if ver_str:
-                    try:
-                        ver_int = int(ver_str, 16 if ver_str.startswith("0x") else 10)
-                        profile_list.append({
-                            "uuid": uuid_value,
-                            "version": ver_int
-                        })
-                    except (ValueError, AttributeError):
-                        pass
+            for pm in _PROFILE_DESC_ENTRY_RE.finditer(pdl_text):
+                raw_u, ver_str = pm.group(1), pm.group(2)
+                p_uuid = (raw_u.upper() if len(raw_u) == 36
+                          else f"0x{raw_u.upper().replace('0X', '')}")
+                try:
+                    ver_int = int(ver_str, 16 if ver_str.lower().startswith("0x") else 10)
+                except (ValueError, AttributeError):
+                    ver_int = None
+                profile_list.append({"uuid": p_uuid, "version": ver_int})
             if profile_list:
                 profile_descriptors = profile_list
         
@@ -932,7 +1092,7 @@ def _parse_xml_record(xml_text: str) -> Dict[str, Any]:
                 except (ValueError, AttributeError):
                     pass
 
-        elif attr_id == "0x0317":  # MapSupportedFeatures
+        elif attr_id in ("0x0317", "0x0311"):  # MAP / HFP SupportedFeatures
             sf_elem = attr.find("uint32") or attr.find("uint16")
             sf_str = _xml_elem_value(sf_elem)
             if sf_str:
@@ -1004,8 +1164,70 @@ _MERGE_SCALAR_FIELDS = (
 _MERGE_LIST_FIELDS = ("profile_descriptors", "protocol_descriptors")
 
 
+def _discover_services_native(
+    mac_address: str, adapter: Optional[str] = None
+) -> List[Dict[str, Any]]:
+    """Native SDP discovery over L2CAP PSM 0x0001 (no sdptool). Returns the legacy
+    record dicts tagged ``source="native"``, or ``[]`` on any failure (unreachable
+    device, unsupported platform, malformed response) so callers can fall back."""
+    try:
+        from bleep.ble_ops.classic.sdp_native import native_discover_legacy
+    except Exception as exc:  # noqa: BLE001 — import/platform guard
+        print_and_log(f"[classic_sdp] native SDP unavailable ({exc})", LOG__DEBUG)
+        return []
+    return native_discover_legacy(mac_address, adapter=adapter)
+
+
+def sdp_native_parity(
+    mac_address: str, *, adapter: Optional[str] = None, timeout: int = 15
+) -> Dict[str, Any]:
+    """Compare **native SDP** vs **sdptool browse** for one device, record-by-record and
+    field-by-field. The validation harness for retiring sdptool from the default path
+    (SDP Phase F): an operator runs this across many devices and must see, on every one,
+    that the native path **loses nothing** sdptool captured (``native_lossless=True``).
+
+    Returns ``{mac, native_count, sdptool_count, common, native_only, sdptool_only,
+    field_conflicts, native_lossless}``. ``native_only`` (records native finds that sdptool
+    misses — e.g. accessories not in the public browse group) is expected and *good*;
+    ``sdptool_only`` / ``field_conflicts`` are what would block retirement. Never raises.
+    """
+    native = _discover_services_native(mac_address, adapter=adapter)
+    sdptool: List[Dict[str, Any]] = []
+    try:
+        sdptool = _run_sdptool_source(
+            _ensure_sdptool(), "browse", mac_address, timeout, adapter=adapter) or []
+    except (NotSupportedError, RuntimeError, BLEEPError):
+        sdptool = []
+
+    def _key(rec: Dict[str, Any]):
+        h = rec.get("handle")
+        return ("h", h) if h is not None else ("u", rec.get("uuid"), rec.get("name"))
+
+    nmap = {_key(r): r for r in native}
+    smap = {_key(r): r for r in sdptool}
+    common_keys = [k for k in nmap if k in smap]
+    conflicts: List[Dict[str, Any]] = []
+    for k in common_keys:
+        for field in ("uuid", "name", "channel"):
+            nv, sv = nmap[k].get(field), smap[k].get(field)
+            if nv is not None and sv is not None and nv != sv:
+                conflicts.append({"key": str(k), "field": field, "native": nv, "sdptool": sv})
+    sdptool_only = [str(k) for k in smap if k not in nmap]
+    return {
+        "mac": mac_address.strip().upper(),
+        "native_count": len(native),
+        "sdptool_count": len(sdptool),
+        "common": len(common_keys),
+        "native_only": [str(k) for k in nmap if k not in smap],
+        "sdptool_only": sdptool_only,
+        "field_conflicts": conflicts,
+        "native_lossless": not sdptool_only and not conflicts,
+    }
+
+
 def _run_sdptool_source(
-    path: str, source: str, mac_address: str, timeout: int
+    path: str, source: str, mac_address: str, timeout: int,
+    adapter: Optional[str] = None,
 ) -> Optional[List[Dict[str, Any]]]:
     """Run a single *sdptool* source and return its parsed, source-tagged records.
 
@@ -1014,7 +1236,7 @@ def _run_sdptool_source(
     the historical ``auto`` chain (``browse``/``records`` get ``timeout*2``, the
     structured ``xml`` path gets ``timeout``).
     """
-    argv = [path, *_SDPTOOL_SOURCES[source], mac_address]
+    argv = [path, *_sdptool_adapter_args(adapter), *_SDPTOOL_SOURCES[source], mac_address]
     proc_timeout = timeout if source == "xml" else timeout * 2
     try:
         proc = subprocess.run(
@@ -1117,19 +1339,24 @@ def _union_sdp_records(
     return out
 
 
-def _discover_sdp_merged(mac_address: str, timeout: int) -> List[Dict[str, Any]]:
+def _discover_sdp_merged(
+    mac_address: str, timeout: int, adapter: Optional[str] = None
+) -> List[Dict[str, Any]]:
     """Query every available source and union the records (source='merge'/'all')."""
     source_lists: List[tuple] = []
-    dbus_res = _discover_services_dbus(mac_address)  # already tagged source="dbus"
+    dbus_res = _discover_services_dbus(mac_address, adapter=adapter)  # already tagged source="dbus"
     if dbus_res:
         source_lists.append(("dbus", dbus_res))
+    native_res = _discover_services_native(mac_address, adapter=adapter)  # tagged source="native"
+    if native_res:
+        source_lists.append(("native", native_res))
     try:
         path = _ensure_sdptool()
     except (RuntimeError, NotSupportedError):
         path = None
     if path is not None:
         for src in _SDPTOOL_SOURCES:  # browse, xml, records (dict is ordered)
-            recs = _run_sdptool_source(path, src, mac_address, timeout)
+            recs = _run_sdptool_source(path, src, mac_address, timeout, adapter=adapter)
             if recs:
                 source_lists.append((src, recs))
 
@@ -1143,6 +1370,28 @@ def _discover_sdp_merged(mac_address: str, timeout: int) -> List[Dict[str, Any]]
     return merged
 
 
+def discover_services_sdp_cross_query(
+    mac_address: str, *, adapter: Optional[str] = None, timeout: int = 10,
+) -> Dict[str, Any]:
+    """SDP cross-query across multiple *request patterns* with per-pattern provenance.
+
+    Thin wrapper over the native client's :func:`sdp_native.cross_query`: it issues
+    ServiceSearchAttribute (0x06) searches over browse-root / L2CAP / RFCOMM plus a
+    ServiceSearch (0x02) + ServiceAttribute (0x04) handle-walk, and reports which
+    pattern returned which record (``found_by``) + per-record ``discrepancies`` — the
+    tell for a device that serves different SDP records to different request styles.
+    Returns the native cross-query dict; never raises (empty patterns on failure). The
+    unioned records are persisted like the other SDP paths.
+    """
+    from bleep.ble_ops.classic import sdp_native
+    result = sdp_native.cross_query(mac_address, adapter=adapter, timeout=float(timeout))
+    try:
+        _store_sdp_records(mac_address, result.get("records") or [])
+    except Exception as exc:  # noqa: BLE001 — persistence is best-effort
+        print_and_log(f"[classic_sdp] cross-query record store failed: {exc}", LOG__DEBUG)
+    return result
+
+
 # ---------------------------------------------------------------------------
 # Connectionless SDP Query with Reachability Check
 # ---------------------------------------------------------------------------
@@ -1153,6 +1402,8 @@ def discover_services_sdp_connectionless(
     l2ping_count: int = 3,
     l2ping_timeout: int = 13,
     source: str = "auto",
+    adapter: Optional[str] = None,
+    l2ping_backend: str = "native",
 ) -> List[Dict[str, Any]]:
     """Perform SDP discovery with l2ping reachability check first (connectionless).
     
@@ -1194,7 +1445,18 @@ def discover_services_sdp_connectionless(
             f"[classic_sdp] Checking reachability for {mac_address} via l2ping...",
             LOG__DEBUG
         )
-        rtt, error = classic_l2ping(mac_address, count=l2ping_count, timeout=l2ping_timeout)
+        # Thread the selected adapter so the (now native, unprivileged) connect-probe
+        # originates from the same controller the SDP query will use.
+        _src = None
+        if adapter:
+            try:
+                from bleep.ble_ops.classic.connect import resolve_adapter_address
+                _src = resolve_adapter_address(adapter)
+            except Exception:  # noqa: BLE001 — best-effort; fall back to default controller
+                _src = None
+        rtt, error = classic_l2ping(mac_address, count=l2ping_count,
+                                    timeout=l2ping_timeout, src=_src,
+                                    backend=l2ping_backend)
         
         if rtt is None:
             # Device is unreachable
@@ -1211,7 +1473,8 @@ def discover_services_sdp_connectionless(
         )
     
     # Device is reachable, proceed with normal SDP discovery (without connectionless to avoid recursion)
-    return discover_services_sdp(mac_address, timeout=timeout, connectionless=False, source=source)
+    return discover_services_sdp(
+        mac_address, timeout=timeout, connectionless=False, source=source, adapter=adapter)
 
 
 # ---------------------------------------------------------------------------
@@ -1225,8 +1488,13 @@ def discover_services_sdp(
     l2ping_count: int = 3,
     l2ping_timeout: int = 13,
     source: str = "auto",
+    adapter: Optional[str] = None,
 ) -> List[Dict[str, Any]]:
     """Run *sdptool records* against *mac_address* and parse the results.
+
+    *adapter* (hciN, M-1b): selects the local controller for both the D-Bus
+    fast-path (Device1 under that adapter) and every ``sdptool`` invocation
+    (``-i hciX``). ``None`` keeps the default controller (backward compatible).
 
     Parameters
     ----------
@@ -1270,6 +1538,7 @@ def discover_services_sdp(
             l2ping_count=l2ping_count,
             l2ping_timeout=l2ping_timeout,
             source=source,
+            adapter=adapter,
         )
 
     source = (source or "auto").lower()
@@ -1279,9 +1548,9 @@ def discover_services_sdp(
     # the historical chain below (unchanged), preserving default behaviour.
     # ------------------------------------------------------------------
     if source in ("merge", "all"):
-        return _discover_sdp_merged(mac_address, timeout)
+        return _discover_sdp_merged(mac_address, timeout, adapter=adapter)
     if source == "dbus":
-        dbus_only = _discover_services_dbus(mac_address)
+        dbus_only = _discover_services_dbus(mac_address, adapter=adapter)
         if not dbus_only:
             raise BLEEPError(
                 "sdptool failed: D-Bus GetServiceRecords returned no records",
@@ -1289,8 +1558,17 @@ def discover_services_sdp(
             )
         _store_sdp_records(mac_address, dbus_only)
         return dbus_only
+    if source == "native":
+        native_only = _discover_services_native(mac_address, adapter=adapter)
+        if not native_only:
+            raise BLEEPError(
+                "native SDP returned no records (device unreachable or no services)",
+                RESULT_ERR_NOT_FOUND,
+            )
+        _store_sdp_records(mac_address, native_only)
+        return native_only
     if source in _SDPTOOL_SOURCES:
-        single = _run_sdptool_source(_ensure_sdptool(), source, mac_address, timeout)
+        single = _run_sdptool_source(_ensure_sdptool(), source, mac_address, timeout, adapter=adapter)
         if not single:
             raise BLEEPError(
                 f"sdptool failed: no records from source '{source}'",
@@ -1305,12 +1583,22 @@ def discover_services_sdp(
     # 1. Fast-path via BlueZ Device1.GetServiceRecords (bc-15)
     # ------------------------------------------------------------------
 
-    dbus_res = _discover_services_dbus(mac_address)
+    dbus_res = _discover_services_dbus(mac_address, adapter=adapter)
     if dbus_res:
         # Store SDP records in database if available
         _store_sdp_records(mac_address, dbus_res)
         return dbus_res
-    
+
+    # ------------------------------------------------------------------
+    # 1b. Native SDP (L2CAP PSM 0x0001) — the default when D-Bus is empty, ahead
+    # of the deprecated sdptool shell-out (decision S2). Graceful: returns [] on
+    # any failure so the sdptool chain below still runs.
+    # ------------------------------------------------------------------
+    native_res = _discover_services_native(mac_address, adapter=adapter)
+    if native_res:
+        _store_sdp_records(mac_address, native_res)
+        return native_res
+
     # Track successful parsed records for storage
     successful_records: Optional[List[Dict[str, Any]]] = None
 
@@ -1330,10 +1618,11 @@ def discover_services_sdp(
     _CMD_BROWSE = "browse"
     _CMD_XML = "browse_xml"
     _CMD_REC = "records"
+    _iargs = _sdptool_adapter_args(adapter)   # M-1b: ['-i', hciX] or []
     cmds_to_try = [
-        (_CMD_BROWSE, [path, "browse", mac_address]),
-        (_CMD_XML, [path, "browse", "--xml", mac_address]),
-        (_CMD_REC, [path, "records", mac_address]),
+        (_CMD_BROWSE, [path, *_iargs, "browse", mac_address]),
+        (_CMD_XML, [path, *_iargs, "browse", "--xml", mac_address]),
+        (_CMD_REC, [path, *_iargs, "records", mac_address]),
     ]
 
     last_error: Optional[str] = None

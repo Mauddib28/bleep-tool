@@ -18,6 +18,54 @@ from bleep.bt_ref.constants import (
 )
 
 
+def obex_session_bus() -> "dbus.SessionBus":
+    """Return the D-Bus **session** bus OBEX requires, with a clear remediation on the common
+    ``sudo``/headless failure (``Unable to autolaunch a dbus-daemon without a $DISPLAY``).
+
+    OBEX (PBAP/MAP/FTP/OPP/BIP) runs on the *session* bus. Under ``sudo`` in a headless shell there
+    is no session bus, so the raw D-Bus error is cryptic. Raise an actionable message instead."""
+    try:
+        return dbus.SessionBus()
+    except dbus.exceptions.DBusException as exc:
+        msg = str(exc)
+        if "autolaunch" in msg or "DISPLAY" in msg or "session" in msg.lower():
+            from bleep.core.errors import BLEEPError, RESULT_ERR
+            raise BLEEPError(
+                "OBEX needs a D-Bus SESSION bus, which is unavailable here (seen under `sudo` / "
+                "headless). Run this OBEX command WITHOUT sudo as your logged-in user, or export "
+                "DBUS_SESSION_BUS_ADDRESS (e.g. via `dbus-launch`). Original: " + msg,
+                RESULT_ERR) from exc
+        raise
+
+
+def build_session_args(target, *, channel=None, source=None) -> dbus.Dictionary:
+    """Build a canonical obexd ``Client1.CreateSession`` options dictionary.
+
+    Consolidates the previously-divergent inline dicts across the ``obex_*``
+    layers. **Preserves the caller's ``target`` literal** — obexd resolves the
+    driver name case-insensitively, so the historical spellings (``"PBAP"``,
+    ``"map"``, ``"OPP"``, ``"ftp"``, ``"sync"``, ``"bip-avrcp"``) all work and
+    changing them would risk a needless regression. Only the typing is unified:
+    ``Channel`` as ``dbus.Byte`` (what obexd's ``CreateSession`` expects) and the
+    dictionary as ``signature="sv"``.
+
+    Parameters
+    ----------
+    target : str
+        obexd session Target/driver name (passed through verbatim).
+    channel : int, optional
+        RFCOMM channel / MAS-instance hint (``Channel`` byte).
+    source : str, optional
+        Local adapter address (``Source``), when pinning the outgoing adapter.
+    """
+    args = dbus.Dictionary({"Target": str(target)}, signature="sv")
+    if channel is not None:
+        args["Channel"] = dbus.Byte(int(channel))
+    if source is not None:
+        args["Source"] = str(source)
+    return args
+
+
 def poll_obex_transfer(
     bus: dbus.Bus,
     transfer_path: str,
@@ -70,8 +118,10 @@ def poll_obex_transfer(
             val = props.Get(_OBEX_TRANSFER_IFACE, prop)
             key = prop.lower()
             result[key] = int(val) if prop != "Filename" else str(val)
-        except Exception:
-            pass
+        except Exception as exc:
+            print_and_log(
+                f"[obex-common] transfer property {prop!r} read failed "
+                f"(omitted from transfer status): {exc}", LOG__DEBUG)
 
     if status != "complete":
         raise BLEEPError(f"{label} transfer failed (Status={status})", RESULT_ERR)
@@ -143,9 +193,9 @@ def obex_session_error(
 
     if "too short header" in low:
         _log(
-            f"[-] OBEX CreateSession failed: 'Too short header in packet'",
-            f"    This indicates stale OBEX state on the target device.",
-            f"    SOLUTION: Restart the target device to clear OBEX buffers.",
+            "[-] OBEX CreateSession failed: 'Too short header in packet'",
+            "    This indicates stale OBEX state on the target device.",
+            "    SOLUTION: Restart the target device to clear OBEX buffers.",
             f"    Alternative: 'bluetoothctl disconnect {mac_address}' then reconnect.",
         )
         return BLEEPError(
@@ -158,12 +208,12 @@ def obex_session_error(
 
     if "transport got disconnected" in low or ("transport" in low and "disconnect" in low):
         _log(
-            f"[-] OBEX transport disconnected during session creation.",
+            "[-] OBEX transport disconnected during session creation.",
             f"    The target device may not have '{share}' enabled.",
-            f"    Solutions:",
+            "    Solutions:",
             f"    1. On the target, Bluetooth settings → enable '{share}'",
             f"    2. Accept the {profile} access prompt on the target if one appeared",
-            f"    3. Restart the target device and retry",
+            "    3. Restart the target device and retry",
         )
         return BLEEPError(
             f"OBEX transport disconnected — the target device may not have "
@@ -174,12 +224,12 @@ def obex_session_error(
 
     if "noreply" in low or "no reply" in low or "timed out" in low or "timeout" in low:
         _log(
-            f"[-] OBEX CreateSession failed: device not responding.",
-            f"    Solutions:",
+            "[-] OBEX CreateSession failed: device not responding.",
+            "    Solutions:",
             f"    1. Wake/unlock the target device (screen locked blocks {profile})",
             f"    2. Ensure '{share}' is enabled and accept any on-device {profile} prompt",
             f"    3. Disconnect and reconnect: bluetoothctl disconnect {mac_address}",
-            f"    4. Restart the target device",
+            "    4. Restart the target device",
         )
         return BLEEPError(
             f"OBEX CreateSession failed: device not responding. Ensure {mac_address} "

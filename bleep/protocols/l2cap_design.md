@@ -1,6 +1,6 @@
 # L2CAP Raw Channel Access — Design Document
 
-**bc-51** | Target: `bleep/protocols/l2cap.py` | Status: **Design**
+**bc-51** | Target: `bleep/protocols/l2cap.py` | Status: **Implemented**
 **BLEEP version scope:** v2.7.13+
 
 ---
@@ -82,7 +82,7 @@ a C extension.
 
 ### 2.3  Well-Known PSM Values
 
-From the Bluetooth SIG Assigned Numbers (`References/psm.yaml`):
+From the Bluetooth SIG Assigned Numbers (upstream):
 
 | PSM    | Name              | Profile/Protocol          |
 |--------|-------------------|---------------------------|
@@ -336,8 +336,8 @@ def extract_l2cap_psms(sdp_records: dict) -> Dict[str, int]:
 
 * Linux Bluetooth socket API: `include/net/bluetooth/bluetooth.h`,
   `include/net/bluetooth/l2cap.h`
-* BlueZ `l2cap.rst` documentation (see `workDir/BlueZDocs/l2cap.rst`)
-* BlueZ `hci.rst` documentation (see `workDir/BlueZDocs/hci.rst`)
-* Bluetooth SIG Assigned Numbers: `References/psm.yaml`
+* upstream BlueZ `l2cap.rst` documentation
+* upstream BlueZ `hci.rst` documentation
+* Bluetooth SIG Assigned Numbers (upstream)
 * BLEEP RFCOMM connector: `bleep/ble_ops/classic/connect.py:classic_rfccomm_open()`
 * Python `socket` module: https://docs.python.org/3/library/socket.html

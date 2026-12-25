@@ -54,7 +54,7 @@ def download_usb_ids() -> str:
             return response.read().decode('utf-8', errors='replace')
     except Exception as e:
         print(f"Error downloading from primary URL: {e}")
-        print(f"Trying backup URL...")
+        print("Trying backup URL...")
         try:
             with _url.urlopen(USB_IDS_BACKUP_URL) as response:
                 return response.read().decode('utf-8', errors='replace')

@@ -198,6 +198,11 @@ def cmd_csend(args: List[str], state: DebugState) -> None:
         if sent < len(data):
             print(f"[!] Warning: only {sent}/{len(data)} bytes sent")
         print_and_log(f"[csend] {sent}B → {data[:64]!r}", LOG__DEBUG)
+        # D-ATDBG-2: capture into the chfp session transcript only when
+        # 'chfp record on' is active. No-op (and no import) otherwise — default behavior unchanged.
+        if getattr(state, "hfp_record", False):
+            from bleep.modes.debug_classic_hfp import record_raw
+            record_raw(state, "tx", data[:sent])
     except OSError as exc:
         print(f"[-] Send failed: {exc}")
         print_and_log(f"[-] csend error: {exc}", LOG__DEBUG)
@@ -251,6 +256,11 @@ def cmd_crecv(args: List[str], state: DebugState) -> None:
 
     print(f"[+] Received {len(data)} byte(s)")
     print_and_log(f"[crecv] {len(data)}B ← {data[:64]!r}", LOG__DEBUG)
+    # D-ATDBG-2: capture into the chfp session transcript only when
+    # 'chfp record on' is active. No-op (and no import) otherwise — default behavior unchanged.
+    if getattr(state, "hfp_record", False):
+        from bleep.modes.debug_classic_hfp import record_raw
+        record_raw(state, "rx", data)
 
     if opts.show_hex or not data.isascii():
         print(hexdump(data))
@@ -338,7 +348,7 @@ def cmd_craw(args: List[str], state: DebugState) -> None:
     reader_thread.start()
 
     print("[*] Interactive RFCOMM session – type data to send, 'quit' to exit")
-    print(f"[*] Value prefixes supported: hex: str: file:")
+    print("[*] Value prefixes supported: hex: str: file:")
 
     try:
         while not stop_event.is_set():

@@ -158,7 +158,7 @@ if args.default:
 
 **Full Root Cause Identified**: `dbus-python`'s `dbus.service.Object` method dispatch (the mechanism that routes incoming D-Bus METHOD CALLs to decorated Python methods) **only works when the GLib default `MainContext` is iterated on the main thread**.  Message filters (`bus.add_message_filter()`) use a different `libdbus` dispatch path and work on any thread, which is why BLEEP's signal monitoring correctly observed `RequestPinCode` arriving but the handler never fired.
 
-**Evidence — Baseline Test**: Running BlueZ's `simple-agent` (which iterates the mainloop on the main thread) against target `D8:3A:DD:0B:69:B9` confirmed:
+**Evidence — Baseline Test**: Running BlueZ's `simple-agent` (which iterates the mainloop on the main thread) against target `AA:BB:CC:DD:EE:FF` confirmed:
 ```
 RequestPinCode (/org/bluez/hci0/dev_D8_3A_DD_0B_69_B9)
 Enter PIN Code: 12345
@@ -178,9 +178,9 @@ With the background loop stopped, `pair_device()` takes its `bg_loop_running = F
 
 **Discovery**: After Phase 2, pairing still failed.  Log analysis showed message filters logged `RequestPinCode` arrival, but the `RequestPinCode` Python handler on the agent object **still** never executed.  The `context.iteration(False)` approach dispatches messages through `dbus_connection_add_filter()` callbacks but does **not** trigger `dbus.service.Object` object-path handlers.
 
-**PoC Validation**: A standalone script using a temporary `GLib.MainLoop` with `GLib.timeout_add()` for controlled quitting successfully paired with `D8:3A:DD:0B:69:B9`:
+**PoC Validation**: A standalone script using a temporary `GLib.MainLoop` with `GLib.timeout_add()` for controlled quitting successfully paired with `AA:BB:CC:DD:EE:FF`:
 ```
-[*] Agent registered, pairing with D8:3A:DD:0B:69:B9 using PIN 12345
+[*] Agent registered, pairing with AA:BB:CC:DD:EE:FF using PIN 12345
 [HANDLER] RequestPinCode(/org/bluez/hci0/dev_D8_3A_DD_0B_69_B9) -> returning '12345'
 [+] Pair reply: SUCCESS
 [+] PAIRED!
@@ -244,30 +244,30 @@ The `GLib.timeout_add(100, _poll_result)` callback checks every 100ms for comple
 **CONFIRMED WORKING**: Terminal output shows successful end-to-end pairing:
 ```
 [!!!] RequestPinCode METHOD ENTRY POINT REACHED - Agent method invoked by BlueZ
-[*] AutoAcceptIOHandler: PIN request for DingoMan (D8:3A:DD:0B:69:B9) default_pin='12345'
+[*] AutoAcceptIOHandler: PIN request for DingoMan (AA:BB:CC:DD:EE:FF) default_pin='12345'
 [+] AutoAcceptIOHandler: Returning PIN code: '12345'
 [+] Pair() D-Bus reply received (success)
-[+] Successfully paired with DingoMan (D8:3A:DD:0B:69:B9)
-[+] Device DingoMan (D8:3A:DD:0B:69:B9) set as trusted
+[+] Successfully paired with DingoMan (AA:BB:CC:DD:EE:FF)
+[+] Device DingoMan (AA:BB:CC:DD:EE:FF) set as trusted
 ```
 
 ### Final Confirmed Working Output (v2.6.2)
 
 Clean end-to-end pairing with all fixes applied:
 ```
-BLEEP-DEBUG> pair D8:3A:DD:0B:69:B9 --pin 12345
-[*] Pair target: D8:3A:DD:0B:69:B9  PIN: 12345  capability: KeyboardDisplay  timeout: 60s
-[*] Device D8:3A:DD:0B:69:B9 already paired – removing stale bond first
-[*] Re-discovering D8:3A:DD:0B:69:B9 after bond removal…
-[*] Attempting to pair with DingoMan (D8:3A:DD:0B:69:B9)
+BLEEP-DEBUG> pair AA:BB:CC:DD:EE:FF --pin 12345
+[*] Pair target: AA:BB:CC:DD:EE:FF  PIN: 12345  capability: KeyboardDisplay  timeout: 60s
+[*] Device AA:BB:CC:DD:EE:FF already paired – removing stale bond first
+[*] Re-discovering AA:BB:CC:DD:EE:FF after bond removal…
+[*] Attempting to pair with DingoMan (AA:BB:CC:DD:EE:FF)
 [!!!] RequestPinCode METHOD ENTRY POINT REACHED - Agent method invoked by BlueZ
 [+] AutoAcceptIOHandler: Returning PIN code: '12345'
 [+] Pair() D-Bus reply received (success)
-[+] Successfully paired with DingoMan (D8:3A:DD:0B:69:B9)
-[+] Device DingoMan (D8:3A:DD:0B:69:B9) set as trusted
-[+] Paired with D8:3A:DD:0B:69:B9 successfully
-[*] Device D8:3A:DD:0B:69:B9 connected – monitoring for auto-disconnect…
-[!] Device D8:3A:DD:0B:69:B9 disconnected after 9s
+[+] Successfully paired with DingoMan (AA:BB:CC:DD:EE:FF)
+[+] Device DingoMan (AA:BB:CC:DD:EE:FF) set as trusted
+[+] Paired with AA:BB:CC:DD:EE:FF successfully
+[*] Device AA:BB:CC:DD:EE:FF connected – monitoring for auto-disconnect…
+[!] Device AA:BB:CC:DD:EE:FF disconnected after 9s
 ```
 
 ## Resolution Summary

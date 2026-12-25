@@ -168,8 +168,8 @@ bleep --json advertise-monitor start --duration 30
 Output (one JSON line per event):
 
 ```json
-{"event": "device_found", "mac": "F0:98:7D:0A:05:07", "elapsed_s": 2.3}
-{"event": "device_lost", "mac": "F0:98:7D:0A:05:07", "elapsed_s": 45.1}
+{"event": "device_found", "mac": "AA:BB:CC:DE:01:07", "elapsed_s": 2.3}
+{"event": "device_lost", "mac": "AA:BB:CC:DE:01:07", "elapsed_s": 45.1}
 {"event": "monitor_stopped", "elapsed_s": 30.0, "found_count": 3, "lost_count": 1}
 ```
 
@@ -207,6 +207,36 @@ Output (one JSON line per event):
 | `MonitorPattern` | `dbuslayer/adv_monitor.py` | Pattern dataclass (offset + AD type + content) |
 | `RSSIConfig` | `dbuslayer/adv_monitor.py` | RSSI threshold/timeout configuration |
 
+## Capability probe & offload reporting (T1-4)
+
+Two timeout-bounded, never-raising helpers let any component ask *whether* AdvMonitor is usable on
+an adapter without stalling or requiring the Experimental interface to be present:
+
+| Helper | Returns |
+|--------|---------|
+| `probe_advmon(adapter, timeout=2.0)` | `{"supported": True, "types": [...], "features": [...]}` or `None` when `AdvertisementMonitorManager1` is absent (Experimental off / older BlueZ / no session bus / USB-IP controller) |
+| `advmon_offloaded(adapter)` | `True` (controller offloads pattern matching — `controller-patterns` in `SupportedFeatures`, low-power), `False` (supported but host-side filtering), or `None` (unavailable) |
+
+`--check-env` prints a per-adapter `advmon:` line (`offload=controller`/`offload=host`; omitted when
+unavailable) from these probes — see `capability_identification.md`.
+
+## `track --monitor` — presence overlay over the tracking daemon (T1-4)
+
+`bleep track` runs the `survey` engine in a cycle loop, so it reuses survey's tested
+`--listen-monitor` overlay rather than a second mechanism. `track --monitor {auto,on,off}`:
+
+- **`off`** (default) — plain active scanning each cycle (unchanged behaviour).
+- **`auto`** — probe the adapter with `advmon_offloaded`; register the AdvMonitor overlay on every
+  cycle when AdvMonitor is available, otherwise **degrade to active scan** with a logged note.
+- **`on`** — force the overlay; if AdvMonitor is unavailable it still degrades to active scan (never
+  aborts the daemon) with a warning.
+
+`--listen-pattern` / `--listen-manufacturer` / `--listen-mfr-string` are forwarded onto each cycle
+(same semantics as `survey`). The `track_started` event carries `monitor` (the resolved mode) and
+`advmon_offload` (`True`/`False` when the overlay is active, `None` when active-scanning). On a
+USB-IP controller (e.g. the WSL2 lab host) AdvMonitor is unavailable, so `auto`/`on` degrade cleanly
+to active scan — the environment-adaptive path, not an error.
+
 ## Comparison with Active Scanning
 
 | Feature | `bleep scan` | `bleep advertise-monitor start` |
@@ -229,10 +259,38 @@ Output (one JSON line per event):
 | `SupportedMonitorTypes: (none)` | Adapter/kernel too old | Requires Linux 5.10+ and BlueZ 5.55+ |
 | Events stop after `--duration` | Expected behavior | Remove `--duration` for indefinite monitoring |
 
+## Core-6.0 Monitoring Advertisers (backing + presence) — MA-0 / MA-1
+
+Bluetooth Core 6.0 standardises this offload as **Monitoring Advertisers** (the vendor-neutral
+successor to Microsoft's `AdvertisementMonitor` extension). BLEEP already implements the *semantics*
+(RSSI-threshold `DeviceFound`/`DeviceLost`); the 6.0 work is a thin layer over it:
+
+- **`advmon_backing(adapter)`** (`dbuslayer/adv_monitor.py`) → `standard-6.0 | msft | host |
+  unavailable` — which mechanism backs the offload. `standard-6.0` is reported **only** on an
+  authoritative 6.0 confirmation (`controller_is_bt6`), never a USB "6.0 Radio" label or the HCI
+  version integer. Shown on the `--check-env` advmon line as `backing=`.
+- **`monitoring_advertisers_readiness()`** (`core/capabilities.py`) — READY/BLOCKED per the
+  6.0-controller + Experimental + offload conditions (prints via
+  `print_monitoring_advertisers_readiness()`); BLOCKED on all current pre-6.0 benches.
+- **`bleep.dbuslayer.presence.PresenceMonitor`** — turns Found/Lost into structured
+  **arrival/departure** `PresenceEvent`s (RSSI band + timestamp) and dispatches to sinks (`log_sink`,
+  `make_db_sink` → refreshes `last_seen`, `make_alert_sink`). **Backing-agnostic** — works today on
+  MSFT/host backing (honeypot attacker arrival **and departure**) and unchanged on a 6.0 offload later.
+- **`advertise-monitor start --presence`** — the live operator surface for the above: routes Found/Lost
+  through `PresenceMonitor` (structured events + observation-DB `last_seen`, which the myrmecocystus
+  attacker view reads). Live-validated on hci0 (RTL8761BU, backing=host). Replaces the raw FOUND/LOST
+  line with the `[presence] →in / ←out` form.
+- **`advertise-monitor start --presence-alert`** — adds a prominent `[ALERT]` line per
+  arrival/departure (honeypot "attacker arrived/departed/returned"); implies `--presence`. Built on
+  `PresenceMonitor` + `build_presence_sinks(alert=…)` — the canonical presence sink set (log +
+  observation-DB `last_seen` + optional alert) that `track`/`survey`/`myrmecocystus` can reuse via one
+  call.
+
 ## Related
 
 - `bleep scan` — StartDiscovery scan; `bleep scan --monitor` is Flags-OR AdvMonitor (no Device1 harvest)
 - `bleep survey --listen-monitor` — Device1 harvest **union** AdvMonitor Found (census completeness)
-- BlueZ docs: `workDir/BlueZDocs/org.bluez.AdvertisementMonitor.rst`
-- BlueZ docs: `workDir/BlueZDocs/org.bluez.AdvertisementMonitorManager.rst`
-- Reference script: `workDir/BlueZScripts/example-adv-monitor`
+- `bleep track --monitor {auto,on,off}` — AdvMonitor presence overlay per tracking cycle, degrading to active scan when unavailable (T1-4)
+- upstream BlueZ `org.bluez.AdvertisementMonitor` documentation
+- upstream BlueZ `org.bluez.AdvertisementMonitorManager` documentation
+- Reference script: `BlueZScripts/example-adv-monitor`

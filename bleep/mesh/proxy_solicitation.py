@@ -5,7 +5,7 @@ This helper attaches to BlueZ's Mesh Network1/Node1 API and transmits a Proxy
 Solicitation (opcode 0x00).  It requires BlueZ ≥5.56 built with mesh support
 and the ``bluetooth-meshd`` service running.
 
-The API signatures match ``workDir/bluez/doc/mesh-api.txt``:
+The API signatures match ``bluez/doc/mesh-api.txt``:
 - ``Network1.Attach(app_root, token)`` → ``(node_path, configuration)``
 - ``Node1.Send(element_path, destination, key_index, options, data)``
 

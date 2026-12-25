@@ -69,23 +69,29 @@ def _summarise(data: dict, detailed: bool = False):
         print_and_log("  Unknown JSON format. No services found.", LOG__GENERAL)
 
 
-def main(argv: list[str] | None = None):  # noqa: D401 – CLI entry
+def main(argv: list[str] | None = None) -> int:  # noqa: D401 – CLI entry
     argv = argv or sys.argv[1:]
     args = _arg_parser().parse_args(argv)
 
+    # M-7: track failures so a missing/unparseable file yields a non-zero exit
+    # (previously main returned None → dispatch's ``... or 0`` reported success).
+    rc = 0
     for file_path in args.files:
         path = Path(file_path).expanduser()
         if not path.exists():
             print_and_log(f"[-] File not found: {path}", LOG__GENERAL)
+            rc = 1
             continue
         with path.open() as f:
             try:
                 data = json.load(f)
             except Exception as e:
                 print_and_log(f"[-] Failed to parse {path}: {e}", LOG__GENERAL)
+                rc = 1
                 continue
         print_and_log(f"[*] Summary for {path}", LOG__GENERAL)
         _summarise(data, detailed=args.detailed)
+    return rc
 
 
 if __name__ == "__main__":  # pragma: no cover

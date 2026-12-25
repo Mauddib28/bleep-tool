@@ -4,7 +4,7 @@ The daemon calls methods on this object to deliver scan results and request
 provisioning data.  The provisioner is registered alongside the Application1
 object and discovered via ObjectManager.
 
-Reference: ``workDir/bluez/doc/mesh-api.txt`` lines 1099–1238.
+Reference: ``bluez/doc/mesh-api.txt`` lines 1099–1238.
 """
 
 from __future__ import annotations

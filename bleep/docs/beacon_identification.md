@@ -97,7 +97,7 @@ Written to `--output` (or stdout). `null` fields are omitted from each candidate
   },
   "candidates": [
     {
-      "address": "10:20:BA:46:AE:D5",
+      "address": "AA:BB:CC:DE:01:03",
       "name": "ESP32-S3-Beacon",
       "score": 95,
       "sightings": 20,
@@ -140,4 +140,4 @@ acceptance criteria, and risk register) is archived inside the package at
 
 ---
 
-*Last updated: 2026-09-13 (containment pass: internalized the scoring model, output-JSON schema, decoded-label reference, and limitations/non-goals from the code; removed the external repo-root `BEACON_IDENTIFICATION_PLAN.md` pointer in favour of the in-package `archive/beacon_identification_plan.md` and `adv_dissection.md` cross-references).*
+*Last updated: 2026-09-13 (containment pass: internalized the scoring model, output-JSON schema, decoded-label reference, and limitations/non-goals from the code; removed the external repo-root planning-doc pointer in favour of the in-package `archive/beacon_identification_plan.md` and `adv_dissection.md` cross-references).*

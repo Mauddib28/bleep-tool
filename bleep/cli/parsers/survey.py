@@ -21,7 +21,10 @@ def _add_survey_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentP
     parser.add_argument("--min-sightings", type=int, default=1, help="Minimum sightings to include a device (default: 1)")
     parser.add_argument("--no-db", action="store_true", help="Skip Classic-round DB persistence (LE scan always persists via core infra)")
     parser.add_argument("--live", action="store_true", help="Show live round progress to stderr")
-    parser.add_argument("--quiet", action="store_true", help="Suppress per-device scan output")
+    # P15: the old local `--quiet` was dead — survey's per-device scan output has
+    # been hardcoded off since the OutputContext refactor (commit bff3e18), so the
+    # flag toggled nothing and only shadowed the global `--quiet`. Removed; use the
+    # global `bleep --quiet survey …` (sets output_mode=quiet) instead.
     parser.add_argument("--adapter", default="hci0", help="Bluetooth adapter name for single-adapter survey (default: hci0)")
     parser.add_argument(
         "--collector",
@@ -109,7 +112,8 @@ def _add_survey_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentP
             "Collection and GATT enumeration are unaffected (both poll), but "
             "AdvMonitor callbacks, pairing agent requests and GATT "
             "notifications are DISABLED - a warning is printed listing them. "
-            "Rejected with --listen-monitor and --variant pair."
+            "Rejected with --listen-monitor/--presence/--presence-alert or an "
+            "--enumerator :pair mode (exit 2)."
         ),
     )
     parser.add_argument(
@@ -133,6 +137,16 @@ def _add_survey_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentP
             "StartDiscovery). Census is the union of Device1 harvest and "
             "DeviceFound. Not --variant passive."
         ),
+    )
+    parser.add_argument(
+        "--presence", action="store_true",
+        help=("With --listen-monitor: surface advertiser **arrival/departure** as PresenceMonitor "
+              "events (RSSI band + timestamp) → observation DB last_seen. Surfaces the DeviceLost "
+              "departures the census union-merge otherwise drops."),
+    )
+    parser.add_argument(
+        "--presence-alert", action="store_true",
+        help="With --presence: elevate arrivals/departures to prominent [ALERT] lines. Implies --presence.",
     )
     parser.add_argument(
         "--listen-pattern",
@@ -162,6 +176,33 @@ def _add_survey_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentP
             "with --listen-monitor. Matches AD 0xFF at offset 2 (after company id)"
         ),
     )
+    # HFP/HSP AT enrichment for classic/dual devices (opt-in; see docs/at_enumeration.md).
+    # Also inherited by `track` (which builds its cycle args from this parser).
+    parser.add_argument(
+        "--sdp-enum", dest="sdp_enum",
+        choices=["off", "cached", "once", "always"], default="once",
+        help="Classic SDP enrichment policy for HFP AT enumeration: off (none); cached (only "
+             "devices already in the DB); once (query each new device once per session, default); "
+             "always (every cycle). Capped by --sdp-budget per cycle.")
+    parser.add_argument(
+        "--sdp-budget", dest="sdp_budget", type=int, default=8, metavar="N",
+        help="Max NEW-device SDP queries per cycle for HFP enrichment (footprint cap; default 8)")
+    parser.add_argument(
+        "--hfp-enum", dest="hfp_enum",
+        choices=["off", "passive", "naggy", "pokey", "brute"], default="passive",
+        help="HFP/HSP AT enumeration intensity for classic/dual devices with an Audio-Gateway SDP "
+             "record (default passive = SDP-only, no RFCOMM connect). naggy+ connects; brute "
+             "requires --authorized. See docs/at_enumeration.md.")
+    parser.add_argument(
+        "--authorized", action="store_true", default=False,
+        help="Acknowledge ROE for intrusive AT enumeration (--hfp-enum brute: the exhaustive AT "
+             "capability sweep + AT phonebook read)")
+    from bleep.core.filters import add_filter_arguments
+    from bleep.analysis.recognition import add_recognition_arguments
+    add_filter_arguments(parser)
+    add_recognition_arguments(parser)
+    from bleep.core.demo import add_demo_arguments
+    add_demo_arguments(parser)
     return parser
 
 

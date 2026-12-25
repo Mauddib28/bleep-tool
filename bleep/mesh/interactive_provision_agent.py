@@ -9,7 +9,7 @@ This bridges the D-Bus ``ProvisionAgent1`` callbacks to the appropriate
 I/O handler (CLI, programmatic, auto-accept, etc.) so mesh provisioning
 can work in both interactive and headless modes.
 
-Reference: ``workDir/BlueZDocs/mesh-api.txt`` lines 1240-1375.
+Reference: ``BlueZDocs/mesh-api.txt`` lines 1240-1375.
 """
 
 from __future__ import annotations

@@ -1,7 +1,7 @@
 """Bluetooth Mesh support for BLEEP.
 
 Provides D-Bus wrappers for BlueZ's ``bluetooth-meshd`` mesh daemon,
-following ``workDir/BlueZDocs/mesh-api.txt``.
+following ``BlueZDocs/mesh-api.txt``.
 
 Modules
 -------

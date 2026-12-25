@@ -17,7 +17,7 @@ The menu interface provides a user-friendly way to interact with Bluetooth devic
 
 ```bash
 # Launch the menu interface (the --menu flag selects the menu UI)
-python -m bleep.cli user --menu
+python -m bleep user --menu
 ```
 
 > **`--menu` is required to open the menu.** In the CLI parser `--menu`
@@ -59,10 +59,10 @@ Options:
 
 ```bash
 # Scan, then open the menu (add --menu to launch the menu UI)
-python -m bleep.cli user --scan 5 --menu
+python -m bleep user --scan 5 --menu
 
 # Connect directly to a specific device, then open the menu
-python -m bleep.cli user --device 00:11:22:33:44:55 --menu
+python -m bleep user --device 00:11:22:33:44:55 --menu
 ```
 
 ---
@@ -71,19 +71,19 @@ python -m bleep.cli user --device 00:11:22:33:44:55 --menu
 
 ```bash
 # 1. Discover devices (passive)
-python -m bleep.cli scan
+python -m bleep scan
 
 # 2. Enumerate a target safely (read-only)
-python -m bleep.cli gatt-enum AA:BB:CC:DD:EE:FF
+python -m bleep gatt-enum AA:BB:CC:DD:EE:FF
 
 # 3. Compare changes over time (multi-read)
-python -m bleep.cli enum-scan AA:BB:CC:DD:EE:FF --variant naggy
+python -m bleep enum-scan AA:BB:CC:DD:EE:FF --variant naggy
 
 # 4. Light write probe (pokey)
-python -m bleep.cli enum-scan AA:BB:CC:DD:EE:FF --variant pokey --verify
+python -m bleep enum-scan AA:BB:CC:DD:EE:FF --variant pokey --verify
 
 # 5. Full brute-force of a single characteristic (expert-only)
-python -m bleep.cli enum-scan AA:BB:CC:DD:EE:FF --variant brute \
+python -m bleep enum-scan AA:BB:CC:DD:EE:FF --variant brute \
                              --write-char 00002a37-0000-1000-8000-00805f9b34fb \
                              --range 0x00-0x1F --patterns ascii,alt
 ```
@@ -230,7 +230,7 @@ When errors occur, the User Mode provides:
 
 ```bash
 # Start the User Mode (--menu opens the numbered main-menu UI)
-python -m bleep.cli user --menu
+python -m bleep user --menu
 
 # From the main menu:
 # 1. Select "1" to scan for devices
@@ -246,7 +246,7 @@ python -m bleep.cli user --menu
 
 ```bash
 # Start the User Mode with direct connection (--menu opens the main-menu UI)
-python -m bleep.cli user --device 00:11:22:33:44:55 --menu
+python -m bleep user --device 00:11:22:33:44:55 --menu
 
 # From the main menu:
 # 1. Select "4" to browse services
@@ -261,7 +261,7 @@ python -m bleep.cli user --device 00:11:22:33:44:55 --menu
 
 ```bash
 # Start the User Mode (--menu opens the numbered main-menu UI)
-python -m bleep.cli user --menu
+python -m bleep user --menu
 
 # From the main menu:
 # 1. Select "2" to connect to a device manually
@@ -278,7 +278,7 @@ python -m bleep.cli user --menu
 
 ```bash
 # Start the User Mode (--menu opens the numbered main-menu UI)
-python -m bleep.cli user --menu
+python -m bleep user --menu
 
 # From the main menu:
 # 1. Select "5" to configure signal capture
@@ -292,7 +292,7 @@ python -m bleep.cli user --menu
 
 ```bash
 # Start the User Mode with scan (--menu opens the main-menu UI)
-python -m bleep.cli user --scan 5 --menu
+python -m bleep user --scan 5 --menu
 
 # From the main menu:
 # 1. Select a device from the scan results
@@ -308,13 +308,13 @@ The User Mode can be combined with other BLEEP commands for advanced workflows:
 
 ```bash
 # Scan with User Mode then export the data for analysis (--menu for the export UI)
-python -m bleep.cli user --scan 10 --menu
+python -m bleep user --scan 10 --menu
 # Export to JSON then use jq to filter for specific services
 jq '.services[] | select(.uuid | contains("180f"))' ~/.bleep/exports/device_*.json
 
 # Use classic scan to find BR/EDR devices, then connect with User Mode
-python -m bleep.cli classic-scan
-python -m bleep.cli user --device 00:11:22:33:44:55
+python -m bleep classic-scan
+python -m bleep user --device 00:11:22:33:44:55
 ```
 
 ### Custom User Mode Sessions
@@ -324,7 +324,7 @@ Start User Mode with specific focuses:
 ```bash
 # Focus on signal analysis
 # 1. Start with scanning (--menu opens the main-menu UI)
-python -m bleep.cli user --scan 8 --menu
+python -m bleep user --scan 8 --menu
 # 2. Configure signal capture
 # 3. Enable notifications for characteristics of interest
 # 4. Export data after capture session
@@ -336,11 +336,11 @@ Use User Mode to collect data, then analyze it with the AoI tools:
 
 ```bash
 # 1. Use User Mode to connect and export device data (--menu for the export UI)
-python -m bleep.cli user --device 00:11:22:33:44:55 --menu
+python -m bleep user --device 00:11:22:33:44:55 --menu
 # 2. Then run AoI analysis on the collected data
-python -m bleep.cli aoi analyze --address 00:11:22:33:44:55
+python -m bleep aoi analyze --address 00:11:22:33:44:55
 # 3. Generate a security report
-python -m bleep.cli aoi report --address 00:11:22:33:44:55
+python -m bleep aoi report --address 00:11:22:33:44:55
 ```
 
 ### Multi-Device Management
@@ -349,7 +349,7 @@ Navigate efficiently when working with multiple devices:
 
 ```bash
 # Start User Mode with scan
-python -m bleep.cli user --scan 5
+python -m bleep user --scan 5
 # Connect to first device and perform operations
 # Use "7. Disconnect" option
 # Then use "2. Connect to Device" to connect to another device
@@ -424,7 +424,7 @@ If you encounter issues not covered here:
 2. Look for errors in the console output
 3. Try running BLEEP in debug mode for more verbose output:
    ```bash
-BLEEP_LOG_LEVEL=DEBUG python -m bleep.cli user
+BLEEP_LOG_LEVEL=DEBUG python -m bleep user
 ```
 4. Review known issues in the project documentation
 

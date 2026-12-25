@@ -18,12 +18,12 @@ The AoI test suite is designed to verify all aspects of the AoI functionality:
 AoI mode accepts three JSON input formats.  To exercise them manually, create
 small fixture files (the examples below use these MAC addresses):
 
-1. `CC:50:E3:B6:BC:A6` - BLE CTF device
-2. `14:89:FD:31:8A:7E` - Known Bluetooth Classic phone device
-3. `64:A2:F9:BC:8E:95` - Device that may not appear in all scans
-4. `F0:98:7D:0A:05:07` - Unknown device
-5. `EC:04:28:42:18:4E` - Unknown device
-6. `A0:85:E3:0D:A1:E6` - Unknown device
+1. `AA:BB:CC:DE:00:20` - BLE CTF device
+2. `AA:BB:CC:DE:00:09` - Known Bluetooth Classic phone device
+3. `AA:BB:CC:DE:00:17` - Device that may not appear in all scans
+4. `AA:BB:CC:DE:00:22` - Unknown device
+5. `AA:BB:CC:DE:00:21` - Unknown device
+6. `AA:BB:CC:DE:00:1C` - Unknown device
 
 ### Test File Formats
 
@@ -36,8 +36,8 @@ small fixture files (the examples below use these MAC addresses):
 1. **Simple List Format** (`aoi_test_simple.json`):
    ```json
    [
-     "CC:50:E3:B6:BC:A6",
-     "14:89:FD:31:8A:7E",
+     "AA:BB:CC:DE:00:20",
+     "AA:BB:CC:DE:00:09",
      ...
    ]
    ```
@@ -46,7 +46,7 @@ small fixture files (the examples below use these MAC addresses):
    ```json
    [
      {
-       "address": "CC:50:E3:B6:BC:A6",
+       "address": "AA:BB:CC:DE:00:20",
        "name": "BLE CTF Device",
        "notes": "Known BLE CTF device for testing security features"
      },
@@ -59,7 +59,7 @@ small fixture files (the examples below use these MAC addresses):
    {
      "ble_devices": [
        {
-         "address": "CC:50:E3:B6:BC:A6",
+         "address": "AA:BB:CC:DE:00:20",
          "name": "BLE CTF Device"
        }
      ],
@@ -113,7 +113,7 @@ The scan tests should show output like:
 ```
 ==== Testing scan with simple JSON format ====
 [*] Processing AoI file aoi_test_simple.json
-[*] AoI connect+enum CC:50:E3:B6:BC:A6
+[*] AoI connect+enum AA:BB:CC:DE:00:20
 ...
 ```
 
@@ -125,8 +125,8 @@ The analysis tests should show output like:
 
 ```
 ==== Testing device analysis ====
-[*] Analyzing device: CC:50:E3:B6:BC:A6
-[+] Analysis complete for CC:50:E3:B6:BC:A6
+[*] Analyzing device: AA:BB:CC:DE:00:20
+[+] Analysis complete for AA:BB:CC:DE:00:20
 ```
 
 ### Report Generation Tests
@@ -135,7 +135,7 @@ The report generation tests should show output like:
 
 ```
 ==== Testing markdown report generation ====
-[*] Generating markdown report for device: CC:50:E3:B6:BC:A6
+[*] Generating markdown report for device: AA:BB:CC:DE:00:20
 [+] Report saved to /home/user/.bleep/aoi/reports/report_cc50e3b6bca6_20250926_123456.md
 ```
 
@@ -145,7 +145,7 @@ The export tests should show output like:
 
 ```
 ==== Testing single device export ====
-[*] Exporting data for device: CC:50:E3:B6:BC:A6
+[*] Exporting data for device: AA:BB:CC:DE:00:20
 [+] Device data exported to /tmp/tmp1234/aoi_export_CC50E3B6BCA6.json
 ```
 

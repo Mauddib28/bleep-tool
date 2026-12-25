@@ -35,11 +35,34 @@ def get_device_transport(device_path: str) -> str:
         addr_type = str(all_props.get("AddressType", ""))
         has_gatt = bool(all_props.get("ServicesResolved", False))
         uuids = [str(u) for u in all_props.get("UUIDs", [])]
-        classic_indicators = any(
-            u.startswith("0000110") or u.startswith("0000111") or
-            u.startswith("0000112") for u in uuids
+        # Class-of-Device is a BR/EDR-only property (it comes from an inquiry result,
+        # BT Core Vol 2); its presence is positive BR/EDR evidence beyond the classic
+        # profile UUIDs (A2DP/AVRCP 0x110x, HFP/HSP 0x111x, HID/PAN/etc. 0x112x).
+        classic_indicators = (
+            any(
+                u.startswith("0000110") or u.startswith("0000111") or
+                u.startswith("0000112") for u in uuids
+            )
+            or "Class" in all_props
         )
-        le_indicators = has_gatt or addr_type == "random"
+        # F-DBG-C: AdvertisingFlags is populated only from an LE advertisement's Flags
+        # AD type (BT Core Vol 3 Part C §11 / Supplement Part A §1.3), so its presence is
+        # strong LE evidence even for a PUBLIC-addressed peripheral that has not yet
+        # resolved GATT — e.g. an ESP32 after a failed/aborted connect (ServicesResolved=
+        # False, UUIDs=[]). GAP/GATT service UUIDs (0x1800/0x1801) are likewise LE-only.
+        # Without these, a public LE-only device was wrongly defaulted to "br-edr" and the
+        # operator was mis-advised to use `cconnect`. Proven on-air vs ESP32-CAM
+        # C8:85:41:2B:1B:8E.
+        le_gatt_uuids = any(
+            u.lower().startswith("00001800") or u.lower().startswith("00001801")
+            for u in uuids
+        )
+        le_indicators = (
+            has_gatt
+            or addr_type == "random"
+            or "AdvertisingFlags" in all_props
+            or le_gatt_uuids
+        )
         if classic_indicators and le_indicators:
             return "dual"
         if le_indicators:
@@ -61,8 +84,10 @@ def find_device_path(target_mac: str) -> str | None:
             dev = ifaces.get("org.bluez.Device1")
             if dev and str(dev.get("Address", "")).upper() == target_mac:
                 return str(path)
-    except dbus.exceptions.DBusException:
-        pass
+    except dbus.exceptions.DBusException as exc:
+        print_and_log(
+            f"[debug-connect] {target_mac}: device-path lookup failed "
+            f"(returning None): {exc}", LOG__DEBUG)
     return None
 
 
@@ -308,7 +333,7 @@ def _info_ble(state: DebugState) -> None:
     name = str(props.get("Alias", props.get("Name", "Unknown")))
     addr_type = str(props.get("AddressType", "Unknown"))
 
-    print(f"[+] Device Info:")
+    print("[+] Device Info:")
     print(f"  {'Address:':<20s} {device_addr}")
     print(f"  {'Name:':<20s} {name}")
     print(f"  {'Type:':<20s} BLE")
@@ -328,7 +353,7 @@ def _info_classic(state: DebugState) -> None:
     d = state.detailed_view
     type_label = "Classic (BR/EDR)" if d else "Classic"
 
-    print(f"[+] Device Info:")
+    print("[+] Device Info:")
     print(f"  {'Address:':<20s} {addr}")
     print(f"  {'Name:':<20s} {name}")
     print(f"  {'Type:':<20s} {type_label}")
@@ -392,7 +417,7 @@ def _info_from_dbus_path(device_path: str, state: DebugState) -> None:
         addr_type = str(props.get("AddressType", ""))
         connected = bool(props.get("Connected", False))
 
-        print(f"[+] Device Info:")
+        print("[+] Device Info:")
         print(f"  {'Address:':<20s} {addr}")
         print(f"  {'Name:':<20s} {name}")
         print(f"  {'Type:':<20s} D-Bus Path (no active wrapper)")

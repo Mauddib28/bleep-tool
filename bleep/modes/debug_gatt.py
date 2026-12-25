@@ -460,8 +460,10 @@ def _stream_read(uuid: str, state: DebugState) -> None:
                                     svc_uuid, uuid, data, "notification",
                                 )
                                 break
-                except Exception:
-                    pass
+                except Exception as exc:
+                    print_and_log(
+                        f"[debug-gatt] notification char-history write failed for {uuid} "
+                        f"(not recorded in DB): {exc}", LOG__DEBUG)
     except KeyboardInterrupt:
         print(f"\n[*] Stream stopped after {count} packets")
     finally:

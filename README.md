@@ -34,6 +34,11 @@ This installs the `bleep` console entry point (equivalent to `python -m bleep`).
 > - Debian/Ubuntu/Kali: `sudo apt-get install python3-gi`
 > - Arch: `sudo pacman -S python-gobject`
 
+> **BlueZ:** BLEEP drives the system BlueZ daemon over D-Bus, so the `bluez`
+> package must be installed and the `bluetooth` service running:
+> - Debian/Ubuntu/Kali: `sudo apt-get install bluez`
+> - Then: `sudo systemctl enable --now bluetooth`
+
 **Troubleshooting:** If you hit build errors installing from pip, install the
 system build dependencies first:
 
@@ -58,7 +63,7 @@ After `pip install -e .` the short-form `bleep` command is available. The
 
 ```bash
 bleep --help             # top-level help / version
-bleep --version          # e.g. "BLEEP 3.1.0 (DB schema v20)"
+bleep --version          # e.g. "BLEEP 3.8.0 (DB schema v35)"
 bleep                    # interactive REPL (no subcommand)
 ```
 
@@ -99,7 +104,7 @@ python -m bleep.modes.blectf             # same as: bleep ctf
 
 ## Key Notes
 
-Current release: **v3.1.0** (see [`bleep/docs/changelog.md`](bleep/docs/changelog.md)).
+Current release: **v3.8.0** (see [`bleep/docs/changelog.md`](bleep/docs/changelog.md)).
 
 - Developed and refactored with the assistance of a mix of AI models (Claude,
   ChatGPT) for porting functionality and parity checks. Not exhaustively

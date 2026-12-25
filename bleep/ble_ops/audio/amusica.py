@@ -83,8 +83,10 @@ def scan_audio_targets(
 
     try:
         adapter.set_discovery_filter({"Transport": "auto"})
-    except Exception:
-        pass
+    except Exception as exc:
+        print_and_log(
+            f"[amusica] set_discovery_filter(Transport=auto) failed "
+            f"(scan proceeds unfiltered): {exc}", LOG__DEBUG)
 
     adapter.run_scan__timed(duration=timeout)
     devices = adapter.get_discovered_devices()

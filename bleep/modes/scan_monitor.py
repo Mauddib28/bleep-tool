@@ -29,6 +29,54 @@ def _device_path_to_mac(path: str) -> str:
     return mac_part.replace("_", ":").upper()
 
 
+def _persist_monitor_device(bus, device_path: str, mac: str, adapter: str) -> None:
+    """DB-6: record a monitor-found device to the observations DB.
+
+    ``scan --monitor`` previously persisted nothing, despite ``-d`` documenting that
+    all discovered devices are still recorded. This mirrors the plain-scan
+    persistence — a device row (enriched from Device1 props) plus an adv-report
+    history sample. Best-effort: never raises into the monitor callback.
+    """
+    try:
+        from bleep.core import observations as _obs
+    except Exception:
+        return
+    if _obs is None:
+        return
+    try:
+        import dbus as _dbus
+        obj = bus.get_object("org.bluez", device_path)
+        pi = _dbus.Interface(obj, "org.freedesktop.DBus.Properties")
+        props = dict(pi.GetAll("org.bluez.Device1"))
+    except Exception:
+        props = {}
+    try:
+        from bleep.ble_ops.le.scan import _enrich_device_info_from_props
+        dev_info: dict = {}
+        _name = props.get("Name") or props.get("Alias")
+        if _name:
+            dev_info["name"] = str(_name)
+        _enrich_device_info_from_props(dev_info, props)
+        _obs.upsert_device(mac, **dev_info)
+
+        decoded: dict = {}
+        if props.get("UUIDs"):
+            decoded["uuids"] = [str(u) for u in props["UUIDs"]]
+        if props.get("ManufacturerData"):
+            decoded["manufacturer_data"] = {
+                str(k): bytes(v).hex() for k, v in props["ManufacturerData"].items()}
+        if props.get("ServiceData"):
+            decoded["service_data"] = {
+                str(k): bytes(v).hex() for k, v in props["ServiceData"].items()}
+        _rssi = props.get("RSSI")
+        rssi_val = int(_rssi) if _rssi is not None else None
+        # DB-7 parity: persist the sample when RSSI is present OR payload exists.
+        if rssi_val is not None or decoded:
+            _obs.insert_adv(mac, rssi_val, b"", decoded, adapter=adapter)
+    except Exception:
+        pass
+
+
 def run_monitor_scan(args) -> int:
     """Execute a scan via AdvertisementMonitor (``bleep scan --monitor``)."""
     try:
@@ -58,6 +106,10 @@ def run_monitor_scan(args) -> int:
 
     def _on_found(device_path: str) -> None:
         mac = _device_path_to_mac(device_path)
+        # DB-6: record every discovered device to the DB; ``-d`` is display-only
+        # (matching the plain-scan path, where all devices are recorded and the
+        # device filter only narrows console output).
+        _persist_monitor_device(bus, device_path, mac, adapter)
         if target_mac and mac != target_mac:
             return
         found_devices[mac] = found_devices.get(mac, 0) + 1
@@ -115,10 +167,13 @@ def run_monitor_scan(args) -> int:
     if timeout and timeout > 0:
         GLib.timeout_add_seconds(timeout, loop.quit)
 
-    loop.run()
-
-    mgr.unregister(app)
-    app.remove_all()
+    # M-5: unregister the monitor in finally so a non-SIGINT exception can't leave it
+    # registered with BlueZ.
+    try:
+        loop.run()
+    finally:
+        mgr.unregister(app)
+        app.remove_all()
 
     elapsed = time.monotonic() - start_ts
     unique = len(found_devices)

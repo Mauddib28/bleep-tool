@@ -170,7 +170,7 @@ D-Bus wrapper: `bleep/dbuslayer/device_set.py` (`DeviceSet`,
 `enumerate_device_sets()`).  CLI mode: `bleep/modes/device_sets.py`
 (`bleep device-sets {list,connect,disconnect,info}`).
 
-Source specification: `workDir/BlueZDocs/org.bluez.DeviceSet.rst` (BlueZ,
+Source specification: upstream BlueZ `org.bluez.DeviceSet` documentation (BlueZ,
 September 2023).
 
 :Service: `org.bluez`

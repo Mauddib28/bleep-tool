@@ -9,7 +9,7 @@ from typing import Any, TYPE_CHECKING
 if TYPE_CHECKING:
     from bleep.core.output import OutputContext
 
-from bleep.core.log import print_and_log, LOG__GENERAL
+from bleep.core.log import print_and_log, LOG__GENERAL, LOG__DEBUG
 
 try:
     from bleep.core import observations as _obs
@@ -180,10 +180,13 @@ def timeline_sdp(mac: str, history: list) -> None:
         print_and_log(f"\nService {uuid or '<unknown>'}{chan_str}  ({len(snaps)} snapshot(s))")
         prev = None
         for snap in snaps:
+            src = snap.get("source")
+            src_str = f" src={src}" if src else ""
             if prev is None:
                 fields = {f: snap.get(f) for f in _SDP_TIMELINE_DIFF_FIELDS if snap.get(f) is not None}
                 summary = ", ".join(f"{k}={v}" for k, v in fields.items()) or "(no labelled fields)"
-                print_and_log(f"  {snap['ts']}  [initial] handle={snap.get('service_record_handle')}  {summary}")
+                print_and_log(
+                    f"  {snap['ts']}  [initial]{src_str} handle={snap.get('service_record_handle')}  {summary}")
             else:
                 changes = []
                 for f in _SDP_TIMELINE_DIFF_FIELDS:
@@ -194,8 +197,69 @@ def timeline_sdp(mac: str, history: list) -> None:
                         f"handle: {prev.get('service_record_handle')} -> {snap.get('service_record_handle')}"
                     )
                 change_str = "; ".join(changes) if changes else "(handle/formatting only)"
-                print_and_log(f"  {snap['ts']}  [changed] {change_str}")
+                print_and_log(f"  {snap['ts']}  [changed]{src_str} {change_str}")
             prev = snap
+
+
+def sdp_timeline_diff(history: list) -> list:
+    """Structured form of :func:`timeline_sdp` for ``--format json``: one entry per logical
+    ``(uuid, channel)`` service, with the initial snapshot's labelled fields (+ ``source``
+    provenance) and the per-snapshot field changes. Pure; no I/O."""
+    groups: dict = {}
+    order: list = []
+    for snap in history or []:
+        key = (_canon_sdp_uuid(snap.get("uuid")), snap.get("channel"))
+        if key not in groups:
+            groups[key] = []
+            order.append(key)
+        groups[key].append(snap)
+
+    services: list = []
+    for key in order:
+        uuid, channel = key
+        snaps = groups[key]
+        entry = {"uuid": uuid, "channel": channel, "snapshots": len(snaps),
+                 "initial": None, "changes": []}
+        prev = None
+        for snap in snaps:
+            if prev is None:
+                entry["initial"] = {
+                    "ts": snap.get("ts"),
+                    "service_record_handle": snap.get("service_record_handle"),
+                    "source": snap.get("source"),
+                    "fields": {f: snap.get(f) for f in _SDP_TIMELINE_DIFF_FIELDS
+                               if snap.get(f) is not None},
+                }
+            else:
+                changed: dict = {}
+                for f in _SDP_TIMELINE_DIFF_FIELDS:
+                    if prev.get(f) != snap.get(f):
+                        changed[f] = {"from": prev.get(f), "to": snap.get(f)}
+                if prev.get("service_record_handle") != snap.get("service_record_handle"):
+                    changed["service_record_handle"] = {
+                        "from": prev.get("service_record_handle"),
+                        "to": snap.get("service_record_handle"),
+                    }
+                if changed:
+                    entry["changes"].append(
+                        {"ts": snap.get("ts"), "source": snap.get("source"), "changed": changed})
+            prev = snap
+        services.append(entry)
+    return services
+
+
+def timeline_sdp_devices(rows: list) -> None:
+    """No-MAC overview: list devices that have at least one SDP change."""
+    if not rows:
+        print_and_log("No devices with SDP record changes found.")
+        return
+    print_and_log("Devices with SDP record changes (most-changed first):")
+    print_and_log("=" * 80)
+    print_and_log(f"  {'MAC':<20} {'CHANGED':>7} {'SERVICES':>8} {'SNAPS':>6}  LAST CHANGE")
+    for r in rows:
+        print_and_log(
+            f"  {r.get('mac', '?'):<20} {r.get('changed_services', 0):>7} "
+            f"{r.get('services', 0):>8} {r.get('snapshots', 0):>6}  {r.get('last_ts', '')}")
 
     print_and_log("\n" + "=" * 80)
 
@@ -275,8 +339,10 @@ def _attach_adv_dissection(device_info: dict) -> None:
                                         service_uuids=uuids or None,
                                     )
                                     return
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                print_and_log(
+                    f"[db] {mac}: live adv-dissection failed; falling back to the "
+                    f"persisted-record dissection: {exc}", LOG__DEBUG)
 
         dissection = dissect_persisted_record(device_info)
         if dissection:
@@ -356,6 +422,14 @@ def show_device(mac: str, full: bool = False) -> None:
         # is surfaced in both the --full JSON dump and the human summary below.
         _attach_adv_dissection(device_info)
 
+        # T1-7: attach the link-crypto classification (bond store, root; never key material) so it
+        # rides in BOTH the --full JSON dump and the human summary. "unavailable" when no source.
+        try:
+            from bleep.core.capabilities import link_crypto
+            device_info['link_crypto'] = link_crypto(device_info['device'].get('mac', mac))
+        except Exception:  # noqa: BLE001 — recon is best-effort
+            pass
+
         if full:
             print_and_log(json.dumps(_binary_to_hex(device_info), indent=2, ensure_ascii=False))
             return
@@ -366,8 +440,97 @@ def show_device(mac: str, full: bool = False) -> None:
         print_and_log(f"  Last seen  : {dev.get('last_seen', '-')}")
         if dev.get('device_type'):
             print_and_log(f"  Type       : {dev['device_type']}")
+        # W-ID3: device-role hint (additive to the transport Type above). Prefer
+        # the persisted value (W-ID6); fall back to a live inference so an
+        # advertisement-only sighting (never enumerated) still shows a hint.
+        _hint = dev.get('product_hint')
+        _hint_src = "stored"
+        if not _hint:
+            try:
+                from bleep.analysis.product_hint import infer_product_hint
+                _u = dev.get('uuids')
+                if isinstance(_u, str):
+                    try:
+                        _u = json.loads(_u)
+                    except Exception:  # noqa: BLE001
+                        _u = [_u]
+                _sd = dev.get('service_data')
+                if isinstance(_sd, str):
+                    try:
+                        _sd = json.loads(_sd)
+                    except Exception:  # noqa: BLE001
+                        _sd = None
+                _res = infer_product_hint(
+                    _u or [],
+                    service_data_uuids=list(_sd.keys()) if isinstance(_sd, dict) else None,
+                    appearance=dev.get('appearance'),
+                    device_class=dev.get('device_class'),
+                )
+                if _res:
+                    _hint = _res['product_hint']
+                    _hint_src = "live"
+            except Exception:  # noqa: BLE001 — hint is best-effort
+                _hint = None
+        if _hint:
+            _fp_bits = []
+            if dev.get('gatt_uuid_hash'):
+                _fp_bits.append(f"gatt:{dev['gatt_uuid_hash']}")
+            if dev.get('adv_uuid_hash'):
+                _fp_bits.append(f"adv:{dev['adv_uuid_hash']}")
+            _fp_s = (f"  [fingerprint {' '.join(_fp_bits)}]") if _fp_bits else ""
+            print_and_log(f"  Role hint  : {_hint} ({_hint_src}){_fp_s}")
+        # C2: a compact tail of this device's identity-field change history (device_class, version,
+        # manufacturer, advertised-UUID set, …) so the operator sees drift — and so the `adv:` hash is
+        # read as the CUMULATIVE advertised set (A.3). Best-effort; never breaks `show`.
+        try:
+            from bleep.core.observations import get_device_field_history
+            _chg = get_device_field_history(dev.get('mac'), limit=5)
+            if _chg:
+                print_and_log(f"  Identity changes (last {len(_chg)}; advertised UUIDs are a cumulative "
+                              f"union — see `db field-history {dev.get('mac')}`):")
+                for _c in _chg:
+                    _csrc = f" [{_c['source']}]" if _c.get('source') else ""
+                    print_and_log(f"    {_c['ts']}  {_c['field']}: "
+                                  f"{_c['old_value']} → {_c['new_value']}{_csrc}")
+        except Exception:  # noqa: BLE001 — history tail is best-effort enrichment
+            pass
         if dev.get('rssi') is not None:
             print_and_log(f"  RSSI       : {dev['rssi']} dBm")
+        # Addressing (schema v24): address sub-type + collapsed identity.
+        _at = str(dev['addr_type']) if dev.get('addr_type') else None
+        _as = str(dev['addr_subtype']) if dev.get('addr_subtype') else None
+        # Avoid the redundant "public / public"; show the sub-type when it adds info.
+        _addr_bits = [b for b in (_at, _as if _as and _as != _at else None) if b]
+        if _addr_bits:
+            print_and_log(f"  Address    : {' / '.join(_addr_bits)}")
+        if dev.get('discoverable_mode'):
+            print_and_log(f"  Discoverable: {dev['discoverable_mode']} (BR/EDR inquiry)")
+        if dev.get('identity_key'):
+            line = f"  Identity   : {dev['identity_key']}"
+            try:
+                from bleep.core.observations import _connection as _c
+                if _c._DB_CONN is None:
+                    _obs._init_db()
+                row = _c._DB_CONN.execute(
+                    "SELECT member_count,label FROM identities WHERE identity_key=?",
+                    (dev['identity_key'],)).fetchone()
+                if row:
+                    extra = f"{row[0]} address(es)"
+                    if row[1]:
+                        extra = f"{row[1]}, {extra}"
+                    line += f"  ({extra} — collapses rotating RPAs)"
+            except Exception:  # noqa: BLE001
+                pass
+            print_and_log(line)
+        # T1-7: link-crypto line (from the classification already attached above; never key material).
+        # Printed only when a source is available (bonded peer, readable store).
+        _lc = device_info.get('link_crypto')
+        if _lc and _lc.get("sources"):
+            try:
+                from bleep.core.capabilities import format_link_crypto
+                print_and_log(f"  Link-crypto: {format_link_crypto(_lc)}")
+            except Exception:  # noqa: BLE001
+                pass
 
         # Names are frequently stored NULL during enumeration; resolve on display
         # via the canonical translator (16/32/128-bit aware, None-safe).
@@ -422,6 +585,56 @@ def show_device(mac: str, full: bool = False) -> None:
             for rec in latest:
                 uuid = rec.get('uuid') or rec.get('service_uuid') or '?'
                 print_and_log(f"    {uuid}  {_name_for(rec, 'name', 'service_name')}  ch={rec.get('channel', '?')}")
+
+        # HFP/HSP AT-command surface fingerprints (schema v21).
+        try:
+            hfp = _obs.get_hfp_observations(mac, limit=3)
+        except Exception:  # noqa: BLE001
+            hfp = []
+        if hfp:
+            print_and_log(f"\n  HFP-AG observations ({len(hfp)} most-recent):")
+            for h in hfp:
+                ident = h.get('identity') or {}
+                idstr = " ".join(str(v) for v in (ident.get('manufacturer'),
+                                                  ident.get('model')) if v)
+                print_and_log(
+                    f"    {h.get('ts', '?')}  {h.get('profile', '?')} ch={h.get('channel', '?')}"
+                    f"  BRSF={h.get('brsf')}  {idstr}")
+                for f in (h.get('findings') or [])[:3]:
+                    print_and_log(f"        [!] {f}")
+
+        # LE-Audio Tier-A recon snapshots (schema v30).
+        try:
+            la = _obs.get_le_audio_recon(mac, limit=3)
+        except Exception:  # noqa: BLE001
+            la = []
+        if la:
+            print_and_log(f"\n  LE-Audio recon ({len(la)} most-recent):")
+            for r in la:
+                bits = []
+                if r.get("codecs"):
+                    bits.append(f"codecs={r['codecs']}")
+                if r.get("ase_states"):
+                    bits.append(f"ase={r['ase_states']}")
+                if r.get("has_bass"):
+                    bits.append(f"bass_enc={r.get('big_encryption') or '-'}")
+                csip = (r.get("report") or {}).get("csip")
+                if csip:
+                    bits.append(f"csip(set={csip.get('set_size', '?')},rank={csip.get('rank', '?')})")
+                print_and_log(f"    {r.get('ts', '?')}  " + "  ".join(bits or ["(no caps)"]))
+
+        # Audio capture quality records (schema v23).
+        try:
+            caps = _obs.get_audio_captures(mac, limit=3)
+        except Exception:  # noqa: BLE001
+            caps = []
+        if caps:
+            print_and_log(f"\n  Audio captures ({len(caps)} most-recent):")
+            for cp in caps:
+                print_and_log(
+                    f"    {cp.get('ts', '?')}  {cp.get('codec') or '?'}  "
+                    f"{cp.get('sample_rate') or '?'}Hz/{cp.get('bit_depth') or '?'}  "
+                    f"RMS={cp.get('rms_dbfs')}dBFS  {cp.get('verdict', '')}")
 
         # G-7.5: attributed, lossless advertisement dissection (beacon/vendor
         # payloads, decoded protocols, raw hex + ASCII).
@@ -556,8 +769,10 @@ def _full_device_record(mac: str) -> dict:
         _attach_adv_dissection(detail)
         if detail.get("adv_dissection"):
             data["adv_dissection"] = detail["adv_dissection"]
-    except Exception:  # noqa: BLE001 - enrichment must never break the audit
-        pass
+    except Exception as exc:  # noqa: BLE001 - enrichment must never break the audit
+        print_and_log(
+            f"[db] {mac}: adv-dissection enrichment failed "
+            f"(omitted from device record): {exc}", LOG__DEBUG)
     return data
 
 
@@ -1250,6 +1465,19 @@ def _run_report(args: argparse.Namespace, output) -> int:
         print_and_log(f"Error generating report: {e}", LOG__GENERAL)
         return 1
 
+    # MVC-3: consolidated engagement report (superset of the aggregate AoI report).
+    engagement_obj = None
+    if getattr(args, "engagement", False):
+        try:
+            from bleep.modes.engagement import build_engagement
+            engagement_obj = build_engagement(
+                addrs,
+                window={"since": since, "until": until},
+                include_bench=not getattr(args, "no_bench", False),
+            )
+        except Exception as e:  # noqa: BLE001
+            print_and_log(f"[warn] engagement composition failed: {e}", LOG__GENERAL)
+
     contrast_summary = None
     if group_strategy:
         contrast_summary = _identity_summary(devices, group_strategy)
@@ -1276,6 +1504,8 @@ def _run_report(args: argparse.Namespace, output) -> int:
             payload["name_audit"] = name_audit
         if recon is not None:
             payload["recon"] = recon
+        if engagement_obj is not None:
+            payload["engagement"] = engagement_obj
         output.emit_result(payload)
         return 0
 
@@ -1322,6 +1552,20 @@ def _run_report(args: argparse.Namespace, output) -> int:
                     f"(possible static/identity leak)", LOG__GENERAL)
         if report_format in ("markdown", "text"):
             report = f"{report}\n\n{_render_recon_md(recon, as_table=not report_bullets)}\n"
+
+    # MVC-3: prepend the engagement sections (header / bench posture / coverage roll-up /
+    # per-device) so the saved body is a superset of the aggregate AoI report.
+    if engagement_obj is not None and report_format in ("markdown", "text"):
+        from bleep.modes.engagement import render_engagement_markdown, render_engagement_text
+        _render = render_engagement_markdown if report_format == "markdown" else render_engagement_text
+        head = _render(engagement_obj)
+        ec = engagement_obj.get("coverage_rollup", {}).get("overall", {})
+        print_and_log(
+            f"[engagement] {engagement_obj['engagement']['device_count']} device(s); "
+            f"coverage {ec.get('covered', 0)}/{ec.get('applicable', 0)} applicable steps covered",
+            LOG__GENERAL,
+        )
+        report = f"{head}\n---\n\n{report}"
 
     out_path = getattr(args, "out", None)
     ext = "json" if report_format == "json" else ("md" if report_format == "markdown" else "txt")
@@ -1377,6 +1621,19 @@ def run(args: argparse.Namespace, output: OutputContext | None = None) -> int:
             since=since, until=until, seen_basis=seen_basis,
         )
 
+        # A-11: apply the shared device filters (allow/block/ignore/proximity).
+        from bleep.core.filters import DeviceFilter
+        _device_filter = DeviceFilter.from_args_and_config(args)
+        if not _device_filter.is_noop:
+            devices = [
+                d for d in devices
+                if _device_filter.allowed(
+                    d.get("mac"), uuids=d.get("uuids"),
+                    manufacturer_data=d.get("manufacturer_data"),
+                    service_data=d.get("service_data"),
+                )
+            ]
+
         # DB-3: write the (filtered) selection as an AoI-ingestable target list.
         if export_targets:
             return _write_target_list(devices, Path(export_targets), output)
@@ -1415,6 +1672,110 @@ def run(args: argparse.Namespace, output: OutputContext | None = None) -> int:
             show_device(args.mac)
         return 0
 
+    if cmd == "fingerprint":
+        mac = getattr(args, "mac", None)
+        if not mac:
+            print_and_log("Error: fingerprint requires a target MAC", LOG__GENERAL)
+            return 2
+        # A.3 R1: clear the device's MONOTONIC-UNION advertised-UUID accumulation (+ stale adv hash)
+        # when it genuinely changed, so the next scan re-establishes a fresh baseline.
+        if getattr(args, "reset_uuids", False):
+            from bleep.core.observations import reset_device_uuids
+            r = reset_device_uuids(mac)
+            if output.is_json or output.is_quiet:
+                output.emit_result(r)
+            elif r["reset"]:
+                print_and_log(
+                    f"[fingerprint] reset cumulative advertised UUIDs for {r['mac']} "
+                    f"({r['previous_count']} cleared) — the next scan re-establishes the set.",
+                    LOG__GENERAL)
+            else:
+                print_and_log(f"[fingerprint] no device {mac} in the DB to reset", LOG__GENERAL)
+            return 0 if r["reset"] else 1
+        from bleep.ble_ops.le.fingerprint import (
+            fingerprint_linkage, identity_fingerprint, persist_identity_fingerprint,
+        )
+        res = fingerprint_linkage(
+            mac,
+            bonded_only=getattr(args, "bonded_only", False),
+            min_overlap=getattr(args, "min_overlap", 1) or 1,
+        )
+        # W-ID3/W-ID6: attach the durable UUID-set hashes + product-role hint, and
+        # persist them on request.
+        if getattr(args, "fingerprint_persist", False):
+            res["identity"] = persist_identity_fingerprint(mac)
+            res["persisted"] = True
+        else:
+            res["identity"] = identity_fingerprint(mac)
+        if output.is_json or output.is_quiet:
+            output.emit_result(res)
+            return 0
+        _id = res.get("identity") or {}
+        _hint = _id.get("product_hint")
+        _hashbits = [b for b in (
+            f"gatt:{_id['gatt_uuid_hash']}" if _id.get("gatt_uuid_hash") else None,
+            f"adv:{_id['adv_uuid_hash']}" if _id.get("adv_uuid_hash") else None,
+        ) if b]
+        if _hint or _hashbits:
+            _persisted = " [persisted]" if res.get("persisted") else ""
+            print_and_log(
+                f"[fingerprint] {res['target']} role-hint="
+                f"{_hint or 'none'} ({', '.join(_id.get('product_signals') or []) or 'no signals'})"
+                + (("  " + " ".join(_hashbits)) if _hashbits else "") + _persisted,
+                LOG__GENERAL,
+            )
+            # A.3 R2: make the operator aware the advertised-UUID set behind `adv:` is a MONOTONIC
+            # UNION (cumulative across all sightings, never shrinks — for fingerprint stability), not
+            # only what the device advertises right now. Clear it with `--reset-uuids` if it changed.
+            if _id.get("adv_uuid_hash"):
+                print_and_log(
+                    f"[fingerprint]   note: `adv:` is over the CUMULATIVE advertised-UUID set "
+                    f"(devices.uuids is a monotonic union, never shrinks). "
+                    f"Reset with `db fingerprint {res['target']} --reset-uuids` if the device "
+                    f"genuinely changed its services.", LOG__GENERAL,
+                )
+        fp = res["fingerprint"]
+        if not fp:
+            print_and_log(
+                f"[fingerprint] {res['target']} has no distinctive (non-GAP/GATT/DIS) service "
+                "UUIDs enumerated in the DB. Run `gatt-enum`/`acquire` against it first.",
+                LOG__GENERAL,
+            )
+            return 0
+        print_and_log(
+            f"[fingerprint] {res['target']} distinctive service set ({len(fp)}): "
+            + ", ".join(fp), LOG__GENERAL,
+        )
+        cands = res["candidates"]
+        if not cands:
+            print_and_log(
+                "[fingerprint] no known device shares this fingerprint "
+                + ("(bonded-only)" if getattr(args, "bonded_only", False) else "") + ".",
+                LOG__GENERAL,
+            )
+            return 0
+        print_and_log(
+            "[fingerprint] HINT ONLY — ranked by GATT-UUID overlap, never an identity merge "
+            "(no IRK verification):", LOG__GENERAL,
+        )
+        for c in cands:
+            flags = []
+            if c["bonded"]:
+                flags.append("BONDED")
+            elif c["paired"]:
+                flags.append("paired")
+            if c["trusted"]:
+                flags.append("trusted")
+            flag_s = (" [" + ",".join(flags) + "]") if flags else ""
+            name_s = f" '{c['name']}'" if c.get("name") else ""
+            print_and_log(
+                f"  {c['mac']}{name_s}{flag_s}  overlap={c['overlap_count']} "
+                f"jaccard={c['jaccard']} confidence={c['confidence']} "
+                f"({c['device_type'] or '?'})", LOG__GENERAL,
+            )
+            print_and_log("      shared: " + ", ".join(c["overlap"]), LOG__DEBUG)
+        return 0
+
     if cmd == "export":
         out_path = getattr(args, "out", None)
         if out_path and not isinstance(out_path, Path):
@@ -1430,15 +1791,54 @@ def run(args: argparse.Namespace, output: OutputContext | None = None) -> int:
             export_device(args.mac, out_path, char_limit=char_limit, adv_limit=adv_limit)
         return 0
 
+    if cmd == "field-history":
+        mac = getattr(args, "mac", None)
+        if not mac:
+            print_and_log("Error: field-history requires a target MAC", LOG__GENERAL)
+            return 2
+        from bleep.core.observations import get_device_field_history
+        rows = get_device_field_history(
+            mac, field=getattr(args, "field", None), limit=getattr(args, "limit", None) or 100)
+        if output.is_json or output.is_quiet:
+            output.emit_result({"mac": mac.upper(), "field": getattr(args, "field", None),
+                                "history": rows})
+            return 0
+        _fld = getattr(args, "field", None)
+        if not rows:
+            print_and_log(
+                f"[field-history] no recorded identity-field changes for {mac.upper()}"
+                + (f" (field={_fld})" if _fld else "")
+                + " — changes are journaled as devices identity columns are re-observed.",
+                LOG__GENERAL)
+            return 0
+        print_and_log(
+            f"[field-history] {mac.upper()}: {len(rows)} identity-field change(s), newest first"
+            + (f" (field={_fld})" if _fld else "") + ":", LOG__GENERAL)
+        for r in rows:
+            _src = f"  [{r['source']}]" if r.get("source") else ""
+            print_and_log(
+                f"  {r['ts']}  {r['field']}: {r['old_value']} → {r['new_value']}{_src}",
+                LOG__GENERAL)
+        return 0
+
     if cmd == "timeline":
         service = getattr(args, "service", None)
         char = getattr(args, "char", None)
         limit = getattr(args, "limit", None) or 50
         if getattr(args, "sdp", False):
+            # No MAC → overview of devices that have at least one SDP change.
+            if not getattr(args, "mac", None):
+                rows = _obs.get_sdp_timeline_devices(limit)
+                if output.is_json or output.is_quiet:
+                    output.emit_result(rows or [])
+                else:
+                    timeline_sdp_devices(rows)
+                return 0
             uuid_filter = getattr(args, "uuid", None)
             history = _obs.get_sdp_timeline(args.mac, uuid_filter, limit)
             if output.is_json or output.is_quiet:
-                output.emit_result(history or [])
+                # structured per-service diff (not the raw snapshot list)
+                output.emit_result(sdp_timeline_diff(history))
             else:
                 timeline_sdp(args.mac, history)
             return 0
@@ -1451,10 +1851,41 @@ def run(args: argparse.Namespace, output: OutputContext | None = None) -> int:
 
     if cmd == "maintain":
         from bleep.core.observations import maintain_database
+
+        # A-9: optional time-based device aging before vacuum/analyze.
+        prune_result = None
+        prune_spec = getattr(args, "prune_older_than", None)
+        if prune_spec:
+            from bleep.core.time_utils import parse_duration, utc_now
+            from bleep.core.observations import prune_devices_older_than
+
+            try:
+                delta = parse_duration(prune_spec)
+            except ValueError as exc:
+                print_and_log(f"[-] Invalid --prune-older-than: {exc}", LOG__GENERAL)
+                if output.is_json or output.is_quiet:
+                    output.emit_result({"success": False, "error": str(exc)})
+                return 2
+            cutoff = (utc_now() - delta).replace(tzinfo=None).isoformat()
+            prune_result = prune_devices_older_than(cutoff)
+
         results = maintain_database(vacuum=True, analyze=True)
+        if prune_result is not None:
+            results["prune"] = prune_result
         if output.is_json or output.is_quiet:
             output.emit_result(results)
         else:
+            if prune_result is not None:
+                if prune_result.get("success"):
+                    print_and_log(
+                        f"[+] Pruned {prune_result['deleted']} device(s) older than "
+                        f"{prune_spec}", LOG__GENERAL,
+                    )
+                else:
+                    print_and_log(
+                        f"[-] Prune failed: {prune_result.get('error', 'unknown')}",
+                        LOG__GENERAL,
+                    )
             if results.get("success"):
                 for op in results.get("operations", []):
                     print_and_log(f"[+] {op['operation']}: {op.get('duration_seconds', 0):.2f}s", LOG__GENERAL)
@@ -1467,7 +1898,298 @@ def run(args: argparse.Namespace, output: OutputContext | None = None) -> int:
     if cmd == "uuids":
         return _run_uuids(args, output)
 
-    print_and_log("Error: No valid sub-command. Use: list, show, export, report, timeline, maintain, uuids", LOG__GENERAL)
+    if cmd == "honeypot":
+        # G5b: fold the live event-log JSONL into the DB (idempotent) then query.
+        from bleep.core.observations import (
+            ingest_honeypot_events, query_honeypot_events, honeypot_attacker_rollup,
+            honeypot_summary, prune_honeypot_events)
+        ingested = ingest_honeypot_events()
+        peer = getattr(args, "mac", None)
+        since = getattr(args, "since", None)
+        limit = getattr(args, "limit", None) or (200 if peer else 50)
+        real_only = getattr(args, "real_only", False)
+
+        # F5b: time-based prune of honeypot_events (dry-run unless --apply --yes).
+        prune_spec = getattr(args, "prune_older_than", None)
+        if prune_spec:
+            from bleep.core.time_utils import parse_duration, utc_now
+            try:
+                delta = parse_duration(prune_spec)
+            except ValueError as exc:
+                print_and_log(f"[-] Invalid --prune-older-than: {exc}", LOG__GENERAL)
+                if output.is_json or output.is_quiet:
+                    output.emit_result({"success": False, "error": str(exc)})
+                return 2
+            cutoff = (utc_now() - delta).replace(tzinfo=None).isoformat()
+            do_apply = bool(getattr(args, "apply", False) and getattr(args, "yes", False))
+            res = prune_honeypot_events(older_than=cutoff, apply=do_apply)
+            if output.is_json or output.is_quiet:
+                output.emit_result({"ingested": ingested, "prune": res})
+                return 0
+            if res.get("error"):
+                print_and_log(f"[-] honeypot prune failed: {res['error']}", LOG__GENERAL)
+                return 1
+            if do_apply:
+                print_and_log(
+                    f"[+] Pruned {res['deleted']} honeypot event(s) older than {prune_spec} "
+                    f"(cutoff {cutoff}); {res['keep']} kept of {res['total']}.", LOG__GENERAL)
+            else:
+                print_and_log(
+                    f"[honeypot-prune] DRY-RUN — no rows deleted. total={res['total']} "
+                    f"prune={res['prune']} keep={res['keep']} (older than {prune_spec}, cutoff "
+                    f"{cutoff}). Re-run with --apply --yes to delete.", LOG__GENERAL)
+            return 0
+
+        # G11 (Phase D): cross-cutting summary over the --since window.
+        if getattr(args, "summary", False):
+            # `limit` is always set above (defaults to 50/200), so the top-list cap
+            # tracks it; no dead `else` fallback.
+            summ = honeypot_summary(since=since, top=limit, real_only=real_only)
+            if output.is_json or output.is_quiet:
+                output.emit_result({"ingested": ingested, "summary": summ})
+                return 0
+            print_and_log(
+                f"[+] Honeypot summary (ingested {ingested} new event(s)): "
+                f"{summ['total_events']} event(s) from {summ['attackers']} attacker(s)"
+                + (f" since {since}" if since else "")
+                + (f"; span {summ['first_seen']} → {summ['last_seen']}"
+                   if summ['first_seen'] else ""), LOG__GENERAL)
+            if summ["by_protocol"]:
+                print_and_log("\nBy protocol:", LOG__GENERAL)
+                for p in summ["by_protocol"]:
+                    print_and_log(
+                        f"  {p['protocol'] or '?'}: {p['events']} event(s), "
+                        f"{p['attackers']} attacker(s)", LOG__GENERAL)
+            if summ["by_kind"]:
+                print_and_log("\nBy kind:", LOG__GENERAL)
+                for k in summ["by_kind"]:
+                    print_and_log(
+                        f"  {k['protocol'] or '?'}/{k['kind'] or '?'}: {k['events']}",
+                        LOG__GENERAL)
+            if summ["top_targets"]:
+                print_and_log("\nMost-hit targets (char UUID / command):", LOG__GENERAL)
+                for t in summ["top_targets"]:
+                    print_and_log(f"  {t['target']}: {t['events']}", LOG__GENERAL)
+            if summ["top_attackers"]:
+                print_and_log("\nTop attackers:", LOG__GENERAL)
+                for a in summ["top_attackers"]:
+                    print_and_log(
+                        f"  {a.get('peer_mac') or '(no peer)'}: {a['event_count']} event(s) "
+                        f"[{a.get('protocols') or '-'}] kinds={a.get('kinds') or '-'}",
+                        LOG__GENERAL)
+            return 0
+        events = query_honeypot_events(peer=peer, since=since, limit=limit, real_only=real_only)
+        rollup = honeypot_attacker_rollup(since=since, real_only=real_only) if not peer else None
+        if output.is_json or output.is_quiet:
+            payload = {"ingested": ingested, "events": events}
+            if rollup is not None:
+                payload["attackers"] = rollup
+            output.emit_result(payload)
+            return 0
+        print_and_log(
+            f"[+] Honeypot capture (ingested {ingested} new event(s)); "
+            f"{len(events)} event(s) shown"
+            + (f" for {peer}" if peer else ""), LOG__GENERAL)
+        if rollup is not None:
+            print_and_log(f"\nAttackers ({len(rollup)}, by activity):", LOG__GENERAL)
+            for a in rollup:
+                print_and_log(
+                    f"  {a.get('peer_mac') or '(no peer)'}: {a['event_count']} event(s) "
+                    f"[{a.get('protocols') or '-'}] kinds={a.get('kinds') or '-'} "
+                    f"first={a.get('first_seen')} last={a.get('last_seen')}", LOG__GENERAL)
+        print_and_log("\nRecent events:", LOG__GENERAL)
+        for e in events:
+            d = e.get("detail") or {}
+            extra = d.get("char_uuid") or d.get("cmd") or d.get("command") or d.get("value_hex") or ""
+            print_and_log(
+                f"  {e.get('ts')} {e.get('peer_mac') or '?'} "
+                f"{e.get('protocol')}/{e.get('kind')} {extra}".rstrip(), LOG__GENERAL)
+        return 0
+
+    if cmd in ("pin-codes", "pin-code"):
+        # Automatic PIN storage (schema v29). PINs are masked unless --show-pin.
+        from bleep.core.observations import (
+            get_device_pin_codes, upsert_device_pin_code, remove_device_pin_code)
+        from bleep.core.observations._pin_codes import _mask
+        show = getattr(args, "show_pin", False)
+        peer = getattr(args, "mac", None)
+
+        def _render(pin):
+            return pin if show else _mask(pin)
+
+        # pin-code <MAC> --set / --remove / view-one
+        if cmd == "pin-code":
+            if not peer:
+                print_and_log("[-] db pin-code requires a device MAC", LOG__GENERAL)
+                return 1
+            if getattr(args, "pin_set", None):
+                _ptype = getattr(args, "pin_type", None) or "legacy"
+                upsert_device_pin_code(peer, args.pin_set, pin_type=_ptype, source="user_entered")
+                if not (output.is_json or output.is_quiet):
+                    print_and_log(f"[+] stored {_ptype} {_render(args.pin_set)} for {peer}",
+                                  LOG__GENERAL)
+                if output.is_json or output.is_quiet:
+                    output.emit_result({"action": "set", "mac": peer, "ok": True})
+                return 0
+            if getattr(args, "pin_remove", False):
+                # --remove: a specific --set value, OR all of a --pin-type, OR all for the device.
+                n = remove_device_pin_code(peer, pin_code=getattr(args, "pin_set", None),
+                                           pin_type=getattr(args, "pin_type", None))
+                if output.is_json or output.is_quiet:
+                    output.emit_result({"action": "remove", "mac": peer, "removed": n})
+                else:
+                    print_and_log(f"[+] removed {n} stored PIN(s) for {peer}", LOG__GENERAL)
+                return 0
+            # view one device
+            rows = get_device_pin_codes(peer)
+            if output.is_json or output.is_quiet:
+                payload = [{**r, "pin_code": _render(r["pin_code"])} for r in rows]
+                output.emit_result({"mac": peer, "pin_codes": payload})
+                return 0
+            print_and_log(f"[+] {len(rows)} stored credential(s) for {peer}:", LOG__GENERAL)
+            for r in rows:
+                print_and_log(
+                    f"  {r['pin_type']:<12} {_render(r['pin_code'])}  "
+                    f"success={r['success_count']} failure={r['failure_count']} "
+                    f"source={r.get('source') or '-'} last={r.get('last_used') or '-'}",
+                    LOG__GENERAL)
+            return 0
+
+        # pin-codes — list across all devices (optionally one via positional)
+        macs = [peer] if peer else None
+        if macs is None:
+            # gather every device that has a stored PIN
+            from bleep.core.observations._connection import _DB_LOCK, _db_cursor
+            try:
+                with _DB_LOCK, _db_cursor() as cur:
+                    cur.execute("SELECT DISTINCT mac FROM device_pin_codes ORDER BY mac")
+                    macs = [row[0] for row in cur.fetchall()]
+            except Exception:  # noqa: BLE001
+                macs = []
+        allrows = {m: get_device_pin_codes(m) for m in macs}
+        if output.is_json or output.is_quiet:
+            output.emit_result({"devices": {
+                m: [{**r, "pin_code": _render(r["pin_code"])} for r in rows]
+                for m, rows in allrows.items()}})
+            return 0
+        total = sum(len(v) for v in allrows.values())
+        print_and_log(f"[+] stored PIN credentials: {total} across {len(allrows)} device(s)"
+                      + ("" if show else " (masked — --show-pin to reveal)"), LOG__GENERAL)
+        for m, rows in allrows.items():
+            if not rows:
+                continue
+            print_and_log(f"  {m}:", LOG__GENERAL)
+            for r in rows:
+                print_and_log(
+                    f"    {r['pin_type']:<12} {_render(r['pin_code'])}  "
+                    f"success={r['success_count']} failure={r['failure_count']} "
+                    f"source={r.get('source') or '-'}", LOG__GENERAL)
+        return 0
+
+    if cmd == "identities":
+        from bleep.core.observations import rebuild_identities
+        use_irk = not getattr(args, "no_irk", False)
+        res = rebuild_identities(use_irk=use_irk)
+        if output.is_json or output.is_quiet:
+            output.emit_result(res)
+        elif res.get("success"):
+            n_irk = res.get("irk_identities", 0)
+            if n_irk:
+                irk_note = (f" of which {n_irk} are IRK-resolved (authoritative, "
+                            f"{res.get('irk_members', 0)} rows)")
+            elif not use_irk:
+                irk_note = " (IRK pass disabled)"
+            elif not res.get("irk_available"):
+                irk_note = (" (no IRK resolution — BlueZ bond store unreadable; "
+                            "re-run as root to resolve RPAs cryptographically)")
+            else:
+                irk_note = " (IRK store readable; no RPAs matched a bonded peer)"
+            print_and_log(
+                f"[+] Identities rebuilt: {res['identities']} identities covering "
+                f"{res['members']} device rows "
+                f"({res.get('anchored_singletons', 0)} anchored singletons){irk_note}. "
+                f"IRK-resolved RPAs collapse onto the bonded peer's identity address; "
+                f"the rest use the payload heuristic.",
+                LOG__GENERAL,
+            )
+        else:
+            print_and_log(f"[-] rebuild failed: {res.get('error')}", LOG__GENERAL)
+            return 1
+        return 0
+
+    if cmd == "retention":
+        from bleep.core.observations import retention_plan, apply_retention
+        policy = {}
+        if getattr(args, "retention_ephemeral", None) is not None:
+            policy["ephemeral"] = args.retention_ephemeral
+        if getattr(args, "retention_rpa", None) is not None:
+            policy["recurring_rpa"] = args.retention_rpa
+        if getattr(args, "retention_recurring_span", None) is not None:
+            policy["recurring_span_hours"] = args.retention_recurring_span
+        policy = policy or None
+        do_apply = getattr(args, "retention_apply", False)
+
+        # Always show the plan first.
+        plan = retention_plan(policy=policy)
+
+        def _emit_plan(p, header):
+            print_and_log(header, LOG__GENERAL)
+            print_and_log(
+                f"  total={p['total_devices']}  keep={p['would_keep']}  "
+                f"prune={p['would_prune']}", LOG__GENERAL)
+            print_and_log(f"  policy (hours): {p['policy_hours']}", LOG__GENERAL)
+            print_and_log(f"  by addr sub-type: {p['by_addr_subtype']}", LOG__GENERAL)
+            for cls, st in p["by_class"].items():
+                print_and_log(
+                    f"  class {cls:14} total={st['total']:>6} keep={st['keep']:>6} "
+                    f"prune={st['prune']:>6}", LOG__GENERAL)
+
+        if not do_apply:
+            if output.is_json or output.is_quiet:
+                output.emit_result(plan)
+            else:
+                _emit_plan(plan, "[retention] DRY-RUN — no rows deleted.")
+                print_and_log(
+                    "  (re-run with --apply --yes to delete the pruned rows.)",
+                    LOG__GENERAL)
+            return 0
+
+        # --apply path: confirmation gate (irreversible, cascades to child rows).
+        if plan["would_prune"] == 0:
+            print_and_log("[retention] nothing to prune under this policy.", LOG__GENERAL)
+            return 0
+        if not getattr(args, "assume_yes", False):
+            _emit_plan(plan, "[retention] --apply requested. This will DELETE:")
+            print_and_log(
+                f"  Refusing without confirmation. Re-run with --apply --yes to "
+                f"delete {plan['would_prune']} device(s) (irreversible, cascades).",
+                LOG__GENERAL)
+            return 2
+        do_backup = getattr(args, "retention_backup", False)
+        result = apply_retention(policy=policy, backup=do_backup)
+        if output.is_json or output.is_quiet:
+            output.emit_result(result)
+        else:
+            _emit_plan(result, "[retention] APPLIED.")
+            if result.get("error"):
+                print_and_log(f"  [-] error: {result['error']}", LOG__GENERAL)
+                return 1
+            if result.get("backup_path"):
+                print_and_log(
+                    f"  [+] pre-delete backup: {result['backup_path']}", LOG__GENERAL)
+                print_and_log(
+                    f"      restore with:  cp '{result['backup_path']}' "
+                    f"\"${{BLEEP_DB_PATH:-$HOME/.bleep/observations.db}}\"", LOG__GENERAL)
+            print_and_log(f"  [+] deleted {result.get('deleted', 0)} device(s) "
+                          f"(child rows cascaded).", LOG__GENERAL)
+            if not do_backup:
+                print_and_log(
+                    "  (tip: re-run with --backup next time for a pre-delete snapshot; "
+                    "reclaim space separately with `db maintain --vacuum`.)", LOG__GENERAL)
+        return 0
+
+    print_and_log("Error: No valid sub-command. Use: list, show, export, report, timeline, "
+                  "maintain, uuids, identities, retention, honeypot, pin-codes, pin-code", LOG__GENERAL)
     return 1
 
 
@@ -1504,20 +2226,20 @@ def _run_uuids(args: argparse.Namespace, output) -> int:
         print_and_log("No observed UUIDs in database.", LOG__GENERAL)
         return 0
 
-    print(f"\nObserved UUID catalogue ({len(catalogue)} distinct UUID(s)):")
-    print("=" * 80)
+    print_and_log(f"\nObserved UUID catalogue ({len(catalogue)} distinct UUID(s)):", LOG__GENERAL)
+    print_and_log("=" * 80, LOG__GENERAL)
     for entry in catalogue:
         authoritative = get_uuid_name(entry["uuid"]) or "Unknown"
-        print(f"\n{entry['uuid']}  (x{entry['count']})")
-        print(f"  Resolved (authoritative): {authoritative}")
+        print_and_log(f"\n{entry['uuid']}  (x{entry['count']})", LOG__GENERAL)
+        print_and_log(f"  Resolved (authoritative): {authoritative}", LOG__GENERAL)
         if entry["names"]:
-            print(f"  Observed name(s): {', '.join(entry['names'])}")
-        print(f"  Sources: {', '.join(entry['sources'])}")
+            print_and_log(f"  Observed name(s): {', '.join(entry['names'])}", LOG__GENERAL)
+        print_and_log(f"  Sources: {', '.join(entry['sources'])}", LOG__GENERAL)
         if entry["first_seen"] or entry["last_seen"]:
-            print(f"  Seen: {entry['first_seen']} … {entry['last_seen']}")
+            print_and_log(f"  Seen: {entry['first_seen']} … {entry['last_seen']}", LOG__GENERAL)
         if entry["sample_macs"]:
-            print(f"  Sample devices: {', '.join(entry['sample_macs'])}")
-    print("\n" + "=" * 80)
+            print_and_log(f"  Sample devices: {', '.join(entry['sample_macs'])}", LOG__GENERAL)
+    print_and_log("\n" + "=" * 80, LOG__GENERAL)
     return 0
 
 

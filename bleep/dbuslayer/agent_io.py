@@ -12,12 +12,20 @@ from typing import Optional, Callable, Dict, Any
 
 from bleep.core.log import print_and_log, LOG__GENERAL, LOG__DEBUG, LOG__USER, LOG__AGENT
 
+
+def _m(secret) -> str:
+    """Mask a PIN/passkey for logging — length only, never the value (mask-by-default)."""
+    if secret is None or secret == "":
+        return "<none>"
+    return f"<{len(str(secret))}-digit>"
+
 __all__ = [
-    "AgentIOHandler", 
-    "CliIOHandler", 
-    "ProgrammaticIOHandler", 
+    "AgentIOHandler",
+    "CliIOHandler",
+    "ProgrammaticIOHandler",
     "AutoAcceptIOHandler",
     "BruteForceIOHandler",
+    "DatabaseIOHandler",
     "create_io_handler"
 ]
 
@@ -184,7 +192,7 @@ class CliIOHandler(AgentIOHandler):
         )
         try:
             pin = input("Enter PIN code: ")
-            print_and_log(f"[+] CliIOHandler: PIN code entered by user: {pin}", LOG__AGENT)
+            print_and_log(f"[+] CliIOHandler: PIN code entered by user: {_m(pin)}", LOG__AGENT)
             return pin
         except EOFError as e:
             error_msg = f"CliIOHandler: EOFError - no stdin available (non-interactive context): {e}"
@@ -199,7 +207,7 @@ class CliIOHandler(AgentIOHandler):
         
     def display_pin_code(self, device_info: str, pincode: str) -> None:
         """Display PIN code to user via CLI."""
-        print_and_log(f"[*] PIN code for {device_info}: {pincode}", LOG__AGENT)
+        print_and_log(f"[*] PIN code for {device_info}: {_m(pincode)}", LOG__AGENT)
         print_and_log("[*] Enter this PIN code on the device when prompted.", LOG__AGENT)
         
     def request_passkey(self, device_info: str) -> int:
@@ -211,7 +219,7 @@ class CliIOHandler(AgentIOHandler):
         while True:
             try:
                 passkey = int(input("Enter passkey (0-999999): "))
-                print_and_log(f"[+] Passkey entered: {passkey:06d}", LOG__AGENT)
+                print_and_log(f"[+] Passkey entered: {_m(passkey)}", LOG__AGENT)
                 return passkey
             except ValueError:
                 print_and_log("[-] Invalid passkey. Please enter a number.", LOG__AGENT)
@@ -219,9 +227,9 @@ class CliIOHandler(AgentIOHandler):
     def display_passkey(self, device_info: str, passkey: int, entered: int) -> None:
         """Display passkey to user via CLI."""
         if entered > 0:
-            print_and_log(f"[*] Passkey for {device_info}: {passkey:06d} ({entered} digits entered)", LOG__AGENT)
+            print_and_log(f"[*] Passkey for {device_info}: {_m(passkey)} ({entered} digits entered)", LOG__AGENT)
         else:
-            print_and_log(f"[*] Passkey for {device_info}: {passkey:06d}", LOG__AGENT)
+            print_and_log(f"[*] Passkey for {device_info}: {_m(passkey)}", LOG__AGENT)
         print_and_log("[*] Enter this passkey on the device when prompted.", LOG__AGENT)
         
     def request_confirmation(self, device_info: str, passkey: int) -> bool:
@@ -315,13 +323,13 @@ class ProgrammaticIOHandler(AgentIOHandler):
         )
         if self.callbacks["request_pin_code"]:
             print_and_log(
-                f"[*] ProgrammaticIOHandler: Using callback for PIN code request",
+                "[*] ProgrammaticIOHandler: Using callback for PIN code request",
                 LOG__AGENT,
             )
             try:
                 pin = self.callbacks["request_pin_code"](device_info)
                 print_and_log(
-                    f"[+] ProgrammaticIOHandler: Callback returned PIN code: '{pin}'",
+                    f"[+] ProgrammaticIOHandler: Callback returned PIN code: {_m(pin)}",
                     LOG__AGENT,
                 )
                 return pin
@@ -350,7 +358,7 @@ class ProgrammaticIOHandler(AgentIOHandler):
             self.callbacks["display_pin_code"](device_info, pincode)
         else:
             # Log even if no callback
-            print_and_log(f"[*] PIN code for {device_info}: {pincode}", LOG__AGENT)
+            print_and_log(f"[*] PIN code for {device_info}: {_m(pincode)}", LOG__AGENT)
         
     def request_passkey(self, device_info: str) -> int:
         """Request passkey via callback if available."""
@@ -371,9 +379,9 @@ class ProgrammaticIOHandler(AgentIOHandler):
         else:
             # Log even if no callback
             if entered > 0:
-                print_and_log(f"[*] Passkey for {device_info}: {passkey:06d} ({entered} digits entered)", LOG__AGENT)
+                print_and_log(f"[*] Passkey for {device_info}: {_m(passkey)} ({entered} digits entered)", LOG__AGENT)
             else:
-                print_and_log(f"[*] Passkey for {device_info}: {passkey:06d}", LOG__AGENT)
+                print_and_log(f"[*] Passkey for {device_info}: {_m(passkey)}", LOG__AGENT)
         
     def request_confirmation(self, device_info: str, passkey: int) -> bool:
         """Request confirmation via callback if available."""
@@ -469,7 +477,7 @@ class AutoAcceptIOHandler(AgentIOHandler):
     def display_pin_code(self, device_info: str, pincode: str) -> None:
         """Log PIN code display."""
         if self.verbose:
-            print_and_log(f"[*] PIN code for {device_info}: {pincode}", LOG__AGENT)
+            print_and_log(f"[*] PIN code for {device_info}: {_m(pincode)}", LOG__AGENT)
         
     def request_passkey(self, device_info: str) -> int:
         """Auto-accept passkey request."""
@@ -484,9 +492,9 @@ class AutoAcceptIOHandler(AgentIOHandler):
         """Log passkey display."""
         if self.verbose:
             if entered > 0:
-                print_and_log(f"[*] Passkey for {device_info}: {passkey:06d} ({entered} digits entered)", LOG__AGENT)
+                print_and_log(f"[*] Passkey for {device_info}: {_m(passkey)} ({entered} digits entered)", LOG__AGENT)
             else:
-                print_and_log(f"[*] Passkey for {device_info}: {passkey:06d}", LOG__AGENT)
+                print_and_log(f"[*] Passkey for {device_info}: {_m(passkey)}", LOG__AGENT)
         
     def request_confirmation(self, device_info: str, passkey: int) -> bool:
         """Auto-confirm passkey."""
@@ -593,10 +601,10 @@ class BruteForceIOHandler(AgentIOHandler):
             raise RuntimeError("BruteForceIOHandler: passkey iterator exhausted")
 
     def display_pin_code(self, device_info: str, pincode: str) -> None:
-        print_and_log(f"[*] BruteForce display PIN for {device_info}: {pincode}", LOG__AGENT)
+        print_and_log(f"[*] BruteForce display PIN for {device_info}: {_m(pincode)}", LOG__AGENT)
 
     def display_passkey(self, device_info: str, passkey: int, entered: int) -> None:
-        print_and_log(f"[*] BruteForce display passkey for {device_info}: {passkey:06d}", LOG__AGENT)
+        print_and_log(f"[*] BruteForce display passkey for {device_info}: {_m(passkey)}", LOG__AGENT)
 
     def request_confirmation(self, device_info: str, passkey: int) -> bool:
         return True
@@ -615,6 +623,105 @@ class BruteForceIOHandler(AgentIOHandler):
 
     def notify_success(self, device_info: str, message: str) -> None:
         print_and_log(f"[+] BruteForce success for {device_info}: {message}", LOG__AGENT)
+
+
+import re as _re
+
+
+def _mac_of(device_info: str) -> Optional[str]:
+    """Extract a BD-address from the agent's ``device_info`` ("Name (AA:BB:CC:DD:EE:FF)") or a
+    D-Bus device path (".../dev_AA_BB_CC_DD_EE_FF"). Returns an upper-case MAC or ``None``."""
+    if not device_info:
+        return None
+    m = _re.search(r"([0-9A-Fa-f]{2}(?::[0-9A-Fa-f]{2}){5})", str(device_info))
+    if m:
+        return m.group(1).upper()
+    m = _re.search(r"dev_([0-9A-Fa-f]{2}(?:_[0-9A-Fa-f]{2}){5})", str(device_info))
+    if m:
+        return m.group(1).replace("_", ":").upper()
+    return None
+
+
+class DatabaseIOHandler(AgentIOHandler):
+    """DB-backed pairing credentials — a standardized, modular surface for any BLEEP component
+    that wants to reuse PINs/passkeys the observation DB already knows (schema v29).
+
+    It is a **thin front-end over a fallback handler**: ``request_pin_code`` / ``request_passkey``
+    consult the DB (best candidate for the device) and, on a miss, defer to ``fallback`` (default
+    :class:`CliIOHandler`); every other Agent1 method delegates straight through. A DB hit is
+    remembered in ``offered`` so the pairing-success path (Phase 4) can confirm/refute the PIN.
+    PINs are masked in every log line here.
+    """
+
+    def __init__(self, fallback: Optional[AgentIOHandler] = None,
+                 store_passkeys: bool = True) -> None:
+        self.fallback: AgentIOHandler = fallback or CliIOHandler()
+        self.store_passkeys = store_passkeys
+        # mac -> (pin_type, value) most recently offered from the DB (Phase-4 correlation).
+        self.offered: Dict[str, Any] = {}
+
+    # -- DB-backed credential methods ---------------------------------------
+    def request_pin_code(self, device_info: str) -> str:
+        from bleep.core.observations import get_device_pin_code, PIN_TYPE_LEGACY
+        from bleep.core.observations._pin_codes import _mask
+        mac = _mac_of(device_info)
+        if mac:
+            pin = get_device_pin_code(mac, PIN_TYPE_LEGACY)
+            if pin is not None:
+                self.offered[mac] = (PIN_TYPE_LEGACY, pin)
+                print_and_log(f"[pin] DB hit — offering stored legacy PIN {_mask(pin)} "
+                              f"for {mac}", LOG__AGENT)
+                return pin
+        print_and_log(f"[pin] DB miss for {mac or device_info} — using fallback "
+                      f"{type(self.fallback).__name__}", LOG__AGENT)
+        return self.fallback.request_pin_code(device_info)
+
+    def request_passkey(self, device_info: str) -> int:
+        from bleep.core.observations import get_device_pin_code, PIN_TYPE_SSP_PASSKEY
+        from bleep.core.observations._pin_codes import _mask
+        mac = _mac_of(device_info)
+        if mac and self.store_passkeys:
+            pk = get_device_pin_code(mac, PIN_TYPE_SSP_PASSKEY)
+            if pk is not None:
+                try:
+                    val = int(pk)
+                except (TypeError, ValueError):
+                    val = None
+                if val is not None:
+                    self.offered[mac] = (PIN_TYPE_SSP_PASSKEY, pk)
+                    # Passkeys are usually ephemeral — offered with a low-reuse caveat, not silently.
+                    print_and_log(f"[pin] DB hit — offering stored passkey {_mask(pk)} for {mac} "
+                                  f"(low-reuse: devices often show a fresh passkey each time)",
+                                  LOG__AGENT)
+                    return val
+        print_and_log(f"[pin] passkey DB miss for {mac or device_info} — using fallback "
+                      f"{type(self.fallback).__name__}", LOG__AGENT)
+        return self.fallback.request_passkey(device_info)
+
+    # -- everything else delegates straight to the fallback -----------------
+    def display_pin_code(self, device_info: str, pincode: str) -> None:
+        return self.fallback.display_pin_code(device_info, pincode)
+
+    def display_passkey(self, device_info: str, passkey: int, entered: int) -> None:
+        return self.fallback.display_passkey(device_info, passkey, entered)
+
+    def request_confirmation(self, device_info: str, passkey: int) -> bool:
+        return self.fallback.request_confirmation(device_info, passkey)
+
+    def request_authorization(self, device_info: str) -> bool:
+        return self.fallback.request_authorization(device_info)
+
+    def authorize_service(self, device_info: str, uuid: str) -> bool:
+        return self.fallback.authorize_service(device_info, uuid)
+
+    def cancel(self) -> None:
+        return self.fallback.cancel()
+
+    def notify_error(self, device_info: str, error_message: str) -> None:
+        return self.fallback.notify_error(device_info, error_message)
+
+    def notify_success(self, device_info: str, message: str) -> None:
+        return self.fallback.notify_success(device_info, message)
 
 
 def create_io_handler(handler_type: str = "cli", **kwargs) -> AgentIOHandler:
@@ -684,6 +791,11 @@ def create_io_handler(handler_type: str = "cli", **kwargs) -> AgentIOHandler:
         return BruteForceIOHandler(
             pin_iterator=kwargs.get("pin_iterator"),
             passkey_iterator=kwargs.get("passkey_iterator"),
+        )
+    elif handler_type == "database":
+        return DatabaseIOHandler(
+            fallback=kwargs.get("fallback"),
+            store_passkeys=kwargs.get("store_passkeys", True),
         )
     else:
         raise ValueError(f"Invalid IO handler type: {handler_type}")

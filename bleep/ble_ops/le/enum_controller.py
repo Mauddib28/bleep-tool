@@ -22,7 +22,6 @@ from bleep.core.errors import (
     DeviceNotFoundError,
     ServicesNotResolvedError,
 )
-from bleep.ble_ops.le.connect import connect_and_enumerate__bluetooth__low_energy
 
 __all__ = [
     "EnumerationController",
@@ -59,6 +58,7 @@ class EnumerationResult:
     device: Optional[Any] = None  # Device object if successful
     landmine_map: Optional[Dict[str, Any]] = None
     permission_map: Optional[Dict[str, Any]] = None
+    write_results: Optional[Dict[str, Any]] = None  # brute write-acceptance map (DB-2)
 
     @property
     def serialized_annotations(self) -> List[Dict[str, Any]]:
@@ -79,7 +79,8 @@ class EnumerationResult:
         Safe to call unconditionally — silently returns if the observation
         module is unavailable or there is nothing to persist.
         """
-        if not (self.landmine_map or self.permission_map or self.annotations):
+        if not (self.landmine_map or self.permission_map or self.annotations
+                or self.write_results):
             return
         try:
             from bleep.core import observations as _obs
@@ -89,6 +90,7 @@ class EnumerationResult:
                 permission_map=self.permission_map,
                 enumeration_annotations=self.serialized_annotations or None,
                 source=source,
+                write_results=self.write_results,
             )
         except Exception:
             pass
@@ -97,14 +99,15 @@ class EnumerationResult:
 class EnumerationController:
     """Orchestrates multi-attempt enumeration with error annotations.
 
-    For ``passive`` mode the controller calls
-    ``connect_and_enumerate__bluetooth__low_energy`` directly (base connect +
-    service resolution).
+    Every mode delegates to its ``scan.py`` enum function (``passive_enum`` /
+    ``naggy_enum`` / ``pokey_enum`` / ``brute_enum``), all of which run the same
+    base connect + service resolution through ``_base_enum`` — so **every** mode,
+    passive included, persists the full device record to the observations DB
+    (enrichment + DIS + classification), not just the variants.
 
-    For ``naggy``, ``pokey``, and ``brute``/``bruteforce`` modes the controller
-    delegates to the corresponding ``scan.py`` variant function which runs
-    variant-specific post-connect logic (multi-read, write probes, or payload
-    fuzzing) on top of the same base connect path.
+    For ``naggy``, ``pokey``, and ``brute``/``bruteforce`` modes the variant
+    function additionally runs variant-specific post-connect logic (multi-read,
+    write probes, or payload fuzzing) on top of that base connect path.
 
     All modes benefit from the controller's retry loop (up to ``MAX_ATTEMPTS``)
     and typed ``ConnectionAnnotation`` error tracking.
@@ -139,6 +142,27 @@ class EnumerationController:
     # ------------------------------------------------------------------
     # Variant dispatch helpers
     # ------------------------------------------------------------------
+
+    @staticmethod
+    def _run_passive(target: str, *, adapter_name: str | None = None, skip_scan: bool = False, timeout: int | None = None) -> Tuple[Any, Dict, Dict, Dict, Dict]:
+        """Passive variant: base connect + service resolution.
+
+        Routes through ``scan.passive_enum`` → ``_base_enum`` so the passive path
+        gets the **same** observation-DB persistence as naggy/pokey/brute — device
+        enrichment, DIS version promotion, and device-type classification — plus
+        ``device_props`` for display parity (DB-1). Previously the controller called
+        the connect primitive directly, which persists nothing, so a device first
+        enumerated with ``passive`` landed in the DB as a near-bare stub.
+        """
+        from bleep.ble_ops.le.scan import passive_enum
+        result = passive_enum(target, adapter_name=adapter_name, skip_scan=skip_scan, timeout=timeout)
+        return (
+            result.get("device"),
+            result.get("mapping", {}),
+            result.get("mine_map", {}),
+            result.get("perm_map", {}),
+            {"device_props": result.get("device_props")},
+        )
 
     @staticmethod
     def _run_naggy(target: str, *, adapter_name: str | None = None, skip_scan: bool = False) -> Tuple[Any, Dict, Dict, Dict, Dict]:
@@ -186,6 +210,7 @@ class EnumerationController:
             result.get("perm_map", {}),
             {
                 "device_props": result.get("device_props"),
+                "write_result": result.get("write_result"),  # DB-2
             },
         )
 
@@ -255,16 +280,12 @@ class EnumerationController:
                         self._dispatch_variant(mode, **variant_kwargs)
                     )
                 else:
-                    connect_kwargs: Dict[str, Any] = {}
-                    if timeout is not None:
-                        connect_kwargs["timeout_connect"] = timeout
-                        connect_kwargs["timeout_services"] = timeout
-                    device, mapping, landmine_map, perm_map = (
-                        connect_and_enumerate__bluetooth__low_energy(
+                    device, mapping, landmine_map, perm_map, extra = (
+                        self._run_passive(
                             self.target_mac,
                             adapter_name=self.adapter_name,
                             skip_scan=self.skip_scan,
-                            **connect_kwargs,
+                            timeout=timeout,
                         )
                     )
 
@@ -286,6 +307,7 @@ class EnumerationController:
                     device=device,
                     landmine_map=landmine_map,
                     permission_map=perm_map,
+                    write_results=extra.get("write_result") if extra else None,
                 )
 
             except Exception as e:

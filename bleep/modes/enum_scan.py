@@ -6,6 +6,11 @@ import sys
 def run(args, output=None) -> int:
     from bleep.ble_ops.le import scan as _scan_mod
     from bleep.ble_ops.le.enum_controller import EnumerationController
+    from bleep.core.output import OutputContext, prepare_for_json
+    from bleep.core.log import set_output_mode
+    if output is None:
+        output = OutputContext()
+    set_output_mode(output.mode)
 
     # F5b: honor --adapter. Validate up-front so a missing/not-ready controller
     # fails clearly instead of surfacing as a generic connect failure.
@@ -90,19 +95,51 @@ def run(args, output=None) -> int:
     except Exception:
         pass
 
-    if data and isinstance(data, dict):
-        from bleep.ble_ops.common.conversion import format_gatt_tree
-        print(format_gatt_tree(
-            data,
-            result.landmine_map,
-            result.permission_map,
-            mac=args.address,
-            changed_chars=extra.get("changed_chars"),
-            device_props=extra.get("device_props"),
-        ))
+    # M-11b: json/quiet emit one structured result; terminal keeps the tree +
+    # brute write-acceptance dump exactly as before.
+    from bleep.ble_ops.common.conversion import (
+        format_gatt_tree, gatt_has_characteristics, gatt_empty_hint,
+    )
+    _gatt_empty = not gatt_has_characteristics(data)
+    if output.is_terminal:
+        if not _gatt_empty and isinstance(data, dict):
+            print_and_log(format_gatt_tree(
+                data,
+                result.landmine_map,
+                result.permission_map,
+                mac=args.address,
+                changed_chars=extra.get("changed_chars"),
+                device_props=extra.get("device_props"),
+            ), LOG__GENERAL)
+        else:
+            # G5: a connected-but-empty GATT tree (Classic-only address, or a dual-mode
+            # peer whose GATT lives under an LE RPA) — explain it with the shared
+            # gatt-enum message instead of printing a bare "{}".
+            print_and_log(gatt_empty_hint(args.address, device_props=extra.get("device_props")),
+                          LOG__GENERAL)
+
+        # DB-2: surface the brute write-acceptance map (persisted to security_maps above).
+        _write_result = extra.get("write_result")
+        if _write_result:
+            import json as _json
+            print_and_log("\n[*] Brute write-acceptance results (per characteristic / payload):", LOG__GENERAL)
+            print_and_log(_json.dumps(_write_result, indent=2, default=str), LOG__GENERAL)
     else:
-        import json
-        print(json.dumps(data, indent=2, default=str))
+        output.emit_result(prepare_for_json({
+            "event": "enum_scan",
+            "mac": args.address,
+            "variant": var,
+            "mapping": data,
+            # G5: machine-readable twin of the terminal Classic-only/RPA hint, so a
+            # consumer can tell "connected but no GATT resolved" from a real failure.
+            "gatt_empty": _gatt_empty,
+            "landmine_map": result.landmine_map,
+            "permission_map": result.permission_map,
+            "changed_chars": extra.get("changed_chars"),
+            "device_props": extra.get("device_props"),
+            "write_result": extra.get("write_result"),
+            "annotations": result.serialized_annotations,
+        }))
 
     if result.annotations:
         print(f"\n[*] Completed in {result.attempts} attempt(s) with {len(result.annotations)} annotation(s):", file=sys.stderr)

@@ -6,6 +6,8 @@ with the original logging implementation while providing a cleaner interface.
 """
 
 import logging
+import logging.handlers
+import os
 import sys
 import threading
 from pathlib import Path
@@ -19,6 +21,9 @@ LOG__ENUM = config.LOG__ENUM
 LOG__USER = config.LOG__USER
 LOG__AGENT = config.LOG__AGENT
 LOG__DATABASE = config.LOG__DATABASE
+LOG__MYRMECOCYSTUS = config.LOG__MYRMECOCYSTUS
+LOG__MENAGERIE = config.LOG__MENAGERIE
+LOG__MENURA = config.LOG__MENURA
 
 # Legacy paths for backward compatibility
 _LEGACY_PATHS: Dict[str, str] = {
@@ -28,6 +33,9 @@ _LEGACY_PATHS: Dict[str, str] = {
     LOG__USER: "/tmp/bti__logging__usermode.txt",
     LOG__AGENT: "/tmp/bti__logging__agent.txt",
     LOG__DATABASE: "/tmp/bti__logging__database.txt",
+    LOG__MYRMECOCYSTUS: "/tmp/bti__logging__myrmecocystus.txt",
+    LOG__MENAGERIE: "/tmp/bti__logging__menagerie.txt",
+    LOG__MENURA: "/tmp/bti__logging__menura.txt",
 }
 
 # ---------------------------------------------------------------------------
@@ -43,6 +51,9 @@ _INTERNAL_PATHS: Dict[str, Path] = {
     LOG__USER: config.LOG_DIR / "usermode.log",
     LOG__AGENT: config.LOG_DIR / "agent.log",
     LOG__DATABASE: config.LOG_DIR / "database.log",
+    LOG__MYRMECOCYSTUS: config.LOG_DIR / "myrmecocystus.log",
+    LOG__MENAGERIE: config.LOG_DIR / "menagerie.log",
+    LOG__MENURA: config.LOG_DIR / "menura.log",
 }
 
 for _log_type, _internal_path in _INTERNAL_PATHS.items():
@@ -73,21 +84,61 @@ for _log_type, _internal_path in _INTERNAL_PATHS.items():
 # Use the internal paths for all logging handlers going forward
 _LOG_PATHS: Dict[str, Path] = _INTERNAL_PATHS
 
-# Formatter identical to legacy (raw message only)
-_formatter = logging.Formatter("%(message)s")
+# File-log formatter (F1). Log *records* now carry a timestamp and the channel name
+# (``bleep.<channel>``) ahead of the raw message, so events can be ordered in time and
+# merged across channels into one timeline — the prerequisite for post-hoc investigation.
+# This affects ONLY the on-disk records: ``print_and_log()``'s terminal half uses plain
+# ``print()`` and never touches this formatter, so console/`--json` output is byte-identical
+# to before. ``BLEEP_LOG_TIMESTAMPS=0`` restores the legacy message-only records for anyone
+# who needs byte-for-byte-compatible log files. ``datefmt`` omitted → logging's default
+# ``YYYY-MM-DD HH:MM:SS`` plus ``,mmm`` milliseconds, enough to order rapid events.
+_LOG_TIMESTAMPS = os.getenv("BLEEP_LOG_TIMESTAMPS", "1").strip().lower() not in (
+    "0", "false", "no", "off")
+if _LOG_TIMESTAMPS:
+    _formatter = logging.Formatter("%(asctime)s %(name)s %(message)s")
+else:
+    _formatter = logging.Formatter("%(message)s")
 
-# Create and configure handlers
+# Create and configure handlers. Rotating sinks (F3a) bound each channel's
+# on-disk size — without this, debug.log grew to multiple GB unchecked. Each file
+# rolls at ``_LOG_MAX_BYTES``, keeping ``_LOG_BACKUP_COUNT`` prior segments
+# (``debug.log.1`` …), so recent history is always retained and only the oldest
+# segment past the cap is dropped: bounded growth, nothing silently truncated
+# mid-run. Both thresholds are env-overridable for long captures, and
+# ``BLEEP_LOG_MAX_BYTES=0`` restores the legacy unbounded file sink.
+# RotatingFileHandler subclasses FileHandler, so ``_emit()``'s handle()/flush()
+# path is unchanged.
+_LOG_MAX_BYTES = int(os.getenv("BLEEP_LOG_MAX_BYTES", str(50 * 1024 * 1024)))  # 50 MiB
+_LOG_BACKUP_COUNT = int(os.getenv("BLEEP_LOG_BACKUP_COUNT", "5"))
+
 _handlers: Dict[str, logging.Handler] = {}
 for log_type, path in _LOG_PATHS.items():
-    handler = logging.FileHandler(path, mode="a", encoding="utf-8")
+    if _LOG_MAX_BYTES > 0:
+        handler = logging.handlers.RotatingFileHandler(
+            path, mode="a", maxBytes=_LOG_MAX_BYTES,
+            backupCount=_LOG_BACKUP_COUNT, encoding="utf-8",
+        )
+    else:
+        handler = logging.FileHandler(path, mode="a", encoding="utf-8")
     handler.setFormatter(_formatter)
     _handlers[log_type] = handler
 
-# Root logger for BLEEP
+# Root logger for BLEEP.
+#
+# F8: attach ONLY the GENERAL handler here. Previously every channel handler was
+# added to this parent, so because loggers obtained via ``get_logger()`` are its
+# children (and propagate up), a single ``logger.info()`` was written into *all*
+# channel files at once (general + debug + database + enumeration + usermode +
+# agent + the three subsystem logs) — defeating per-channel separation and filling
+# every dedicated channel with unrelated ``logger.*`` chatter (the inverse of F3).
+# The explicit ``print_and_log()`` / ``logging__*_log()`` path does NOT use this
+# logger: ``_emit()`` calls ``handler.handle()`` on the one target channel directly
+# (see above), so routing a line to DATABASE/DEBUG/ENUM/subsystem channels is
+# unaffected. With only the GENERAL handler here, free-form ``logger.*`` calls land
+# in ``general.log`` alone — the correct single home for un-channelled activity.
 _logger = logging.getLogger("bleep")
 _logger.setLevel(logging.INFO)
-for handler in _handlers.values():
-    _logger.addHandler(handler)
+_logger.addHandler(_handlers[LOG__GENERAL])
 
 # Clean up temporary variables
 del log_type, path, handler
@@ -144,6 +195,21 @@ def logging__database_log(msg: str) -> None:
     _emit(msg, LOG__DATABASE)
 
 
+def logging__myrmecocystus_log(msg: str) -> None:
+    """Write to the myrmecocystus (honeypot subsystem) log."""
+    _emit(msg, LOG__MYRMECOCYSTUS)
+
+
+def logging__menagerie_log(msg: str) -> None:
+    """Write to the menagerie (creature-drive) log."""
+    _emit(msg, LOG__MENAGERIE)
+
+
+def logging__menura_log(msg: str) -> None:
+    """Write to the menura (present-as / mimicry) log."""
+    _emit(msg, LOG__MENURA)
+
+
 # Map log type to function for convenience
 _log_func_map = {
     LOG__GENERAL: logging__general_log,
@@ -152,6 +218,9 @@ _log_func_map = {
     LOG__USER: logging__usermode_log,
     LOG__AGENT: logging__agent_log,
     LOG__DATABASE: logging__database_log,
+    LOG__MYRMECOCYSTUS: logging__myrmecocystus_log,
+    LOG__MENAGERIE: logging__menagerie_log,
+    LOG__MENURA: logging__menura_log,
 }
 
 
@@ -206,6 +275,77 @@ def print_and_log(output_string: str, log_type: str = LOG__GENERAL) -> None:
         else:
             print(output_string, flush=True)
     logging__log_event(log_type, output_string)
+
+
+# ---------------------------------------------------------------------------
+# Subsystem channel helpers (Option B — tee-aware)
+# ---------------------------------------------------------------------------
+# Route a subsystem's human/activity output to its own focused channel
+# (``myrmecocystus.log`` / ``menagerie.log`` / ``menura.log``) **and** to the terminal
+# (respecting the output mode), so the operator still sees it live.
+#
+# ``tee`` controls the unified timeline (S4): by default a line lands ONLY in the subsystem
+# channel (keeps the channel-specific bulk out of ``general.log``); for a **major action /
+# milestone** (serving start/stop, identity applied/reverted, a drive session) pass ``tee=True``
+# so the line is ALSO written to *level* (``general`` by default) as a sync anchor from which the
+# full subsystem timeline can be reconstructed.
+
+def _subsystem_log(channel: str, msg: str, *, level: str = LOG__GENERAL,
+                   tee: bool = False) -> None:
+    # Terminal (once) + the subsystem channel file. The subsystem channels are not
+    # DEBUG/ENUM, so print_and_log prints to stdout/stderr per the output mode.
+    print_and_log(msg, channel)
+    if tee:
+        # Major action: also anchor it in general/debug for the unified timeline. Guard the
+        # rare case where the caller tees to the same channel (no double-write).
+        if level != channel:
+            logging__log_event(level, msg)
+
+
+def myrmecocystus_log(msg: str, *, level: str = LOG__GENERAL, tee: bool = False) -> None:
+    """Honeypot-subsystem activity → ``myrmecocystus.log`` (+ terminal); ``tee=True`` also
+    anchors a major action in *level* (default general) for timeline sync."""
+    _subsystem_log(LOG__MYRMECOCYSTUS, msg, level=level, tee=tee)
+
+
+def menagerie_log(msg: str, *, level: str = LOG__GENERAL, tee: bool = False) -> None:
+    """Menagerie (creature-drive) activity → ``menagerie.log`` (+ terminal); ``tee=True`` also
+    anchors a major action in *level* for timeline sync."""
+    _subsystem_log(LOG__MENAGERIE, msg, level=level, tee=tee)
+
+
+def menura_log(msg: str, *, level: str = LOG__GENERAL, tee: bool = False) -> None:
+    """Menura (present-as / mimicry) activity → ``menura.log`` (+ terminal); ``tee=True`` also
+    anchors a major action in *level* for timeline sync."""
+    _subsystem_log(LOG__MENURA, msg, level=level, tee=tee)
+
+
+def logging__enumeration_timeline(msg: str, *, primary: str = LOG__GENERAL) -> None:
+    """F6 — an **enumeration milestone** (GATT services/characteristics/descriptors or
+    SDP-record discovery). Writes the dedicated ``enumeration.log`` timeline **and** tees to
+    *primary* so the unified ``general.log`` timeline (and the operator console, when *primary*
+    is a console-visible channel) still sees it.
+
+    ``enumeration.log`` thereby becomes the one-stop enumeration timeline without removing the
+    line from its existing home. Pass ``primary=LOG__DEBUG`` for a verbose/internal enumeration
+    line that should stay off the console but still anchor the enum timeline. ``print_and_log``
+    handles output-mode routing (stderr under ``--json``), so console/``--json`` contracts hold.
+    """
+    print_and_log(msg, primary)
+    # Avoid a double-write if a caller ever passes primary=ENUM directly.
+    if primary != LOG__ENUM:
+        logging__log_event(LOG__ENUM, msg)
+
+
+def logging__user_action(msg: str) -> None:
+    """F5b — a **material, operator-facing action** (permanent adapter Class / BD_ADDR change,
+    ``main.conf`` edit, service-allow-list change, …). Routes to the user-facing ``usermode.log``
+    channel **and** the operator console, with a ``general.log`` tee anchor for the unified
+    timeline. Mirrors the subsystem ``tee=True`` pattern. ``print_and_log`` routes to stderr under
+    ``--json``, so JSON stdout is never corrupted.
+    """
+    print_and_log(msg, LOG__USER)          # console (stderr under --json) + usermode.log
+    logging__log_event(LOG__GENERAL, msg)  # general.log timeline anchor (file-only)
 
 
 # Modern interface

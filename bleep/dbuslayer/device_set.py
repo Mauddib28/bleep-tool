@@ -8,7 +8,7 @@ read access to set properties (``Adapter``, ``AutoConnect``, ``Devices``,
 The interface is **experimental** in BlueZ and requires ``--experimental``.
 Object paths follow the pattern ``/org/bluez/hci0/set_{sirk}``.
 
-Reference: ``workDir/BlueZDocs/org.bluez.DeviceSet.rst``.
+Reference: ``BlueZDocs/org.bluez.DeviceSet.rst``.
 """
 
 from __future__ import annotations
@@ -97,14 +97,18 @@ class DeviceSet:
         try:
             raw = self._props.Get(DEVICE_SET_INTERFACE, "Devices")
             return [str(p) for p in raw]
-        except dbus.exceptions.DBusException:
+        except dbus.exceptions.DBusException as exc:
+            # T-DBUS-1: empty list on error is indistinguishable from an empty set — log the cause.
+            print_and_log(f"[device_set] {self._path}: Devices read failed ({exc})", LOG__DEBUG)
             return []
 
     def get_size(self) -> int:
         """Return the expected number of members in the set."""
         try:
             return int(self._props.Get(DEVICE_SET_INTERFACE, "Size"))
-        except dbus.exceptions.DBusException:
+        except dbus.exceptions.DBusException as exc:
+            # T-DBUS-1: 0 on error is indistinguishable from a genuinely 0-size set — log the cause.
+            print_and_log(f"[device_set] {self._path}: Size read failed ({exc})", LOG__DEBUG)
             return 0
 
     def get_info(self) -> dict[str, Any]:
@@ -123,13 +127,20 @@ def enumerate_device_sets(
 ) -> List[DeviceSet]:
     """Discover all DeviceSet1 objects under *adapter_path*."""
     from bleep.bt_ref.constants import DBUS_OM_IFACE
+    from bleep.core import compat
+
+    compat.warn_if_unsupported(
+        "device_set", "enumerate_device_sets", adapter=adapter_path, bus=bus,
+    )
 
     try:
         om = dbus.Interface(
             bus.get_object(BLUEZ_SERVICE_NAME, "/"), DBUS_OM_IFACE,
         )
         managed = om.GetManagedObjects()
-    except dbus.exceptions.DBusException:
+    except dbus.exceptions.DBusException as exc:
+        # T-DBUS-1: distinguish "no device sets" from "could not enumerate".
+        print_and_log(f"[device_set] enumerate_device_sets: GetManagedObjects failed ({exc})", LOG__DEBUG)
         return []
 
     sets: List[DeviceSet] = []

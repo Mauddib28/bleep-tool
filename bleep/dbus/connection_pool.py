@@ -338,7 +338,7 @@ class DBusConnectionPool:
                             if current_time - conn.created > self._max_connection_age:
                                 if conn.is_idle():
                                     print_and_log(
-                                        f"[*] Closing D-Bus connection that exceeded max age",
+                                        "[*] Closing D-Bus connection that exceeded max age",
                                         LOG__DEBUG
                                     )
                                     conn.close()
@@ -355,7 +355,7 @@ class DBusConnectionPool:
                                 
                                 if len(idle_conns) > self._min_connections[bus_type]:
                                     print_and_log(
-                                        f"[*] Closing idle D-Bus connection that exceeded max idle time",
+                                        "[*] Closing idle D-Bus connection that exceeded max idle time",
                                         LOG__DEBUG
                                     )
                                     conn.close()
@@ -364,7 +364,7 @@ class DBusConnectionPool:
                             # Check health of connection
                             if not self._check_connection_health(conn):
                                 print_and_log(
-                                    f"[*] Marking unhealthy D-Bus connection for replacement",
+                                    "[*] Marking unhealthy D-Bus connection for replacement",
                                     LOG__DEBUG
                                 )
                                 conn.mark_unhealthy()

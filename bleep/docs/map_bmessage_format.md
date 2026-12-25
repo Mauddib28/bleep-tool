@@ -94,7 +94,7 @@ then calls `ListMessages("")` on the current directory to avoid the
 double-folder bug (where `SetFolder("inbox")` followed by
 `ListMessages("inbox")` resolves to `inbox/inbox`).
 
-**Source**: `bleep/ble_ops/classic/map.py` `list_messages()` (lines ~273–302),
+**Source**: `bleep/ble_ops/classic/map.py` `list_messages()`,
 `bleep/dbuslayer/obex_map.py` `set_folder()` (line ~128) and `list_messages()`
 (line ~172)
 
@@ -317,7 +317,7 @@ timeouts on large folders — BlueZ obexd buffers and parses the full XML listin
 synchronously with a default `MaxListCount` of 1024.
 
 **Source**: `bleep/dbuslayer/obex_map.py` `list_messages()` (line ~172),
-`bleep/ble_ops/classic/map.py` `get_message()` (lines ~303–323),
+`bleep/ble_ops/classic/map.py` `get_message()`,
 BlueZ `obexd/client/map.c` line 59 (`#define DEFAULT_COUNT 1024`)
 
 ### Uploading multiple messages (one file per push)
@@ -441,7 +441,7 @@ Type-based filtering:
 Below are representative bMessage examples for each supported type.  The
 `LENGTH` values shown are computed for the CRLF content of each example as
 printed here.  (These are **inline examples**, not shipped fixture files — the
-repository does not include a `workDir/MAP/map_test_messages/` corpus; copy an
+repository does not ship a MAP test-message corpus; copy an
 example into a `.bmsg` file yourself if you want to push it with `cmap push`.)
 
 ### 10.1  SMS_GSM — basic outbox message

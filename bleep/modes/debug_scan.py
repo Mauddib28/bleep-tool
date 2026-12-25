@@ -222,9 +222,24 @@ def _enum_common(mac: str, variant: str, state: DebugState, **opts) -> None:
             respect_roeng=False, landmine_map=mine_map,
         )
 
-    if state.current_device and getattr(state.current_device, "is_connected", lambda: False)():
+    # F-DBG-Q3: drop the PREVIOUS current-device only when it is a *different* peer.
+    # When the operator enumerates the same device they already connected (or re-enumerates
+    # it), `_connect_enum` returns a fresh wrapper over the SAME live ACL / D-Bus path as
+    # `state.current_device`; disconnecting here would tear down the very link just
+    # enumerated, so a following `services` / `chars` would see ServicesResolved=False and
+    # report "No GATT services found" (proven on-air vs ESP32-CAM C8:85:41:2B:1B:8E). Guard
+    # by `_device_path` (identity-stable within a session): only a CONFIDENTLY-different peer
+    # (both paths known and unequal) is dropped; if either path is unknown we keep the link
+    # rather than risk tearing down the same-peer ACL.
+    _prev = state.current_device
+    _prev_path = getattr(_prev, "_device_path", None)
+    _new_path = getattr(device, "_device_path", None)
+    _different_peer = (
+        _prev_path is not None and _new_path is not None and _prev_path != _new_path
+    )
+    if _prev is not None and _different_peer and getattr(_prev, "is_connected", lambda: False)():
         try:
-            state.current_device.disconnect()
+            _prev.disconnect()
         except Exception:
             pass
 
@@ -275,7 +290,7 @@ def cmd_mines(args: List[str], state: DebugState) -> None:
         if review:
             uncategorized = review.get("uncategorized", [])
             if uncategorized:
-                print(f"  In Review:")
+                print("  In Review:")
                 print(f"    uncategorized: {', '.join(str(u) for u in uncategorized)}")
 
     _print_map("Landmine Map", mine_map or {})

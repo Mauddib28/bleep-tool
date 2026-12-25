@@ -2,6 +2,4017 @@
 
 This page aggregates open tasks referenced across the project so contributors have a single place to check before starting work.  **Edit directly** whenever you add / complete an item – no special tooling required.
 
+> **Versioning (2026-11-09, rev. 2026-12-07):** BLEEP is at **`__version__` 3.7.32**
+> (`bleep/__init__.py` is the single source; `setup.py` parses it by regex so the two cannot drift —
+> fixed 2026-12-02 after a recurrence). **Re-baselined 2026-12-03:** the unpushed band `3.7.18`…`3.7.35`
+> was an investigative arc whose premise (a honeypot/decoy serve defect) was disproved — the failure was
+> stale BlueZ state, not a toolset defect — so the version is re-based to **3.7.18** (first increment past
+> the last push `3.7.17`); the surviving work (R1/R2 + security-map Phases A–E) ships under it. No history
+> deleted; see `changelog.md`'s re-baseline banner. Post-3.2.1 work is versioned
+> **per entry** in `changelog.md` via inline `[x.y.z]` tags (range **3.2.2 … 3.7.32**), assigned
+> chronologically so the numbers grow with time; `x` fixed at 3, `y` increments on the **first**
+> completion of each of {PBAP/MAP → 3.3, BT6 → 3.4, Audio → 3.5, GOEP-2.0 L2CAP OBEX → 3.6, Target
+> identification & bearer control → 3.7}, `z` for every other entry. `changelog.md`'s own versioning note
+> is authoritative. The historical `shipped …, 3.2.1` annotations below remain accurate.
+
+> **Resuming on a new machine?** Required libraries/hardware/setup are declared in `setup.py` +
+> `requirements.txt` and documented in `cli_usage.md` / `sco_audio.md` (Classic/HFP/SCO line needs
+> `libsbc1`, `bluez-alsa-utils`, and a CSR/RTL8761 SCO-over-HCI controller).
+
+## LE bruteforce / handle-sweep fidelity (F5 + F6) — ✅ DONE — B-Core [3.7.25] + B-Ext [3.7.26] (2026-12-06)
+
+> **Closes F5 AND F6** (same `scan_modes.py` bruteforce code — F5 = the fabrication, F6 = the resulting
+> no-op "wire to raw-ATT or document as no-op"; both satisfied: no-op removed + raw-ATT wired). **This closes
+> the whole F1–F7 survey/AoI/long-term-scan thread.**
+>
+> **BLE CTF live validation (2026-12-06, CC:50:E3:B6:BC:A6):** B-Core PASS (3 svc / 27 chars, 0 fabrication;
+> read-sweep read "Score: 0/20" and stayed quarantined). B-Ext: the live run **found & fixed two wiring bugs**
+> — adapter not threaded into `discover_gatt`/gatttool `-i`, and the gatttool parser rejected this build's
+> `handle = 0x..` (`=`) format (both fixed; real-output regression test added). The raw LE L2CAP bearer itself
+> returns **ENOSYS** on this host (RTL8761 always, CSR intermittently — BlueZ's own gatttool hits the identical
+> ENOSYS, so environmental not a BLEEP defect); B-Ext degrades gracefully. On-air raw-ATT tree reconstruction
+> still owed once a cooperating controller/kernel state is available. See plan §7a.
+
+Fifth finding of the survey/AoI/long-term-scan review (F1–F7; F1/F2/F3/F4/F7 shipped `[3.7.21]`–`[3.7.24]`).
+`ble_ops/le/scan_modes.py::bruteforce_scan_and_connect` (via `explore --mode bruteforce`) fabricates
+characteristics at synthetic paths with null UUIDs — and the loop is **dead** (wrong `Characteristic(bus=…)`
+arg + bad `read_value(timeout=…)`, swallowed), so it "Discovers 0" after sweeping up to 255 handles. Fix =
+**Option B, fix-in-place** (removal rejected: the exhaustive-sweep mode + `--start-handle/--end-handle` have
+no working equivalent). Fidelity split (advertised vs unadvertised landscapes):
+* **B-Core — ✅ DONE `[3.7.25]`.** Removed the synthetic-`Characteristic` fabrication; `--mode bruteforce` is
+  now an honest full (pokey) enumeration — which already captures properties incl. write/notify/indicate +
+  descriptors/CCCD + non-read permission categories (`device_le.py`). Added opt-in `--read-sweep`
+  (read-availability recon) reusing `brute_read_all`, quarantined from the mapping/DB — the first
+  **user-facing** surface for it; `explore` now exposes `--connection-mode bruteforce`, `--read-sweep`, and
+  `--start-handle/--end-handle`. Public 4-tuple/`__all__` unchanged. `tests/test_brute_handle_sweep.py`.
+* **B-Ext — ✅ DONE `[3.7.26]`.** Added raw-ATT GATT discovery to `att_raw.AttClient` (Read-By-Group-Type
+  0x10 / Read-By-Type 0x08 on 0x2803 / Find-Information 0x04 — pure builders+parsers, UUID codecs, property
+  decoder, sliding-range `discover_*` walks terminating on ATT 0x0A) + `discover_gatt(method=auto|native|
+  gatttool)` orchestrator (gatttool fallback in scope). `explore --raw-att` disconnects then attaches the
+  **unadvertised** tree to the output as `raw_att_map` (bearer-marked; **output-only**, never persisted); with
+  `--read-sweep` also blind-reads the handle range over raw ATT (`raw_att_read_sweep`). Python-3.14+/gatttool
+  gated, degrades not fabricates. `tests/test_att_raw_discovery.py` (19). BLECTF live reconstruction owed.
+
+## Debug Mode ↔ ESP32-CAM connectivity review — ✅ F-DBG-Q3 + F-DBG-C DONE `[3.7.28]`–`[3.7.30]` (2026-12-07)
+
+> **Session continuation state (2026-12-07).** The Debug-Mode review arc shipped `[3.7.27]`–`[3.7.32]`
+> (all on `main`, **unpushed** — operator pushes manually per [[bti-git-push-main-only]]): `[3.7.27]` F5
+> B-Ext raw-ATT hardening + F6 closure; `[3.7.28]`/`[3.7.30]` F-DBG-Q3; `[3.7.29]` F-DBG-C; `[3.7.31]`
+> F-DBG-MR1(A) dead injection removed; `[3.7.32]` F-DBG-MR1 `multiread_all` discovery fixed; plus one
+> docs-only commit. Full suite 7280-green (`--ignore=tests/test_rssi_api.py`). **Optional remaining (none
+> required):** (1) **F-DBG-B** storm-coalescing + transient-abort hint (§ below); (2) `multiread_all` DRY
+> refactor to `multi_read_all` + `persist` gate (Option 1+); (3) the `device_addr` dead-variable nit
+> (`debug_multiread.py:118–125`, pre-existing, harmless); (4) on-air raw-ATT tree reconstruction still owed
+> once a cooperating controller/kernel allows the raw LE L2CAP bearer (F5 B-Ext). ESP32-CAM is
+> intermittently flaky on cold connect (environmental); BLECTF `CC:50:E3:B6:BC:A6` is the stable
+> readable-char validation target.
+
+Review of debug-mode connect/enumerate against the lab ESP32-CAM (`C8:85:41:2B:1B:8E`). **Verdict: no
+connect regression** — debug `enum` and CLI `gatt-enum` share identical connect robustness
+(`max_attempts=1`, `connect_retries=5`); the operator-reported `le-connection-abort-by-local` is
+**environmental** (ESP32 cold-connect flakiness: the controller aborts the LE create when the peer does not
+complete the handshake in time; BlueZ's own `gatttool` hits the same). The passive-path `max_attempts=1`
+budget is **intentionally unchanged** (operator decision). Three code findings:
+
+* **F-DBG-Q3 — ✅ DONE `[3.7.28]`, hardened `[3.7.30]`.** Debug `enum` tore down a pre-connected
+  *same-peer* link: `_enum_common` (`modes/debug_scan.py`) disconnected `state.current_device` before
+  replacing it, but `_connect_enum` returns a fresh wrapper over the **same** ACL / D-Bus path, so
+  `connect` → `enum <same-mac>` → `services` reported *"No GATT services found"* (`ServicesResolved=False`).
+  Fix: disconnect the previous device only when it is a **confidently-different** peer (both `_device_path`s
+  known and unequal) and still connected. `[3.7.30]` tightened the guard so an unknown path keeps the link
+  (matches the comment; the `None`-vs-real edge is unreachable in practice). Fresh-`enum` (no prior device)
+  and different-peer switch are unchanged. `tests/test_debug_enum_cmds.py` (+3). Live-validated on-air.
+* **F-DBG-C — ✅ DONE `[3.7.29]`.** `debug_connect.get_device_transport` classified a public-addressed
+  **LE-only** device (`ServicesResolved=False`, no classic UUIDs) as `br-edr`, so a failed debug `connect`
+  mis-advised `cconnect` (Classic) for an LE device. Fix: `AdvertisingFlags` present → LE (LE-only adv Flags
+  AD, BT Core Vol 3 Part C §11), GAP/GATT UUIDs `0x1800/0x1801` → LE, `Class` (CoD) present → BR/EDR. This
+  brings the simple shell heuristic in line with the richer evidence-based
+  `analysis/device_type_classifier.py` (which already treats a public address as *inconclusive*). All four
+  callers (`debug_connect`, `debug_pairing`, `pair`, `connect`) gain accuracy; a real BR/EDR device never
+  carries `AdvertisingFlags`, so no new false `le`. `tests/test_debug_transport_classify.py` (8).
+  Live-validated.
+* **F-DBG-B — ⏳ FUTURE WORK (optional; not required at this time, operator decision 2026-12-07).** The
+  retry-phase disconnect **"storm"** — async `Device1.Disconnected` lines printed at GENERAL during a flaky
+  cold connect — reads as a false error cascade, and the terminal `le-connection-abort-by-local` is shown
+  bare with no transient/retryable hint. Two separable parts: **(B1)** coalesce the storm — demote in-connect
+  drops to DEBUG keyed on `device._connection_state == "connecting"` (+ one summary line) in the **shared**
+  `dbuslayer/device_le.py::connect` retry loop (reuse the dormant `set_disconnect_log_suppressed` hook; needs
+  a dispatch-timing spike — signals flush on each `is_connected()` poll, a few trail after; blast radius =
+  all LE connect console output); **(B2)** add a transient-abort hint in `modes/debug_dbus.py::
+  print_detailed_dbus_error` pointing at `explore --conn-mode naggy --retries N`. No functional/exit-code
+  change in either. Detailed plan in this session's thread.
+
+## raw-ATT GATT discovery — broaden beyond `explore` — ⏳ FUTURE WORK (2026-12-06)
+
+Filed per the B-Ext VV&A decision (a): `--raw-att` (the F5 B-Ext raw-ATT discovery via
+`att_raw.discover_gatt`) is wired on **`explore` only** for now. Incorporate it more broadly into the other
+GATT-enumeration paths — notably `gatt-enum` (which already has the disconnect-then-raw-ATT plumbing for the
+masked-gate recovery and MTU recon passes, so an unadvertised-tree pass is a natural addition), and any
+survey/recon flow that would benefit from mapping handles BlueZ never exposes. Keep the output-only /
+never-persist posture unless a separate decision adds a quarantined sink. Not part of F5 proper.
+
+## `debug_multiread` single-arg `Characteristic(char_uuid)` smell — ✅ DONE `[3.7.31]` (2026-12-07, Option A)
+
+> **Closed by `[3.7.31]`** (triple-pass A-vs-C examination). Removed the dead "known service UUID" injection
+> block in `cmd_multiread_all`: `Characteristic(char_uuid)` always raised `TypeError` (missing `path`), so
+> nothing was ever added; `0x2A05` is indicate-only (void for a read-all); and the intent is served better
+> elsewhere — mainline enumeration captures Service-Changed in the normal case, and raw-ATT discovery
+> (`explore --raw-att`, `[3.7.26]`) is the general mechanism for handles BlueZ never materialises. No
+> functionality lost. First-ever `cmd_multiread_all` coverage added (`tests/test_debug_multiread.py`). The
+> sibling site `dbuslayer/service.py` (`Characteristic(self.bus, path, self.uuid)`) was confirmed correct.
+>
+> **Follow-up F-DBG-MR1 — ✅ DONE `[3.7.32]` (Option 2, surgical).** Reviewing the same path surfaced that
+> `cmd_multiread_all`'s **discovery found 0 characteristics on any real LE device**: a redundant two-pass
+> discovery failed on type-contract mismatches (device-level `get_services()`/`get_characteristics(uuid:str)`
+> return UUID *strings*, but the code compared them to `char.flags` and passed Service *objects* to the
+> `service_uuid:str` param). Fixed in place — resolve each service UUID to its Service object and read its
+> Characteristic objects via `Service.get_characteristics()`; the readability filter (incl. the non-flagged
+> read-probe) and the read loop (incl. the `db_save_enabled` gate) are preserved. VV&A chose Option 2
+> (surgical, zero shared-blast-radius) over Option 1 (delegate to `multi_read_all`, which does not honour
+> `db_save_enabled` and would drop the probe). Live-validated on BLECTF: 27 chars found, 26 readable, 52
+> reads over 2 rounds. A later DRY refactor to reuse `multi_read_all` (with a `persist` gate) remains optional.
+> **Pre-existing nit (optional):** `cmd_multiread_all` computes `device_addr` (`debug_multiread.py:118–125`)
+> but never uses it (the read loop recomputes `device_addr_local` inline) — dead since before `[3.7.32]`,
+> harmless; tidy in a future pass if desired.
+
+### Original finding (for the record)
+
+Found during the F5 (LE bruteforce) review. `modes/debug_multiread.py:221` constructs
+`Characteristic(char_uuid)` with a single positional argument, but the constructor in
+`dbuslayer/characteristic.py` is `__init__(self, bus, path, parent_service_uuid=None)` — so `char_uuid`
+lands in the `bus` slot and the `_char_iface`/`_props_iface` build (a `bus.get_object(...)` call) cannot
+succeed; `char_obj.uuid` is then patched by hand afterward. It is a narrow "add the known Service-Changed
+`0x2A05` characteristic" fallback inside the multiread path, not on the main flow, so impact is limited —
+but the construction is almost certainly dead/misleading in the same way the F5 brute-sweep
+`Characteristic(service, …)` was. **Revisit:** confirm whether the fallback ever actually fires, then
+either build the characteristic correctly (real `bus` + real `path`) or drop the fallback. Not part of
+F5. Noted while working the survey/AoI/long-term-scan review thread (changelog `[3.7.24]` era).
+
+## Device-field change tracking (O-UPSERT-1 C2/C3) — ⏳ FUTURE WORK (2026-12-04)
+
+Found in the #3 observations-persistence functional review. `upsert_device` was silently overwriting
+existing `devices` identity columns with an incomplete observation's values (O-UPSERT-1, CONFIRMED +
+PoC — a partial classic-enum version re-read nulled stored `bt_spec_version`/`bt_manufacturer`). Shipped
+now (operator-accepted):
+* **Fix A** — `upsert_device` drops `None`-valued columns before the UPDATE (gap-fill; an absent
+  observation never clobbers). Systemic — fixes every present/future caller.
+* **Fix C1** — a change to a stable identity column (`_TRACKED_IDENTITY_COLS`) is journaled into the
+  existing append-only `signal_events` table as `signal_type='device_field_change'` (`property_name`=col,
+  `value`="old → new"), queryable via `get_signal_events`. No schema change.
+
+**Deferred (do when the need is demonstrated):**
+* **C2 — dedicated `device_field_history` table — ✅ DONE `[3.7.20]` (2026-12-04, schema v35).** Append-only,
+  FK-less `(mac, field, old_value, new_value, ts, source)` with per-`(mac,field)` index; replaces C1's
+  `signal_events` ride-along (one-time idempotent backfill). `upsert_device` gained keyword-only `source=`
+  (threaded from scan/gatt-enum/classic-enum/classic-scan/connect/dis/reset); `get_device_field_history()` +
+  CLI `db field-history` + a `db show` tail. See `observation_db_schema.md`.
+* **C3 — log sink.** Emit the `device_field_change` also to a dedicated log (GENERAL/DEBUG) for live
+  operator visibility without a DB query. Add if operators want real-time notice of identity drift.
+* **Related — RESOLVED 2026-12-04 (A.3):** `devices.uuids` is now a **MONOTONIC UNION** (canonicalised;
+  never shrinks, never empties) instead of an overwrite, so a partial/empty scan can no longer drop a
+  distinctive advertised UUID the W-ID6 `adv_uuid_hash` depends on (fingerprint stability). **R1:**
+  `db fingerprint <mac> --reset-uuids` clears the accumulation (+ stale adv hash) when a device genuinely
+  changed (`reset_device_uuids()`). **R2:** `db fingerprint` output notes the `adv:` hash is over the
+  CUMULATIVE set. C1 now journals only genuine growth. Semantics shift: `devices.uuids` = cumulative
+  advertised (not latest); all consumers (fingerprint/correlate/classifier/recognition) tolerate a superset.
+
+## Decoy-enumeration root cause + R1/R2 — ✅ DONE `[3.7.18]` (2026-12-03), uncommitted
+
+**Effort/outcome (captured for the record).** Operator reported a central could not enumerate a
+`gatt-server start` / `myrmecocystus` decoy (LE connects, `ServicesResolved=False`, connect/disconnect
+churn). **Two of my hypotheses were wrong and were disproved on-air:** (1) a CSR↔CSR SMP link failure;
+(2) a mandatory `--accept-bonding`. Both were artifacts of **uncleared bonds**. A state-hygienic
+clean test settled it: with bonds scrubbed on both sides and no agent, a central resolves the full GATT
+tree — `Bonded=False Connected=True ServicesResolved=True`, **zero pairing**. The serve code + GATT DB
+were correct all along; the real cause is **accumulated stale BlueZ state** (persistent bonds → BlueZ
+auto-reconnects into `Connected`/`!ServicesResolved`; `SIGKILL`'d serves leak the advertisement
+registration → next `--advertise` fails → decoy not discoverable).
+
+- [x] **R1 — stale-ACL auto-recovery** in `ble_ops/le/connect.py::_wait_for_services`: on
+  connected-but-unresolved after the budget, force one `force_service_resolution` (reuse existing method)
+  before `ServicesNotResolvedError`. `tests/test_wait_services_stale_recovery.py` (4).
+- [x] **R2 — testbed sanitizer** `scripts/testbed_sanitize.py` (dry-run default; `--apply` RemoveDevice;
+  `--stale`/`--bonded`/`--adapter`/`--mac`). Confirmed graceful (Ctrl-C) teardown already unregisters
+  advert/agent/app (`gatt_server.py` `finally`); only `SIGKILL` leaks (uncatchable). Docs
+  `bleep/docs/testbed_sanitization.md`. `tests/test_testbed_sanitize.py` (5).
+- [x] **Version re-baseline** 3.7.35 → **3.7.18** (see versioning note above).
+- **Lessons:** measure `ServicesResolved` (BlueZ truth) before theorizing; prefer Ctrl-C over `kill -9`;
+  `--accept-bonding` mints persistent, poisoning bonds — default off for `gatt-server start`;
+  `classic-gatt` (BR/EDR PSM 0x1F) cannot reach an LE GATT server.
+- **Secondary, still open:** the Pi's CSR8510 (`hci1`) `gatt-enum` of the decoy times out at the D-Bus
+  connect even with the decoy advertising (`RSSI -47`) — a Pi-central connection-establishment issue,
+  separate from the honeypot; re-test after sanitizing the Pi side. Note the Pi scanned on `hci2` but
+  enumerated on `hci1` (different adapters).
+
+## Mimicry/Honeypot assessment fixes (F1–F5) — ✅ IMPLEMENTED (2026-12-02), uncommitted
+
+From the 2026-12-02 Mimicry/Honeypot assessment (`MIMICRY_HONEYPOT_ASSESSMENT_FIXES_PLAN.md`,
+changelog `[3.7.10]`): **F1** `detect-hidden` dispatch `UnboundLocalError` fixed + dispatch smoke
+test; **F2** `myrmecocystus profiles` now lists all 12 personas (any-facet lister); **F3** honeypot
+capture-alert/routing covers pan/auracast/gatt-mitm (client protocols excluded) + auracast serve
+alerter; **F4** AT/HFP command text renders in events + `db honeypot` listings; **F5** opt-in
+`--real-only` synthetic-peer filter + `db honeypot --prune-older-than` (dry-run default). +11 tests;
+full suite green; `__version__` 3.7.11. **F6 DONE** ([3.7.11]): opt-in `--advertise` makes the
+persona-less GATT honeypot independently LE-discoverable (live-validated hci3→hci2). **Open follow-up:**
+F7 (subparser-level global flags — deferred, optional).
+
+## Honeypot hardening (F1/F2/S1/S2/G-b) — state & resume point (2026-12-02)
+
+Continuation of the Mimicry/Honeypot assessment. **Code complete + committed + suite-green through
+`[3.7.16]`; `[3.7.17]` is a doc-only correction (no code).** Resume here after the break.
+
+- [x] **F1 — weak-link GATT read resolution** `[3.7.14]`: `_ensure_resolved()` + reconnect-retry on
+  `gatt-read/write/notify` (`--resolve-timeout`/`--connect-retries`). Live: retry fires correctly;
+  resolution only fails on a genuinely weak link (−91 dBm) or same-host co-radio loopback (documented
+  environmental ceilings, not a bug).
+- [x] **F2 — connect/disconnect capture** `[3.7.14]`: `_poll_central_captures` → `gatt/connect`,
+  `gatt/disconnect`. Live-proven on local hci4 + the remote Pi.
+- [x] **S1/S2 — pairing agent + capture** `[3.7.15]`: `register_pairing_agent()` (default Just-Works),
+  `--accept-bonding`/`--pair-io` (default ON for `myrmecocystus gatt`); `gatt/pair_request`,
+  `gatt/authorize`, `gatt/pair_complete` (Paired poll), and `gatt/pair_failed` (`[3.7.77]` — aborted via
+  `Agent1.Cancel()` or rejected). **Live-proven:** OnePlus bonded on hci3, captured pair_request +
+  pair_complete with **RPA→identity de-anonymization** to `78:ED:BC:23:67:96`.
+- [x] **G-b1/G-b2 — decoy fidelity** `[3.7.16]`→`[3.7.18]`: serve-time pollution warning (gated on
+  `experimental_enabled`, `--no-fidelity-warn`) + `bleep/docs/honeypot_decoy_fidelity.md` clean-adapter
+  remedy, **investigated to ground truth on-air (3 restarts, server-side D-Bus, 2026-12-02)**. **Final
+  config = `-E -P bap,tmap,gmap,asha,bass,vcp,micp,mcp,ccp,csip,rap`** (LE-Audio cluster + Ranging
+  removed). **Proven irreducible floor on BLEEP's BT5 radios:** PACS/ASCS = BlueZ **core** on ISO-capable
+  controllers (removed on CSR 4.0, persist on RTL8761 — controller discrimination); DIS + BLE-MIDI =
+  core/built-in (survive `-P deviceinfo`/`-P midi`). Only `Experimental=false` clears them (not an
+  option). Verify via server-side `Adapter1.UUIDs` D-Bus read (loopback can't resolve a fresh DB). Live
+  config applied host-wide; **revert = `rm zz-bleep-noleaudio.conf` + reload/restart** when LE-Audio
+  work is needed on these radios. **`[3.7.19]` packaged as `scripts/honeypot_clean_adapter.sh`
+  (`check`/`apply`/`verify`/`revert`)** — applies the drop-in + proves it via the server-side D-Bus read.
+- [x] **G-b3 — serve-time exposed-surface report** `[3.7.20]`: opt-in `--audit-surface` on
+  `myrmecocystus gatt`/`gatt-server` reads server-side `Adapter1.UUIDs` and names the EXTRA services a
+  central sees (LE-Audio/Ranging/DIS/BLE-MIDI/vendor). Proven server-side method (no loopback); pure
+  `classify_exposed_surface()` (7 tests) + best-effort `_read_adapter_uuids()`; BR/EDR SDP filtered;
+  `surface_audit` in JSON. **All of G-b (b1/b2/b3) now done.** BLE-MIDI/DIS remain BlueZ core/built-in
+  (identified, not plugin-removable) — no further action unless a future need to strip them arises.
+- [x] **G-b on-air VV&A (F2/F3/F4) — CLOSED `[3.7.22]` (2026-12-03):** **F2** app-identification proven
+  (served app = `1 app service(s)`, no pending note); **F3** BLE-MIDI is genuinely BlueZ **core** —
+  re-tested with `midi` in `-P`, `03B80E5A` persisted on all adapters (confirms [3.7.18]); **F4a** CSR
+  radios (hci0/hci1) are the cleanest floor (DIS + BLE-MIDI only, no PACS/ASCS) — preferred when BT5 not
+  needed; **F4b** no `main.conf [DeviceID]` → served DIS is a core gatt-database default, not config-
+  removable. Reference-scope/leakage audit: clean (no `*_PLAN.md` leak into `bleep/`; scripts/ refs match
+  precedent). **F1 — NOT single-host solvable (settled `[3.7.25]`, premise [3.7.23]/[3.7.24] falsified):**
+  a clean decoy and host LE-Audio are **mutually exclusive on one `bluetoothd`** — the LE-Audio plugins
+  register into BlueZ's host-global GATT-server DB (served on EVERY adapter incl. CSR, live-proven: hci0
+  stock-daemon serve = 11 extra services), so cleaning the decoy needs the plugins OFF host-wide =
+  LE-Audio off on ALL radios. The `cis-*` gate only governs the core PACS/ASCS that survives a disable.
+  **Cleanest decoy = host-wide disable + a CSR radio** (`honeypot_reserved_radio.sh` rewritten to apply
+  disable → reserve CSR → verify fully clean); **keeping LE-Audio + a clean honeypot needs a separate
+  host** (e.g. the Pi). The [3.7.24] power-state/rfkill fixes stand.
+- [x] **Remote-enum of the decoy — ROOT-CAUSED to ground truth `[3.7.26]` (2026-12-03, btmon both sides):**
+  NOT DB/signal/cache. Two stacked causes, HCI-proven: (1) **dual-mode bearer** — a BR/EDR-capable serve
+  radio makes the central connect classic (`br-connection-profile-unavailable`), never LE → serve LE-only
+  (`btmgmt bredr off`); (2) **encryption wall** — the residual **BLE-MIDI char `7772E5DB` (handle 0x0015)**
+  requires encryption; reading it triggers SMP pairing, which fails when the enumerating side has no agent
+  (`Passkey entry failed` → `Authentication Failure` disconnect), cutting enumeration before the app chars
+  (higher handles). Documented in `gatt_enumeration.md` + `honeypot_decoy_fidelity.md` §6.
+- [ ] **ENCRYPTION-TRIGGER TRACKING via landmine/security maps — REQUIREMENT + SCOPE REVIEW (future,
+  logged `[3.7.26]`):** BLEEP must reliably record Characteristics/Services that **trigger encryption**
+  (ATT `0x0F` Insufficient Encryption / `0x05` Insufficient Authentication / `0x0C` key-size) under the
+  correct category (`requires_encryption` / `requires_authentication`), not `unknown_failure`. Gap today:
+  `dbuslayer/device_le.py::_classify_read_errors` only reaches `requires_encryption` on an explicit ATT
+  D-Bus error, but BlueZ **masks** the raw `0x0F` behind an auto-pairing attempt → the read surfaces as a
+  disconnect → mis-filed `unknown_failure`/`in_review`. `analysis/att_errors.py::classify_att_read`
+  already maps `0x0F→requires_encryption` and is used by the `classic-gatt` raw-ATT path.
+  **Scope review DONE `[3.7.27]` → `SECURITY_MAP_ENCRYPTION_TRACKING_PLAN.md`** (audit + phased plan):
+  landmine map = failure-mode, permission map = security-gate; the bearer-agnostic
+  `analysis/att_errors.classify_att_read` was meant to be shared but the LE path
+  (`device_le._classify_read_errors`) never uses it; the masked `0x0F` is mis-filed because
+  `error_handling.classify_gatt_read_error` buckets a bare `Failed`/disconnect as
+  `UNKNOWN_CONNECT_FAILURE`. Plan phases: A unify classifiers, B recover masked encryption (raw-ATT
+  re-read / correlation), C gatt-enum agent-flag + continue/reconnect, D service-level rollup, E
+  persistence+tests. **Phase A DONE `[3.7.28]`** (unify LE classifier onto `att_errors` names; fix ATT
+  0x08 → `requires_authorization`; split authentication 0x05 from encryption on the raw-ATT path;
+  `CATEGORY_DESC` single source; `tests/test_security_map_categories.py`). **Phase B (B1) DONE `[3.7.30]`:**
+  `gatt-enum --recover-gates` raw-ATT re-probes ambiguous chars (via `att_raw.probe_handles`, no auto-pair)
+  and files them under the confirmed `requires_*` category (`ble_ops/le/gate_recovery.py`,
+  `tests/test_gate_recovery.py`). **B2 SKIPPED** (operator decision — B1 gives a confirmed answer; no
+  heuristic). **B1 on-air caveat `[3.7.31]`:** the raw-ATT path needs **Python 3.14+** (CPython L2CAP
+  `cid`/`bdaddr_type`); on the Pi it degrades cleanly ("probe unavailable") and leaves maps as-is → use
+  `--pair` (Phase C) there.
+- [x] **`gatt-enum` encryption-gated handling — C1 + C3 DONE `[3.7.31]`:** `--pair` registers a Just-Works
+  agent + bonds before reads so gated chars return VALUES over the encrypted link (`connect._proactively_bond`,
+  `tests/test_pair_for_reads.py`); `--resolve-timeout S` wired to `timeout_services`. **C1 Pair() method-name
+  bug fixed `[3.7.32]`** (on-air: called `device.pair()` not `device.Pair()`; now bonds). **C2 DONE `[3.7.32]`:**
+  the value-read pass reconnects (bounded 3×) on a disconnect-class error and continues enumerating the
+  remaining characteristics (required resilient-enumeration path). **Reuse-reviewed `[3.7.33]`:** C2 now
+  **reuses** `ble_ops/le/reconnect.reconnect_check` (the monolith's `Reconnect_Check`) via a thin
+  `_reconnect_during_enum` budget wrapper (was a duplicate); and fixed a **pre-existing** `device.pair()`
+  typo in the connect pair-fallback (→ `device.Pair()` via `_proactively_bond`) that would have raised an
+  uncaught AttributeError if triggered. `tests/test_enum_reconnect.py`. **Phase D DONE `[3.7.34]`:**
+  `gate_recovery.service_gate_rollup` derives `{service: {reason: [chars]}}` from perm_map (reuses
+  `att_errors.GATED_CATEGORIES`), surfaced in `gatt-enum` (terminal rollup section + `service_security_rollup`
+  JSON); `tests/test_service_gate_rollup.py`. **Phase E DONE `[3.7.35]`:** service rollup persisted in
+  `security_maps.service_rollup` (schema **v34**, additive); reasons were already persisted (permission_map);
+  confidence = confirmed for all (B2 inference skipped). `tests/test_service_rollup_persistence.py`.
+  **🏁 Security-map encryption-tracking arc COMPLETE (A, B1, C1/C2/C3, D, E; B2 skipped).**
+- [x] **Decoy advertising discoverability — FIXED `[3.7.29]`:** `_start_default_advertise` now sets
+  `MinInterval=100`/`MaxInterval=150` ms + `DiscoverableTimeout=0` (was unset → BlueZ 1280 ms default).
+  Operator re-check: a 10 s scan should now catch BLEEP-DECOY every time. Detail below.
+  (`modes/gatt_server.py`) sets no `min/max_interval` → BlueZ default (slow) interval; the connectable
+  beacon also pauses while a central is connected, so the decoy reads as intermittently "not advertising"
+  in short scans (it beacons strongly, ~−23 dBm, between connections — registration logs clean). Options:
+  set a fast interval (+ `discoverable_timeout=0`) in the honeypot advertisement; confirm with an
+  adv-focused `btmon` (`LE Set Advertising Enable/Disable` over time) before changing code.
+  **`[3.7.27]` non-root probe:** with the decoy serving idle (ActiveInstances=1, no central connected),
+  a co-located hci1 scanner that clearly hears peers at −14…−47 dBm saw **BLEEP-DECOY 0/2 in 15 s scans**
+  → the beacon is emitted sparsely. **ROOT CAUSE PROVEN `[3.7.28]` via Kali-side `btmon`:** BLEEP passes
+  no interval (MGMT `Add Extended Advertising Parameters` Min/Max = 0.000) so BlueZ falls back to
+  `LE Set Advertising Parameters` **Min/Max = 1280 ms (0x0800)** — the slow default (~0.78 adv/s), easily
+  missed in short scans. **Fix:** set a fast Min/Max interval (e.g. 100–152.5 ms) in `AdvertisementConfig`
+  via `_start_default_advertise` (+ `discoverable_timeout=0`). (The capture also confirmed adv Flags 0x06
+  = BR/EDR-Not-Supported on the LE-only adapter.)
+- [x] **Decoy fidelity — DIS PnP ID leaks BlueZ — CLOSED (on-air-validated 2026-12-22):** the served DIS `0x2A50` Modalias `usb:v1D6Bp0246…`
+  (1D6B = Linux Foundation, 0246 = BlueZ) fingerprints the host; option to set a plausible PnP ID.
+  **BLE HID DONE `[3.7.73]`:** `hid-attach` PnP/Manufacturer now persona-/override-driven, BLEEP-specific
+  default (never BlueZ) — `build_hid_keyboard_app(pnp_id=…)` + `pnp_id_from_modalias()` + `--personality`/
+  `--pnp-id`/`--manufacturer`. **CLASSIC INVESTIGATED (2026-12-20):** BLEEP's classic HID SDP record is
+  clean (no `0x1200`) AND is **never registered** (`_handle_classic` only opens L2CAP listeners) — so
+  there's no BLEEP-authored classic leak; the only classic PnP is bluetoothd's own adapter DeviceID
+  (`main.conf [DeviceID]`, a deployment concern). Added persona-ready `build_device_id_sdp_record()` +
+  `DEFAULT_DECOY_PNP_ID` (drift-guarded == BLE default). **CLASSIC SDP WIRED `[3.7.74]`:**
+  `dbuslayer/classic_sdp.ClassicSdpRegistrar` (modular, best-effort ProfileManager1) now publishes the
+  records from `_handle_classic` (after the raw L2CAP listeners bind), persona-/override-driven +
+  toggleable (`--no-sdp`/`--no-sdp-hid-record`/`--no-sdp-device-id`). DeviceID 0x1200 registers out-of-box
+  (proven live, PSM-safe); HID 0x1124 needs bluetoothd `--noplugin=input` (graceful diagnostic otherwise).
+  **REMOTE BROWSABILITY ✅ VALIDATED ON-AIR (2026-12-20, OnePlus 15R):** a real peer paired to the decoy
+  (Samsung persona, hci1) and its SDP ServiceSearchAttribute browse returned BLEEP's DeviceID record
+  **byte-exact** (`src=0x01 SIG · vid=0x0075 Samsung · pid=0x0100 · ver=0x0201`). Evidence:
+  `scratchpad/browse_val_20261220-135231/{browse.btsnoop,sdp_deviceid_decode.txt}`.
+  **⚠️ CO-RESIDENT BlueZ LEAK PROVEN ON-AIR:** the same response carried a **second** 0x1200 record —
+  bluetoothd's own adapter DeviceID `src=0x02 USB-IF · vid=0x1d6b Linux-Foundation · pid=0x0246 BlueZ ·
+  ver=0x0557` — served alongside BLEEP's. A peer sees **both**, so the host tell is still on the wire;
+  BLEEP userspace cannot suppress bluetoothd's adapter record → needs the deployment-side `main.conf
+  [DeviceID]` override/removal to fully close (operator action). **CLASSIC HID BIND BUG FIXED `[3.7.75]`:**
+  `hid-attach --transport classic` could never start — `_open_l2cap_server("")` → `bind(("",psm))` raised
+  "bad bluetooth address" (empty ≠ BDADDR_ANY), gating the whole classic path incl. SDP registration;
+  now normalised to `BDADDR_ANY="00:00:00:00:00:00"` (proven: command reaches "ready" + registers DeviceID).
+  **PERSONA CoD + DeviceID-leak ADVISORY DONE `[3.7.76]`:** classic `hid-attach` now presents the persona's
+  own `class_of_device` by default (reuses verified `set_class_value`/`revert_class`; `--cod`/`--no-cod`;
+  BLE-only personas unaffected) — on-air CoD set 0x5a020c + reverted cleanly; and emits a one-line advisory
+  (pure `device_id_leak_advice()`) with the exact `main.conf [DeviceID]` stanza when the host DID is still the
+  leaking BlueZ default. mgmt `SET_DEVICE_ID` (0x0028) was tested + REJECTED as a runtime fix: it sets only the
+  kernel EIR DID, not bluetoothd's SDP 0x1200 record (Modalias unchanged on-air). **REMAINING
+  (operator/bench-gated):** HID 0x1124 record on a `--noplugin=input` bench; apply the `main.conf`
+  `DeviceID` key **under `[General]`** + restart bluetoothd to actually silence the co-resident leak
+  (deployment action — BLEEP only advises it). **B-DID-1 FIXED `[3.7.96]`:** the advisory previously named a
+  `[DeviceID]` group, which BlueZ ignores (DeviceID lives under `[General]` — verified vs upstream
+  `src/main.conf`/`src/main.c`); applying it verbatim was a silent no-op. Corrected the emitted advice + the
+  module/doc comments that repeated it (`cli_usage.md`, `honeypot_decoy_fidelity.md`) + a `[General]`
+  regression-guard test. Full close-out runbook: `DIS_PNP_CLOSEOUT_PLAN.md`.
+  **✅ CO-RESIDENT LEAK VALIDATED-CLOSED ON-AIR 2026-12-22:** operator applied
+  `DeviceID = bluetooth:0075:0100:0201` under `[General]` (line 32) + restarted bluetoothd; **all 5
+  adapters' `Modalias` flipped `usb:v1D6Bp0246d0557` → `bluetooth:v0075p0100d0201`** and
+  `device_id_leak_advice()` now returns `None`. This also **proves B-DID-1 on-air** (bluetoothd accepted
+  the `[General]` key; the old `[DeviceID]` group would have been ignored). The SDP 0x1200 record follows
+  the Modalias (same `btd_opts.did_*` source, BlueZ `src/adapter.c`/`src/main.c`), so no separate wire
+  browse was needed (the 2026-12-20 browse already captured the leak end-to-end). **R1 confirmed:** DID is
+  daemon-global — one `[General]` line changed all 5 adapters; now sticky host-wide until `main.conf` is
+  reverted. **Only optional items remain:** HID 0x1124 on a `--noplugin=input` bench; a belt-and-suspenders
+  real-phone wire capture. The co-resident-DID decoy-fidelity gap is **closed**.
+  **✅ HID 0x1124 STEP E CLOSED ON-AIR 2026-12-23 (E.1 + E.2):** E.1 (refusal path + diagnostic) already
+  validated 2026-12-22; E.2 completed by appending `input` to the `-P` noplugin list via a temporary
+  systemd drop-in (`-P bap,...,rap,input`) — with the input plugin unloaded, the `build_hid_sdp_record()`
+  0x1124 probe registered cleanly (`[('HID', True, None)]`) + unregistered with no leftover; operator
+  reverted (input restored). **Config correction:** `bluetoothd --help` confirms `-P/--noplugin` is a
+  *disable* list (there is **no** `-N` flag — the first E.2 attempt used `-N input` and bluetoothd rejected
+  it → start-limit-hit); input was loading simply because it was absent from the noplugin list. BLEEP's
+  `--noplugin=input` diagnostic is therefore correct. Step E in `DIS_PNP_CLOSEOUT_PLAN.md` is fully closed.
+- [x] **`pair_failed` capture — DONE [3.7.77].** The honeypot now records *aborted* and *rejected*
+  pairing attempts, not just completed bonds. Wired `Agent1.Cancel()` (the real abort signal; the old
+  `notify_error`→`pair_failed` path is dead — stock BlueZ has no NotifyError) to a new pure factory
+  `_build_honeypot_pair_callbacks(on_pair, auto_accept)` → emits `pair_failed/cancelled` (attributed to
+  the last requesting device) + `pair_failed/rejected` (when `auto_accept=False` denies a gate), with a
+  latch against reject+cancel double-fire. No `gatt_server.py` change (`_capture_pair` auto-forwards any
+  stage); both honeypot surfaces gain it. 9 unit tests.
+- [x] **`pair_failed` sequence-inference (fix #1) — DONE [3.7.78], ON-AIR PROVEN.** On-air validation
+  disproved that the `Cancel()` path fires for the real auto-accept cancel: the phone cancel arrives as
+  `SMP Pairing Failed (0x05)` → MGMT `Authentication Failed` → disconnect, and BlueZ never calls
+  `Agent1.Cancel()` (we already answered `RequestConfirmation`). Fix: `_classify_pair_abort()` +
+  serve-loop wiring in `gatt_server.py` — a peer that issued `pair_request`/`authorize` then
+  disconnected with no completion since → `pair_failed {reason: "aborted"}`. Kept the `Cancel()` path
+  (pending-request/reject cases). **Proven on-air 2026-12-20** (OnePlus RPA `69:54:C1:7C:09:EE`:
+  `pair_request`→`connect`→`disconnect`→`pair_failed{aborted}`, btmon-cross-checked). 5 unit tests.
+- [x] **Follow-up (option 2) — DONE [3.7.79], ON-AIR PROVEN.** Best-effort passive MGMT
+  `Authentication Failed (0x0011)` listener upgrades the `pair_failed` reason from the inferred
+  `aborted` to the precise `auth_failed:<hci-code>`. `bleep/hardware/mgmt.py` (`MGMT_EV_AUTH_FAILED` +
+  pure `parse_mgmt_event`/`parse_auth_failed`/`hci_status_text`/`open_event_listener`) + `gatt_server.py`
+  (drain each poll tick into `_auth_fail_reason`, consumed by the fix #1 emit; closed in teardown).
+  Additive/best-effort — falls back to `aborted` when the socket can't open or the event is missed.
+  6 unit tests. **Proven on-air 2026-12-20** (OnePlus RPA `50:9F:52:F7:03:84` → `pair_failed
+  {reason: "auth_failed:auth_failure"}`, btmon MGMT `Authentication Failed (0x0011)` Status `0x05`).
+- [ ] **Deferred / tracked:** S4 stale-bond cleanup (the OnePlus bond now lives on hci3); F7
+  (subparser-level global flags).
+
+## `0xFCF1` rotating NRPA target (OnePlus 15R) — Option 3 pairing — ✅ COMPLETE (2026-11-25)
+
+Identified the rotating Google-Nearby `0xFCF1` NRPA target as the lab OnePlus 15R
+(changelog [3.6.37]/[3.6.38]; reference knowledge in `pairing_agent.md` Known Limitation 8
++ `bluetooth_addressing.md` §1 "Worked example" + `bl_classic_mode.md` §2.16). Central-
+initiated SMP is refused by the phone (`btmon`: Pairing Request → HCI `Authentication
+Failure 0x05`). **Option 3 EXECUTED on hci4 (2026-11-25):** operator ran a **phone-initiated**
+Secure-Connections bond → **CTKD** derived the **LE LTK + IRK** from the one SC classic bond
+(`btmon`: `MGMT New Long Term Key`). Values were then read over the **BR/EDR-ATT bearer**
+(`classic-gatt`), since the phone's LE GATT is NRPA-only (non-resolvable) but the same DB is
+served over PSM `0x1F` and the encrypted classic link authorizes the reads: **43/67 chars
+readable** (was 0/70 over the LE NRPA); residual gated = OnePlus `bb15` vendor + Channel-
+Sounding/RAS `0x2c1x` (per-attribute auth beyond encryption). Full execution record +
+artifacts: R&D root `FCF1_ROTATING_TARGET_ANALYSIS_AND_OPTION3_PLAN.md` §2 (EXECUTED).
+Note: hci4 now holds a full bond to `78:ED:BC:23:67:96` (A2DP-capable there too); the stale
+classic bond removed earlier on hci2/hci3 still needs a re-pair for A2DP on those adapters.
+
+## Target-device identification + bearer control + inbound bond (FCF1 follow-on) — slices 1–3 ✅ IMPLEMENTED (2026-11-26, `[3.7.0]` minor bump)
+
+Follow-on augmentation plan `TARGET_DEVICE_ID_AND_BEARER_CONTROL_PLAN.md` (triple-pass gap
+analysis + additive design + manual V&V). All additive — no default/flag/command removed.
+- **Slice 1 (§4.1) `[3.6.39]`** — `agent --receive [--alias --receive-timeout]` (one-command
+  phone-initiated bond with restore-on-exit, W-BO1); `connect --bearer {auto,le,bredr}` +
+  `gatt-enum --transport {auto,le,bredr}` (le forces LE via `bearer_le_connect`, bredr→
+  `classic-gatt`; `--ble-only` unchanged, W-BR1); `bearer get|set` for `PreferredBearer`
+  (W-BR2). **Live V&V DONE** (L-BO1/L-A1/L-A2/L-BR2/L-B1 PASS + F1/F5 fixes).
+- **Slice 2 `[3.6.41]`/`[3.6.42]`** — W-BO3 `classic-gatt --report` (ATT read-outcome
+  classification + stall-resilient enumeration); W-BO2 `agent --list-bonded` bond/CTKD
+  inspection; F5 classic-connect AlreadyExists fix. Both live-validated on the OnePlus.
+- **Slice 3 (identification) `[3.7.0]`** — W-ID1 `acquire` (atomic scan→select-freshest→
+  enumerate, `--by-service-data`/`--by-protocol`/…/`--prefer-nrpa`, beats the NRPA rotation
+  race); W-ID2 `db fingerprint` (GATT-UUID re-binding of a rotating NRPA to a known bond,
+  hint only) + `gatt-enum --correlate` weights UUID overlap (Name no longer hard-required).
+  Review-surfaced additive fix: **`classic-gatt` now persists** its GATT to the DB (the W-ID2
+  bonded reference — without it `db fingerprint --bonded-only` returned zero candidates).
+  Suite-green (6969 passed / 44 skipped / 0 fail); tests `test_acquire_select.py` +
+  `test_fingerprint_linkage.py` + `test_classic_gatt_persist.py`.
+  **✅ LIVE V-ID1/V-ID2 EXECUTED 2026-11-26 — PASS** (OnePlus on hci4): V-ID1 **9/10 connect, 0
+  race-misses** across **4 live NRPA rotations**; V-ID2 `db fingerprint` **top-1 = 78:ED,
+  jaccard=1.0, hint only**; honeypot not matched / not NRPA-selected. Finding **F-ID-B**: the
+  OnePlus NRPA connects over LE but **services don't resolve** (its GATT is BR/EDR-ATT-only), so
+  structure/fingerprint come from `classic-gatt`. Record: `TARGET_ID_LIVE_VVA_RUNBOOK.md`.
+- **Slice 4 (identification surfacing) — W-ID4 + W-ID5 `[3.7.1]`** — `scan` now makes a
+  rotating privacy advertiser **visible and filterable**: W-ID4 appends the address
+  **sub-type** (`[random/nrpa]`/`[random/rpa]`/`[random/static-random]`) and service-data
+  owner tags (`[google-nearby]`/`[fast-pair]`/`[exposure-notif]`) to each scan row; W-ID5
+  broadens `--filter-uuid` to match the **service-data UUID** key (16⇔128-bit SIG forms
+  equivalent) and makes `scan` honour the shared A-11 display filters (persistence still
+  ignore-list-only). Additive, display/filter only. Tests `test_filters.py` (+4),
+  `test_adv_dissect.py` (+3). Suite 6976 passed / 44 skipped / 0 fail.
+  **✅ LIVE-VALIDATED 2026-11-27 (hci4, OnePlus in vicinity):** baseline naggy scan
+  surfaced 4 FCF1 NRPAs as `[random/nrpa] … [google-nearby]`, an unrelated `[random/rpa]`
+  (no tag), and `Dingo`/`78:ED`/`SugarTest` as plain `[public]` — sub-type + nearby tag
+  both correct, tag never leaks to non-FCF1. `--filter-uuid FCF1` → only the FCF1
+  google-nearby advertisers remain (public/RPA/cached dropped); the full-128-bit form
+  `0000fcf1-…` matched the identical set with **zero non-FCF1 leaks** (canonical
+  16⇔128-bit equivalence proven on live BlueZ harvest data).
+- **Slice 4 (identification persistence) — W-ID3 + W-ID6 `[3.7.2]`** — a self-identifying target
+  now carries a **durable, rotation-invariant fingerprint** + role guess. W-ID3:
+  `analysis.product_hint.infer_product_hint()` → `product_hint` (e.g. `fast_pair_handset`),
+  additive to the transport `device_type`. W-ID6: schema **v32** adds `devices.adv_uuid_hash`/
+  `gatt_uuid_hash` (distinctive-UUID-set digests, excl. the rotating opaque payload) +
+  `product_hint`; auto-persisted at the `upsert_services` chokepoint (columns-only UPDATE, no
+  `last_seen` bump) and via `db fingerprint --persist`; surfaced in `db show`/`db fingerprint`.
+  Tests `test_product_hint.py` (+11), `test_fingerprint_linkage.py` (+4). **✅ validated on the
+  live DB**: 78:ED (OnePlus) → `product_hint=fast_pair_handset` (signals nearby/telephony/le_audio/
+  phone_cod), both hashes persisted, transport `Type` unchanged (`dual`).
+  **✅ LIVE-VALIDATED 2026-11-27 (hci4):** a fresh adv-only NRPA FCF1 sighting (never enumerated)
+  → `db show` `Role hint : fast_pair_device (live)` (live-inference fallback), transport `Type=le`
+  unchanged; `db fingerprint <nrpa> --persist` stored `adv_uuid_hash` + `product_hint`
+  (`gatt_uuid_hash` NULL — no GATT), `last_seen` untouched. v32 migration clean.
+- **Slice 4 (bearer control) — W-BR3 `[3.7.3]`** — `adapter-config set le|bredr` transport
+  toggle **hardened** (the wiring already existed; it was unsafe/unverified). Added
+  readback-verify (native `READ_INFO`, polls the ~200 ms propagation), a disable-guard
+  (`--yes` required to disable, else refuse; core never prompts; enabling never gated), the LE/BR-EDR state in
+  `adapter-config show`, and an accurate `0x0b`-rejection hint. **V-BR3 live-validated** (hci3
+  RTL8761 scratch): LE off→on reversible + readback + empty-scan-while-off; BR/EDR off correctly
+  *rejected* (0x0b, powered dual-mode) with adapter left on; guard both paths confirmed. +18 tests.
+- **Slice 4 (bearer control) — W-BO4 `[3.7.4]`** — `adapter-config set bondable on|off`
+  (mgmt `Set Bondable`, `MGMT_SETTING_BONDABLE` 0x10) riding the W-BR3 downgrade-only
+  readback-verify; wired as a mgmt-only property (auto `set`/`show`/valid-prop) and foregrounded
+  in the `show` transport block. Benign disable → **not** guarded (drops no link), no `0x0b` hint.
+  **MITM and CT2 documented as non-mgmt** (MITM = per-pairing agent IO-capability, no mgmt bit;
+  CT2 = `main.conf [General]` h7/CTKD host setting) rather than faked as toggles. Additive;
+  +7 tests. Completes the adapter-config safety/completeness slice.
+- **Slice 4 (findings) — F-ID-B + F3 `[3.7.5]`** — **F-ID-B:** acquire/`gatt-enum`/`connect`
+  over LE that connects but never resolves GATT (OnePlus NRPA; its GATT is BR/EDR-ATT-only) now
+  emits a single-sourced `services_not_resolved_hint()` pointing at `classic-gatt` / re-run with
+  the caller's bearer flag (gatt-enum `--transport bredr`, connect `--bearer bredr`), machine-
+  routable `code="services_not_resolved"`;
+  `--correlate`/`--traceback` unchanged, default rc=1 preserved. **F3:** orphaned-`Device1`-
+  after-bond documented in `pairing_agent.md` (re-discover; no code change). +5 tests.
+- **Slice 4 (bearer control) — W-BR4 `[3.7.6]`** — opt-in **BLEEP-side** per-device bearer
+  preference (schema v33 `devices.preferred_bearer`), distinct from W-BR2's BlueZ
+  `Device1.PreferredBearer`. Store/read `set/get_device_bearer_pref` (reader **identity-aware** —
+  follows a rotating NRPA); CLI `bleep bearer pref <MAC> [le|bredr|auto|clear]`; single-sourced
+  `resolve_auto_bearer` honour-hook in `gatt-enum`/`acquire`/`connect` **auto** paths (logs loudly;
+  explicit `--transport`/`--bearer` always wins; unset → default unchanged). Composes with F-ID-B.
+  +12 tests. **Completes the bearer-control slice (W-BR1/2/3/4).**
+- **Slice 4 (findings) — F2 `[3.7.7]`** — opt-in `bleep agent --receive --reset-peer <MAC>`
+  pre-clears the host-side bond for a peer (`find_device_path` + `remove_stale_bond`,
+  `rediscover=False`) **before** the receive window, so an asymmetric stale bond doesn't drive the
+  LE `Start Encryption → Auth Failure (0x05)` churn. Best-effort/non-fatal, off by default; clears
+  only the host side (still forget on the phone). Documented in `pairing_agent.md`/`cli_usage.md`.
+  +5 tests. **Slice 4 complete** — no open items remain.
+- **✅ LINE CLOSED — slice-4 tail LIVE-VALIDATED 2026-12-01 (hci4/hci3, OnePlus 15R + Samsung
+  SM-G891A; record `SLICE4_LIVE_VVA_RUNBOOK.md`; plan §3.8 EXECUTED).**
+  - **W-BR4 honour-hook PASS** — `pref bredr` → auto `gatt-enum` prints the exact `[bearer]
+    honouring…bredr (W-BR4)` line and routes to `classic-gatt` PSM 0x1F; explicit `--transport le`
+    overrides (0 honour lines); `clear` restores. (Identity-inheritance of a rotated NRPA not
+    demonstrable — no fresh FCF1 NRPA was clustered to `78:ED`'s `identity_key`; scenario, not a
+    defect.)
+  - **F2 `--reset-peer` PASS (decisive)** — no-op branch ("nothing to clear") + positive branch
+    ("cleared host-side bond for 78:ED…"); **churn-drop A/B measured on-air: 6 → 0** `0x05`
+    auth-failures per 12 s btmon window. The stale host bond drove a *host-initiated* churn (no
+    phone tap needed to reproduce). **OnePlus now unbonded both sides** — re-bond via Option-3
+    before the next BR/EDR-ATT gated-read session.
+  - **W-BO4 bondable PASS** (hci3 scratch) — `set bondable off/on` round-trips via `show` readback;
+    benign disable **not** `--yes`-gated / no `0x0b` hint; `Powered` held. *Correction: read
+    bondable via `adapter-config show`, not `get` (D-Bus-props only).*
+  - **§3.5 Samsung cross-device parity PASS** — Samsung = stable-public **classic, GATT-less**
+    phone (classic-scan/BR-EDR only, no LE service-data, no GATT on either bearer). **Negative
+    control holds:** `db fingerprint --bonded-only` finds no distinctive UUIDs and does **not**
+    false-link to the OnePlus → the GATT-fingerprint path correctly *declines*. Logic is not
+    OnePlus-overfit.
+  - **F-ID-B (V-ID-B) PASS — reproduced on-air 2026-12-01** — `acquire --prefer-nrpa --transport
+    le` on the strong OnePlus NRPA (`1D:CA…`) SNR'd (intermittent by RF: some attempts resolve the
+    full 12-svc structure w/ gated reads, some SNR) → the complete 3-line hint printed ("connected
+    over LE but … services did not resolve … only over BR/EDR-ATT" + `classic-gatt`/`--transport
+    bredr` advice + `forced_le` note). `connect --bearer` variant unit-covered.
+
+## Logging review — ✅ COMPLETE (2026-11-17, `__version__` 3.6.16 → 3.6.24)
+
+All-encompassing review of logging coverage for **investigation + timeline construction** (full
+findings in `LOGGING_REVIEW_FINDINGS.md`; operator-facing/internal reference in `logging.md`).
+Every finding closed; each change additive and file-only where possible, console/`--json` contracts
+preserved, suite green throughout.
+
+- [x] **F1 — timestamped file records** (`BLEEP_LOG_TIMESTAMPS`) — 3.6.16
+- [x] **F2 — unhandled tracebacks always persisted to `debug.log`** — 3.6.16
+- [x] **F3 — DB schema migrations + swallowed query error routed to `database.log`/`debug.log`** — 3.6.17
+- [x] **F5a — PBAP `Select` breadcrumb → DEBUG** — 3.6.18
+- [x] **F8 — `logger.*`/`get_logger` land in `general.log` only (no cross-channel fan-out)** — 3.6.19
+- [x] **F6 — enumeration → `enumeration.log` via `logging__enumeration_timeline` (route + tee)** — 3.6.20
+- [x] **F5b — adapter material actions → `usermode.log` via `logging__user_action` (family + tee)** — 3.6.20
+- [x] **F4 — DEBUG breadcrumbs for swallowed diagnostic-signal `except: pass` sites** — Tier 1 (3.6.21),
+  micro-Tier-2 (3.6.22), Tier 2 (3.6.23), Tier 2+ frequency-guarded + BNEP data-plane summary (3.6.24)
+- [x] **Coverage follow-on — OBEX/BNEP transport self-tracing** (was zero logging) — 3.6.22
+- **Intentionally NOT breadcrumbed** (documented): benign cleanup/teardown, optional-import guards,
+  `/proc` scans, idempotent `ADD COLUMN` migrations, and tight poll/presence-probe loops — logging
+  them is noise and, for bodies, a data-safety risk.
+
+## Audio/Media VV&A — live hardware validation (2026-11-06)
+
+On-bench validation of the capture/playback/control surface (bench: hci0/1 CSR 4.0, hci2-4 RTL8761 BT5;
+devices PSP1806 SBC, PLT V8200 HFP+aptX, DS220 7-codec incl. LDAC). Full results in
+`changelog.md` (Unreleased → "on-hardware live validation").
+
+**VALIDATED (acceptable for VV&A):**
+- [x] **Direct A2DP playback on-air** — SBC (PSP1806), **aptX** (PLT, `openaptxenc`), **LDAC** (DS220, `ldacenc`).
+- [x] **aptX-LL dual-vendor recognition** — DS220 advertises it at vendor `0x0A` + `0xD7`; `media-survey` resolved both.
+- [x] **`media-survey` / `media-backends`** — against PSP1806/PLT/DS220; headless `bt-capable: NONE` correctly diagnosed.
+- [x] **Passive-acquire** (safe acquires idle; try refuses idle per BlueZ contract), **`--pace`**, **AVRCP** play/pause/stop/volume.
+- [x] **HFP mic capture via BlueALSA `hfp-ag`** (PLT, SCO 8 kHz CVSD, quality GOOD) + **`--audio-backend` override**. WirePlumber stopped/restored; A2DP direct path re-confirmed.
+
+**Remaining OPEN (hardware/environment-gated, not code gaps):**
+- [x] **HFP playback** host→headset — ✅ **VALIDATED on-air 2026-12-19** (PLT V8200 `F4:B6:88:0B:90:22`,
+  hci1): `classic-sco play <mac> <tone.wav> --audio-method daemon --codec cvsd` → BlueALSA-managed `hfpag/sink`
+  (`bluealsa:DEV=…,PROFILE=sco`); operator confirmed the 440/880 Hz alternating tone audible in the headset
+  speaker. Closes the last untested leg of the HFP audio matrix (source/capture ✅ · relay ✅ · inject ✅ · sink/playback ✅).
+- [x] **A2DP capture from a source peer** — ✅ **VALIDATED on-air 2026-11-07** (OnePlus 15R
+  `78:ED:BC:23:67:96` → host A2DP sink; 25 s stereo music, GOOD). Closes the last capture direction.
+  `W1_A2DP_SOURCE_CAPTURE_RUNBOOK.md`.
+- [ ] **aptX-HD on-air** — DS220 advertises it (sep7) but auto-negotiates LDAC; needs a sink that prefers it or forced-endpoint selection.
+- [ ] **LE-Audio content-control + BAP streaming on-air** — needs an LE-Audio peer + BAP-capable BlueZ + CIS/BIS controller (RTL8761 ENOSYS). Unit-tested only.
+- [x] **Media/audio `--codec` robustness plan (R-1…R-9) + drivable path items — ✅ DONE 2026-11-11**
+  (`__version__` 3.6.8→3.6.13; `MEDIA_AUDIO_CODEC_ROBUSTNESS_PLAN.md` + `MEDIA_AUDIO_INTERACTION_PATHS_PLAN.md`).
+  Shipped: WA-1 BlueALSA `--codec` passthrough, WA-2 `--as-sink-cod` window, R-1 canonical codec registry,
+  R-8 `bluealsa_codec_matrix`/`media-backends --codecs`, R-2 warn-only `preflight_media_path` + R-4 failure
+  codes, R-3 `--media-backend` selector, R-5 `--exclusive-endpoint`, R-6 CoD auto-advice/`audio.auto_sink_cod`,
+  R-7 quiet D-Bus cycle noise, R-9 reference-doc fold, WA-3 negotiated A2DP codec (+ transport-correct PCM
+  resolution), WC-2 negotiated SCO codec on `classic-sco record`, WB-3 Opus/FastStream M1-negotiability tests,
+  WD-3 reconcile. The media/audio **software** backlog is now exhausted; remaining is on-air/HW-gated (WA-4/WA-5
+  aptX-HD & sink matrix, WB-1 play-to-sink, WC-1 HFP playback, P-SNK-MA Mode-A on-air).
+- [x] **Host-as-HF phone call-audio capture** — ✅ **VALIDATED 2026-11-08** at **LC3 Super-Wideband
+  (32 kHz)**. OnePlus 15R AG → host HF (`bluealsa -p hfp-hf`, WirePlumber down), AG-initiated eSCO on hci1
+  (CSR), `Selected codec: LC3-SWB`; `audio-record … --hfp --audio-backend bluealsa` → 20s 32kHz GOOD, real
+  voice. (The "bench lacks hfp-hf" note was wrong — it's supported.) Needs a fresh bond + WP held down. Also
+  closes SCO G2/G6. Follow-up DONE: `audio-record --hfp` reports the negotiated SCO codec
+  (`AudioToolsHelper.bluealsa_sco_codec`, `tests/test_audio_hfp_capture.py`); **WC-2 (3.6.13) extends this to
+  `classic-sco record`** (`res['sco_codec']` CVSD/mSBC/LC3-SWB, daemon + raw `+BCS`; `tests/test_sco_codec_surface.py`).
+- [~] **LHDC V5 render** — **wiring DONE 2026-11-07 (EXPERIMENTAL)**, research
+  (`VENDOR_CODEC_DECODER_RESEARCH_2026-11-07.md`); R&D plan + VV&A tracking
+  (`LHDC_V5_DECODE_PLAN.md`, gates G-1/G-2/G-3). `_decode_lhdc_external` +
+  `strip_lhdc_a2dp_framing` + `_resolve_lhdcdec_bin` wired in `ble_ops/audio/audio_codec.py`,
+  mirroring `ldacdec` (env-var `LHDCDEC_BIN`/`lhdcv5dec` on PATH, graceful-absent); routed V5-only
+  in `decode_audio_stream` (V1/V2/V3 stay identify-only, no source). External decoder =
+  `WillyBilly06/LHDC-V5-Decoder` (Apache-2.0, a library → operator builds a CLI; BLEEP never builds
+  it). Unit tests `tests/test_lhdc_sink_decode.py`; offline fidelity harness
+  `tests/test_v5_lhdc_render_fidelity.py` (skips without `LHDCENC_BIN`+`LHDCDEC_BIN`). **Remaining
+  (operator/bench) to leave experimental:** (1) build the decoder+encoder CLIs; (2) offline
+  enc→dec→spectral round-trip (decoder fidelity); (3) **live on-air A2DP capture→decode** to confirm the
+  authoritative media-payload-header offset. The 1-vs-2-byte offset (PipeWire=2, WillyBilly06 glue=1) is
+  now a **selectable strategy** (DONE 2026-11-07): `audio-record --lhdc-framing {auto,passthrough,1,2}`
+  (> `LHDC_FRAMING` env > default 2); `auto` self-probes it per run (`lhdc_probe_header_len`). Tests
+  `tests/test_lhdc_framing.py` (28). **aptX Adaptive stays identify-only** — no open decoder
+  exists (only Qualcomm DSP blobs; `arkq/openaptx#8` unresolved 3+ yrs).
+
+**Next best step — persistent BlueALSA backend: ✅ SHIPPED 2026-11-06** (`f3486c1` helper +
+`36bb9fd` full-HFP-cycle validated): the reversible, modular BlueALSA standup/teardown (handles the
+WirePlumber `0x111f` conflict, `media-backends --start --free-conflicts`) now makes HFP + sound-server
+A2DP capture routinely available headless. See [[bti-bluetooth-audio-headless]],
+[[bti-bluealsa-hfp-hf-capture]], [[bti-media-survey-backends]].
+
+**Current recommended next steps** (all remaining audio/media items are hardware/peer-gated — see the
+bulleted OPEN list above and `AUDIO_MEDIA_REMAINING_WORK_PLAN.md`): the highest-leverage *code* work has
+moved off the audio/media surface. Candidates, roughly in order: (1) **LE-Audio unicast/BAP** reach
+(ASCS/CIS establishment — gated on a BAP-capable stack + peer; `LE_AUDIO_TIER2_ISO_PLAN.md` T2-2/T2-3);
+(2) operator/bench closure of the standing gates (LHDC V5 G-2/G-3 `LHDC_V5_DECODE_PLAN.md`; **A2DP
+source-peer capture — reachable now via the paired Samsung phone**; aptX-HD on-air; CS live ranging
+needs Core-6.0 CS silicon). The **hardware-free Channel Sounding tier is now complete** (CS-0, CS-1a/b/c,
+CS-3 all shipped 2026-11; `cs monitor` CS-1b landed 2026-11-07); only CS-2 active ranging remains,
+[HW]-gated (`CHANNEL_SOUNDING_PLAN.md`). Pick by which hardware/peer is in reach.
+
+## Documentation-accuracy remediation (triple-pass audit) — ✅ DONE 2026-10-27 (DA-A…DA-E shipped `f6d62f0`→`cb4fb03`; released 3.2.1; VERDICT recorded in DA-sign-off below)
+
+Full triple-pass audit of **all 97 package docs** (`find bleep/docs -name '*.md'` = 97: user guides,
+internal/architecture references, `changelog.md`, this tracker, `archive/`, package READMEs, and the
+menura facet docs) plus a dedicated command-invocation examination against the real CLI surface
+(`cli/capability_registry.py`, `cli/parsers/*.py`, and the `__main__.py` entry points). Automated link
+sweep + file-citation sweep were clean; the findings below are the semantic discrepancies accepted for
+correction. **All changes are documentation-only — no runtime code is touched.**
+
+> **Citation convention (do NOT chase exact line numbers).** Every item below is **content-anchored**:
+> locate the edit by the **quoted string**, not the line number. Any `:NNN` is an *indicative hint only*
+> and is known to drift (the DA capture itself shifts this file, and several citations were already stale
+> at capture time). Before editing, `grep` the quoted anchor; if it resolves to exactly one site (or the
+> enumerated set), edit there. Each batch closes only after its **fidelity gate** passes.
+
+**Fidelity & deployment gates — run after each batch; all must pass before `DA-sign-off`:**
+- Doc↔code parity suite green: `tests/test_docs_match_registry.py`, `tests/test_cli_hint_convention.py`,
+  `tests/test_cli_debug_parity.py`, `tests/test_service_contract.py`.
+- Internal markdown links: **0 broken** (link sweep across `bleep/docs/**` + package READMEs). *Note:*
+  the sweep scope is `bleep/docs/**`; the colocated design docs `bleep/protocols/*_design.md` live
+  **outside** this scope and outside the 97-doc set — edits there are gated by review, not the sweep.
+- Schema version single-sourced to `core/observations/_connection.py::_SCHEMA_VERSION` (= **30**,
+  `v30: le_audio_recon`); no hand-typed "current version" may contradict it (version-history tables that
+  list v29 etc. stay).
+- `api_specification.md` §2/§7 are regenerated by the generator, **never hand-edited**:
+  `python bleep/scripts/gen_api_spec.py --write`.
+- Self-contained-package invariant preserved: every in-doc path resolves inside `bleep/`, or is
+  explicitly flagged as project-root / upstream provenance.
+- No CLI verb/flag/module-run example may reference a form absent from the registry or a `-m` target
+  lacking a `__main__` guard. Verified invocation facts for this batch:
+  - installed console-script: `bleep=bleep.cli:main` (`setup.py` `console_scripts`) → `bleep <cmd>`.
+  - package module run: `python -m bleep <cmd>` (`bleep/__main__.py` → `bleep.cli:main`).
+  - per-mode sub-CLIs with their own argparse + `__main__` guard (direct module run is valid):
+    `modes/audio.py` (`recon` subparser, guard @ `__main__`), `modes/test.py` (guard @ `__main__`).
+  - the registry exposes **hyphenated** audio verbs only (`audio-recon`, `audio-play`, …); there is
+    **no bare `audio` verb** and **no `test` verb**.
+- **Gates are a regression floor, not a correctness proof.** The Kali baseline (2026-10-26) is fully
+  green *while every DA defect below still exists* — the parity suite does not scan free-form prose
+  examples. So each batch also requires a **human diff review**; "suite green" only proves no regression.
+
+- [x] **DA-A — command-invocation examples (highest priority; the special-exam findings).** (shipped `f6d62f0`, 3.2.1)
+  - `cli_usage.md` — anchor: the line `The \`python -m bleep\` form also works and is equivalent.` under
+    **Method 1**. It is self-referential (G-1.4 `bleep.cli`→`bleep` sweep artifact). Rewrite to contrast
+    the two *real* forms the doc already splits into Method 1/Method 2: `python -m bleep …` (package
+    module run) **vs** the installed `bleep …` console-script (`console_scripts bleep=bleep.cli:main`).
+  - `todo_tracker.md` — anchor: the `[x]` item containing `bleep audio recon` (currently claims both
+    `bleep audio-recon` **and** `bleep audio recon`). Keep the **two genuinely valid** forms to showcase
+    package versatility, and drop the invalid space form:
+    - `bleep audio-recon` — installed console-script / hyphenated registry verb (`capability_registry.py`
+      `audio-recon`), and
+    - `python -m bleep.modes.audio recon` — the module's **own** sub-CLI (`modes/audio.py` argparse +
+      `recon` subparser + `__main__` guard).
+    - Remove `bleep audio recon` (space form): there is **no bare `audio` verb** in the registry.
+  - `changelog.md` — anchor: the `bleep audio recon` occurrence framed as a working command. Correct it
+    to the two valid forms above (console-script `bleep audio-recon` / module run
+    `python -m bleep.modes.audio recon`). *(Supersedes the stale `:12515` cite, which now points at an
+    `adapter_config.py` "Files Added" line — content-anchor, do not use the number.)*
+  - `todo_tracker.md` — anchor: the `bleep test` example. `test` is not a registered command → the valid
+    form is `python -m bleep.modes.test` (`modes/test.py` has argparse + `__main__` guard).
+  - `todo_tracker.md` — anchor: the two rendered `python -m bleep` / `python -m bleep` tautologies
+    (originally one side was `python -m bleep.cli`); de-duplicate to the single correct `python -m bleep`.
+  - Gate: `test_cli_hint_convention.py` + `test_cli_debug_parity.py` green; registry diff of every
+    `bleep <cmd>` head = 0 unknown.
+
+- [x] **DA-B — factual Medium corrections (user + internal docs).** (shipped `f18ec98`/`ffe70f6`, 3.2.1)
+  - Schema v29→v30 — anchor: `version 29` / `v29` strings in `observation_db.md` and
+    `device_type_classification.md` that assert the *current* schema (align to `_SCHEMA_VERSION=30`;
+    leave version-history tables untouched).
+  - `telephony.md` — anchor: the `classic-ofono` SCO lines framing capture as "not installed / future".
+    It ships (`cli/parsers/classic.py` `classic-ofono`, `modes/classic_ofono.py`,
+    `dbuslayer/ofono.py::capture_card_to_wav`); re-state as shipped + add `ofono`/`classic-ofono` to the
+    relationship table + See-also.
+  - **Design-doc status (path corrected).** These live at **`bleep/protocols/`**, not `bleep/docs/` —
+    outside the 97-doc set and the link sweep; flag as colocated-with-code provenance:
+    - `bleep/protocols/l2cap_design.md` — anchor: `Status: **Design**` → **Implemented**
+      (`bleep/protocols/l2cap.py` exists).
+    - `bleep/protocols/obex_design.md` — anchor: `Status: **Design**` → **codec Implemented**
+      (`bleep/protocols/obex.py` exists); `ObexClient` session machine still future.
+  - `menagerie_mode.md` — anchor: `planned \`fauna/bc55.py\``. It is shipped at
+    `bleep/menagerie/fauna/bc55.py` and imported by `bleep/menagerie/symphony_light/codec.py` → drop
+    "planned".
+  - `docs/menura/profiles/plt_v8200.enumeration_2026-10-09.md` — anchor: the `No hf.json` / future-work
+    note; `hf.json` now exists → drop it.
+  - `pairing_agent.md` — **anchor: the `bleep pair` bullet under "New in v2.8.0"** (the flag list that
+    *currently ends* `…--no-connect, --no-trust, --no-profiles`). `bleep pair` (`cli/parsers/pairing.py`)
+    does **not** register `--no-profiles`; it inherits `--no-profile-fallback` from
+    `core/pairing_opts.py`. So **on the `bleep pair` bullet** replace `--no-profiles` →
+    `--no-profile-fallback` (and optionally add the real robustness flags `--pair-retries` /
+    `--quick-pair` / `--connection-mode`). **Do NOT touch** the `bleep classic-connect` and
+    `bleep connect` bullets: their `--no-profiles` is **correct** (`cli/parsers/connect.py:20`,
+    `cli/parsers/classic.py:292`, dest `activate_profiles`). *(Supersedes the stale `:~326` cite, which
+    points at the `classic-connect` bullet — the real target is the `bleep pair` bullet above it.)*
+  - `device_type_classification.md` — anchor: `add_collector(` → `register_collector(` (code truth:
+    `bleep/analysis/device_type_classifier.py::register_collector`).
+  - `observation_db_usage_scenarios.md` — anchor each example by symbol, not line: `run_discovery` →
+    `run_scan__timed`/`start_discovery`; device fields read under `result['device']`; AoI read under
+    `['summary']` with `security_concerns` treated as a **list**; drop `c.mac` (no such column on
+    `characteristics`).
+  - Gate: `test_docs_match_registry.py` green; the two DB docs internally consistent on schema version.
+
+- [x] **DA-C — tracker hygiene (this file).** (shipped `b12525e`, 3.2.1)
+  - Anchor: the heading `### Category 1: Active Bugs and Broken References` → **Resolved** (G-1.1…G-1.5
+    are all `[x]`; G-1.1 confirmed fixed in `modes/test.py`), or move the block to the changelog/archive.
+  - Anchor: the Option-1 block (`T2-3`/`T2-4`/`R5` "Remaining"): these are shipped per `changelog.md` —
+    flip to done (or cross-link ship dates).
+  - Gate: no todo `[x]`/`[ ]` state contradicts `changelog.md` or code for the same feature.
+
+- [x] **DA-D — index coverage & self-containment (`docs/README.md`).** (shipped `1241c60`, 3.2.1)
+  - Add index entries for the orphaned/unlinked docs: `honeypot_reassessment_2026-10-12.md` (orphan —
+    index it or move to `archive/`), `pan_privilege_model.md`, `hfp_target_profiles.md`,
+    `d-bus-reliability.md`, and the `menura/` doc subtree.
+  - Anchor: the `scripts/le_audio_host_setup.sh` reference in `README.md` — flag as project-root /
+    outside-package, mirroring the existing `../bleep_env_report.sh` treatment.
+  - Gate: link sweep = 0 broken; every `docs/*.md` reachable from the hub; self-containment note accurate.
+
+- [x] **DA-E — regen + mechanical Low items.** (shipped `cb4fb03`, 3.2.1)
+  - `api_specification.md` — regenerate §2/§7 via `python bleep/scripts/gen_api_spec.py --write`. The
+    census is **heavily stale** (Kali baseline §5.4: **344→380** module files, **1096→1301** `__all__`
+    exports; `protocols` **7→13 files / 63→226 exports**; new `le_audio/`+`fauna/`; `myrmecocystus/surfaces`
+    4→6; `modes` 78→82) — the generator run resolves §2/§7 deterministically. Then hand-fix only the
+    **non-autogen prose**: §3.12 `**52 symbols**` → **55** (verified: `len(bleep.core.observations.__all__)`
+    = 55); the §2 protocol narrative (ensure `ascs.py`/`bnep.py`/`iso.py` are described, now that the
+    autogen tree lists all 13 protocol modules); reconcile the `__all__`-vs-"public surface" note for the
+    honeypot/PIN functions.
+  - Drifted citations (content-anchor the symbol/heading, not the number): `map_bmessage_format.md`
+    (§7/§9), `mainloop_architecture.md`, `bluez_compat_layer.md`.
+  - Names/paths: `bluez_flavour_register.md` `BluezCompat`→`BlueZCompat`; `menagerie_mode.md`
+    `all`→`all_entries`; `bleep/protocols/obex_design.md` `ble_ops/classic_connect.py`→
+    `ble_ops/classic/connect.py`.
+  - Omissions: `agent_documentation_index.md` add `DatabaseIOHandler`; `myrmecocystus_mode.md` /
+    `myrmecocystus/README.md` add the `pan`/`orchestrate`/`auracast` verbs & `auracast_source.py`/`pan_nap.py` surfaces.
+  - Content nits: `ble_scan_modes.md` passive backoff (real values, not `n/a`); `explore_mode.md`
+    D-Bus path `:`→`_`; `debug_mode.md` `/tmp` log path → `~/.local/share/bleep/logs/debug.log`;
+    `device_type_classification.md` `3.0.0`→`3.1.0`; `changelog.md` version/date typo; todo
+    `ble_ops/classic_*.py`→`ble_ops/classic/*.py` paths; `archive/datetime_utc_migration_plan.md` 28-vs-29 count.
+  - Out-of-package refs: mark `DEBUG_AT_PLAN.md`, `scratchpad/at_audit.py`, `BlueZDocs/*`,
+    `References/psm.yaml`, `learned-memories.mdc`, `augmentation-roadmap.md` as project-root / upstream / absent.
+  - Gate: `gen_api_spec.py --write` produces no further diff on re-run; link sweep = 0 broken; full doc↔code suite green.
+
+- [x] **DA-sign-off** — all five batches closed, every fidelity gate green (doc↔code suite, 0 broken links,
+  schema single-sourced, api-spec regenerated clean, self-containment preserved); fold a one-line VERDICT +
+  date here and a summary entry into `changelog.md`.
+  - **✅ VERDICT (2026-10-27).** DA-A…DA-E all shipped (`f6d62f0` → `cb4fb03`); doc↔code suite **4990
+    passed / 42 skipped / 0 failed**; link sweep **97/97 reachable, 0 broken**; `gen_api_spec.py --write`
+    idempotent; schema single-sourced at `_SCHEMA_VERSION = 30`; self-containment preserved. Released as
+    **3.2.1** (DA pass) atop **3.2.0** (all functional work accumulated since 3.1.0). Two plan line-items
+    were deliberately *not* mechanically applied, with cause recorded in the DA-E commit: the changelog
+    version/date timeline was already internally consistent (no concrete typo), and the `ble_ops/classic_*.py`
+    references in this tracker are historical `[x]` entries recording filenames as they shipped (since
+    reorganized into `classic/`), left as archival history.
+
+## Methodology Visibility & Coverage (MVC) + Signals + Reporting R&D (accepted 2026-11-01)
+
+Operator-accepted R&D programme to raise BLEEP's **visibility and coverage of Bluetooth methodology**
+to the user, plus a signals-subsystem expansion and a point-in-time reporting baseline. Four planning
+docs live at the **project root** (outside the self-contained package, like the other R&D plans):
+
+- **[`../../METHODOLOGY_VISIBILITY_PLAN.md`](../../METHODOLOGY_VISIBILITY_PLAN.md)** — the MVC programme
+  (MVC-1 methodology map · MVC-2 `device-report` coverage+findings+next-step · MVC-3 consolidated
+  engagement report, incl. §5.5 Category-A/B/C report data sources · MVC-4 point-of-use remediation
+  gate). All sign-off decisions accepted 2026-11-01.
+- **[`../../BLEEP_REPORTING_SURFACES_2026-11-01.md`](../../BLEEP_REPORTING_SURFACES_2026-11-01.md)** —
+  point-in-time inventory of every reporting surface (what each provides / omits / constrains),
+  Appendix A = file-producing capabilities, Appendix B = collected-but-not-reported gaps (the data
+  sources MVC-3 must pull). Reference baseline, not a work item.
+- **[`../../SIGNALS_CAPABILITY_PLAN.md`](../../SIGNALS_CAPABILITY_PLAN.md)** — signals subsystem vs
+  BlueZ/D-Bus capability gaps (G1–G12) and staged increments SIG-0..SIG-10 (de-contaminate → unify on
+  the router → multi-char + fd `AcquireNotify` capture → property monitor → persistence →
+  FORWARD/TRANSFORM → reconnect/correlation → reporting hook).
+
+**Recommended order:** MVC-1 → MVC-2 → MVC-3 (MVC-3 reuses MVC-2's builder); MVC-4 parallel (feeds
+MVC-3 bench posture); signals SIG-0 → SIG-1 … after/with MVC. Implementation proceeds increment by
+increment with VV&A.
+
+- [x] **MVC-1 — capability-registry methodology map.** `phase` + `gating` dimension on
+  `cli/capability_registry.py` (companion `_PHASE`/`_GATING` maps merged via `dataclasses.replace`;
+  80 capabilities across 7 phases, 5 capability-gated), `core/methodology.py` composer, new flag
+  `bleep --methodology` (`--json`) in `cli/main.py`, generated `docs/methodology_map.md`
+  (`scripts/gen_methodology_map.py --write`), guard `tests/test_capability_phases.py`. **DONE
+  2026-11-01.** (Surfaced as a top-level flag, not a subcommand → no CLI/debug parity or
+  doc-reconciliation churn.)
+- [x] **MVC-2 — `device-report`: coverage + findings + next-step.** AoI findings (persisted →
+  else `AOIAnalyser.analyse_device(persist=False)`) + a DB-derived coverage checklist (per-gap next
+  command) folded into `modes/device_report.py` (`build_coverage`, `_load_findings`, `_normalize_findings`;
+  `build_device_capability_report` gains additive `coverage`/`findings`/`recommendations` params). Flags
+  `--no-findings`/`--no-coverage`/`--refresh-findings`; read-only, no radio, no DB write (`persist=False`).
+  `tests/test_device_report_coverage.py` (14). **DONE 2026-11-01.**
+- [x] **MVC-3 — consolidated engagement report.** `bleep db report --engagement` prepends an
+  engagement header + bench posture (`capability_report`; `--no-bench` to omit) + per-device
+  capability/coverage/findings (reuses `device_report.build_full_device_report`) + environment coverage
+  roll-up to the aggregate AoI body (superset; default report unchanged). New `modes/engagement.py`
+  (pure `engagement_header`/`coverage_rollup` + renderers; one-way imports, no cycle);
+  `build_full_device_report` extracted in `modes/device_report.py` as the shared per-device path.
+  **§5.5 report data sources** flow via the MVC-2 builder's existing accessors (`get_le_audio_recon`,
+  `get_hfp_observations`, `get_characteristic_timeline`, `get_device_pin_codes`,
+  `get_device_type_evidence`) — wiring + rendering, no new DB plumbing. `tests/test_engagement_report.py`
+  (5). **DONE 2026-11-01.**
+- [x] **MVC-4 — point-of-use remediation gate.** `core/capability_gate.py`
+  (`check_capability`/`require_capability`/`blocked_remediation`; readiness evaluators' authored
+  remediation; stable `BLOCKED_EXIT=3` + `{"event":"blocked",…}` JSON; `CAP_ID_MAP`; never raises).
+  Wired: `cs range` (`bt6.channel_sounding`, replaces bespoke block); `l2cap-listen` privileged PSMs
+  (`< 0x1000` → `net_raw`); LE-Audio ISO verbs (`iso-listen`/`iso-emit`/`stream`) single-source their
+  remediation via `blocked_remediation("le_audio.iso_data_path")` (shared `_iso_blocked`, additive).
+  **Assessed + intentionally not force-wired:** `capture` already emits the exact `setcap cap_net_raw`
+  remediation at its guard; `classic-sco` is backend-aware (BlueALSA daemon **or** raw SCO) so a blanket
+  gate would wrongly block the daemon path — both already meet the goal and rewiring would break their
+  mock-based tests. Tests: `tests/test_capability_gate.py` (13), `tests/test_l2cap_mode.py` (2),
+  `tests/test_cs_mode.py` (updated). **DONE 2026-11-01.**
+- [x] **Flaky-test fix — `test_sco_audio.py::TestPlay::test_no_pace_skips_sleep`.** `hfp_audio.py` gains
+  a patchable module-local `_sleep`; the three SCO sleep patches target `hfp_audio._sleep` not the shared
+  `time.sleep` (the global patch counted stray sleeps from leftover threads under full-suite load).
+  **2026-11-01.**
+- [x] **Signals SIG-0..SIG-10 — PROGRAMME COMPLETE (closed out 2026-12-22).** Per
+  `SIGNALS_CAPABILITY_PLAN.md`. Every child is `[x]`: SIG-0 (de-contam), SIG-1 (auto-route), SIG-2/3/4
+  (multi-char + `--fd` AcquireNotify + notify/indicate), SIG-5 (`monitor-properties`), SIG-6
+  (`signal_events` persistence), SIG-7 (FORWARD/TRANSFORM), SIG-8 (active reconnect — live-validated
+  2026-12-21), SIG-9 (correlation), SIG-10 (reporting), plus SIG-delegation and the SIG-sweep
+  correctness pass [3.7.86]. Live-hardware validation COMPLETE (SIG-8 StartNotify ≥2 cycles on-air;
+  `--fd` fast-fail/transport re-validated 2026-12-22 [3.7.84]). No open child items remain. Future
+  signals work is tracked as its own top-level item, not under this umbrella.
+  - [x] **SIG-0 — de-contaminate `store_signal_capture`** (G9): removed the hardcoded BLE-CTF MAC/
+    UUID/`char003d`/handle-range literals; the function is now device-agnostic (attributes from
+    explicit `device_mac`/`service_uuid`/`char_uuid` or a standard BlueZ path; skips the unattributable
+    rather than fabricating). Helpers `_value_to_bytes`/`_mac_from_path`/`_SOURCE_BY_TYPE`;
+    `tests/test_signals_store.py` (7). **DONE 2026-11-01.**
+  - [x] **SIG-1 (D-SIG-1)** — explicit auto-routing replaces the import-time monkey-patch.
+    `SignalCapture.__post_init__` publishes to the `SignalRouter` (lazy import; `_SIGNAL_AUTOROUTE` flag +
+    `set_signal_autoroute()`); `patch_signal_capture_class()` is now a deprecation no-op shim; eager call
+    dropped from `bleep/__init__.py`. Behaviour-preserving. `tests/test_signal_autoroute.py` (5).
+    **DONE 2026-11-01.** *Remaining G1 piece — delegate `modes/signal.py` output/persistence to the
+    router (de-dup console + notification `DB_STORE`):* **DONE 2026-11-02, see SIG-delegation below.**
+  - **D-SIG-1..4 RESOLVED 2026-11-01** (recommended options): D-SIG-1 explicit hooks (done above);
+    D-SIG-2 add `signal_events` table (SIG-6); D-SIG-3 FORWARD unix-socket+syslog first, MQTT optional
+    (SIG-7); D-SIG-4 `monitor-properties` new top-level verb (SIG-5).
+  - [x] **SIG-2/3/4 — full notification & indication breadth** in `bleep signal` (built on the existing
+    `dbuslayer.characteristic` StartNotify/AcquireNotify/fd/`Flags` primitives): SIG-4 notify-vs-indicate
+    classification (`mechanism_of`, indicate precedence); SIG-2 `--all-notifiable` multi-characteristic
+    session (`collect_targets`); SIG-3 `--fd` lossless `AcquireNotify` transport with auto-fallback to
+    `StartNotify` (`_subscribe_char`). `modes/signal.py` rewritten; parser `--all-notifiable`/`--fd`,
+    optional `char`. `tests/test_signal_notify_indicate.py` (7). **DONE 2026-11-01.**
+  - [x] **SIG-5 (D-SIG-4)** — `monitor-properties` live D-Bus PropertiesChanged monitor (new top-level
+    verb) for a device/adapter sub-tree, across BlueZ interfaces (Device1/Battery1/MediaTransport1/…);
+    `--iface`/`--prop`/`--time` filters; feeds the SignalRouter (PROPERTY_CHANGE). `modes/monitor_properties.py`
+    + full new-command wiring (parser/dispatch/registry/methodology-map/cli_usage). `tests/test_monitor_properties.py`
+    (5). **DONE 2026-11-01.**
+  - [x] **SIG-6 (D-SIG-2) — `signal_events` persistence table** (schema v31; closes G12 — property-change
+    signals get a persistent home). `store_signal_event`/`get_signal_events` (`_signals.py`, exported);
+    `monitor-properties` persists observed property-changes; `char_history` unchanged.
+    `tests/test_signal_events.py` (5). **DONE 2026-11-01.** *Deferred within SIG-6 — the `modes/signal.py`
+    router output/persistence delegation:* **DONE 2026-11-02, see SIG-delegation below.**
+  - [x] **SIG-7 (D-SIG-3) — real FORWARD / TRANSFORM router actions.** FORWARD: `transport` unix-socket
+    (DGRAM→STREAM) or syslog, JSON bytes-safe payload, ROE-safe (never raises); MQTT optional/out of
+    scope. TRANSFORM: `transform_value` (hex/ascii/int_le/int_be/profile) annotates `signal_data`.
+    `signals/router.py`; `tests/test_signal_forward_transform.py` (6). **DONE 2026-11-01.**
+  - [x] **SIG-8 — reconnect resilience** (`bleep signal --reconnect`): reusable `_subscribe_all()` +
+    device property watch (`_install_reconnect_watch`) re-subscribes on reconnect; best-effort,
+    per-char tolerant. `tests/test_signal_notify_indicate.py` (+4). **DONE 2026-11-01.**
+    - [x] **SIG-8 corrected to ACTIVELY reconnect (§3 design, 2026-11-02).** A hardware bench run +
+      btmon proved the original SIG-8 watch (and the interim F1/F2 hardening) was **purely passive** —
+      it never initiated a reconnection, only re-subscribed *if* an external agent reconnected the
+      device (btmon: no 2nd `LE Connection Complete` after the drop). A documentation review found
+      BLEEP already ships an active reconnection engine (`ReconnectionMonitor`/`reconnect_check`,
+      `ble_ops/le/reconnect.py`) that SIG-8 duplicated-but-weaker and never called, **and** a
+      Valgrind-proven mainloop thread-safety constraint (`mainloop_architecture.md`) that forbids the
+      monitor's background thread alongside signal mode's live loop. **Fix:** a minimal watch
+      (`_install_disconnect_watch`) flags `Connected=False` + quits the loop; signal mode then
+      reconnects **synchronously on the main thread with the loop stopped** (`_reconnect_until`, reusing
+      `reconnect_check` — no new reconnect logic), re-resolves proxies, re-subscribes, and resumes for
+      the remaining budget — **keeping retry until `--time`** (operator decision). Deleted the bespoke
+      `_reconnect_action`/`_services_resolved_value`/passive `_install_reconnect_watch`. Unit-tested
+      (`tests/test_signal_notify_indicate.py`); PoCs `poc_reconnect.py` (old passivity) + `poc_s3_reconnect.py`
+      (active reconnect, zero worker threads). **Live-hardware validation COMPLETE (2026-12-21).**
+      **StartNotify transport: active reconnect PROVEN, ≥2 cycles WITH live data** — on-air vs BLE-CTF,
+      600 s window: btmon **12 `LE Connection Complete` + 17 host `LE Create Connection` + 11 `Disconnect
+      Complete`**; log **6× re-subscribe**; data resumed after reconnects (**60 `[NOTIFY]` + 53
+      `[INDICATE]`**). StartNotify = the validated, universal transport.
+      **`--fd` (AcquireNotify) transport — on-air btmon ground-truth 2026-12-22 (supersedes the earlier
+      "two failure modes" note):** **(a) BLE-CTF** — acquire never completes (`NoReply`), firmware
+      absent/malformed CCCD (`hackgnar/ble_ctf`; same non-standard CCCD as GAP 3): a **real** case, now
+      handled by D1 fast-fail. **(b) ESP32-S3 `3C:0F:02:E4:D0:45` "acquire-succeeds-but-fd-silent" was a
+      MISDIAGNOSIS** — with the device emitting, fd delivers **1:1** with on-air HVN PDUs (**30/30**);
+      every "fd silent" window was the device **idle** (full connection + CCCD writes, **0 HVN on-air**).
+      The earlier spike1b `fd=0 / StartNotify=1,3,3` was **device burstiness across sequential phases**,
+      not a BlueZ forwarding gap (no simultaneous btmon had been taken). BLEEP's fd path is correct and
+      **lossless** (fd 30 vs coalescing StartNotify 2 for the same emission). **`--fd` fast-fail (D1) —
+      SHIPPED + ON-AIR VALIDATED `[3.7.84]`:** `--fd-acquire-timeout` (default 5 s → bounded `AcquireNotify`
+      reply via the dbus proxy `timeout=` kwarg) + case-(a) orphan skip-with-diagnostic (BLE-CTF FF16:
+      7.9 s vs ~28 s). **The no-data auto-downgrade (D2/D3b) + `--fd-data-timeout` were built, tested
+      on-air, and WITHDRAWN** (premise disproven; a downgrade would regress a bursty device by trading the
+      lossless fd for coalescing StartNotify on idle gaps). Tests retained in
+      `test_signal_notify_indicate.py` + `test_characteristic_descriptor.py`; evidence in
+      `scratchpad/fd_phase1_onair_20261222_092503/`. See `signal_capture.md` (fd transport) +
+      `SIGNALS_CAPABILITY_PLAN.md` §12.2.
+    - [x] **GAP 3 — FF-series notifications are trigger-driven, NOT a BLEEP defect — CLOSED (2026-11-02).**
+      The two-terminal V&V (`signal --all-notifiable` + `ctf --solve`) produced **26 notifications + 152
+      indications** on the air (btmon `gap3-testing.log`) carrying real flag tokens, **captured by signal
+      mode**. The FF chars use **no standard CCCD** (only Service-Changed `0x2902` writes ever appear); they
+      emit on a **trigger write**. So signal mode's `StartNotify` correctly registers and the absent FF CCCD
+      write is expected — a passive listener just needs an external trigger. Operator hypothesis confirmed;
+      no signal-mode change. Diagnostic `diag_notify_cccd.py` retained.
+  - [x] **SIG-9 — correlation surfacing.** `correlate_signal_events()` groups persisted `signal_events`
+    into per-device temporal clusters (durable/queryable; complements the in-memory
+    `DBusEventAggregator` chains). Exported; `tests/test_signal_events.py` (+2). **DONE 2026-11-01.**
+  - [x] **SIG-10 — reporting hook.** `device-report` (and the MVC-3 engagement report, via the shared
+    builder) folds in a signal-activity summary (`build_signals_summary` from `get_signal_events`),
+    attached as `report["signals"]` + rendered. `tests/test_device_report_coverage.py` (+1).
+    **DONE 2026-11-01.**
+  - **Signals programme SIG-0…SIG-10 COMPLETE (2026-11-01).**
+  - [x] **SIG-delegation — `modes/signal.py` output/persistence delegated to the router (2026-11-02).**
+    Signal-mode no longer writes `char_history` directly: a **session-local** `SignalRouter` with a
+    single `NOTIFICATION → DB_STORE` route (`_build_persistence_router`) is the sole persistence path,
+    while the console/JSON emit stays owned by signal-mode (the only printer → de-duplicated). A local
+    router (not the global one) is used deliberately so there is exactly one persistence route and no
+    dependency on the global default config's unrelated side effects, which makes a double-write
+    structurally impossible. *(Investigation finding: there was **no** pre-existing double-write —
+    `characteristic._record_notification` only appends to an in-memory list and nothing constructs a
+    `source="notification"` `SignalCapture`, so signal-mode's explicit insert was the sole writer; the
+    risk was purely prospective.)* **D-A1 decision:** stored attribution now carries the characteristic's
+    real `parent_service_uuid` (threaded through `_subscribe_all`) instead of the former empty
+    `service_uuid` — a strict improvement; nothing downstream keyed on the empty value (verified).
+    `_make_value_dispatch` extracted to module scope for testability.
+    `tests/test_signal_delegation.py` (3). **DONE 2026-11-02.**
+  - [x] **SIG-sweep — correctness sweep of `bleep/signals/` — DONE `[3.7.86]` (2026-12-22).** Inline
+    review (router + capture_config), each finding PoC-proven and checked vs prior art (P4, SIG-7).
+    **Fixed:** (#1) `save_config` was a non-atomic truncate-rewrite → now `temp+os.replace` (P4 had
+    hardened only the router **data** sink, never the **config** writer); (#2) `_save_csv`/`_save_json`
+    mutated the routed `signal_data` in place (`value`→hex) — since `process_signal` shares one dict
+    across all matching routes, a SAVE before a TRANSFORM corrupted the TRANSFORM (PoC: `[SAVE,TRANSFORM
+    int_le]` → `'deadbeef'` not `4022250974`); both now serialize from a local copy, file output
+    byte-identical. **Added:** (#3) opt-in `SignalFilter(strict=…)` — default False keeps the permissive
+    "absent scoped field still matches" behaviour (no signal dropped), strict=True makes an absent field
+    a non-match (precise FORWARD egress). **Investigated, no change:** integrate re-entrancy (sole caller
+    is once-guarded); `_save_json` O(n²) reload (deliberate crash-safety trade). **Doc fix:**
+    `dbus_debugging_methods.md` "FORWARD/TRANSFORM are stubs" corrected (shipped SIG-7 [3.4.32]).
+    `tests/test_signals_sweep_fixes.py` (11).
+- [x] **Scan / Survey / AoI / Reporting correctness sweep — DONE (Phases A–D) 2026-12-22.** Follow-on to the
+  signals sweep, focused on scanning/enumerating/reporting on devices in the immediate area (AoI/Survey).
+  Plan + triage in `SCAN_SURVEY_AOI_CORRECTNESS_SWEEP_PLAN.md` (dimensions D1-D7; Phases A-D). Triage
+  ranked the top candidates: `analysis/adv_dissect.py` (densest AD parser — malformed/truncated-AD edge
+  cases), ~44 broad-excepts in survey/aoi/report (silent-device-drop audit), address-type/cross-adapter
+  dedup, reporting aggregation accuracy. Subsystem is mature + well-tested (~25 adv/identity test files;
+  `le_adv_report.py` already bounds-guarded) → sweep targets edge cases, not happy-path. **Phase A
+  (advert decode & identity) recommended first.** Each phase: inline review + PoC + VV&A before fixes.
+  **UPDATE 2026-12-22: Phases A–D COMPLETE** — A2 (addr-subtype) `[3.7.87]`, B clean, C2 (score dedup)
+  `[3.7.88]`, D-pair-1 (`--pair-teardown`) `[3.7.89]`.
+- [x] **Protocols parsing sweep — DONE `[3.7.90]` (2026-12-22).** Parse-density-triaged + deep-read the
+  inbound-peer decoders of `bleep/protocols/`. Layer is well-defended (avrcp/bnep/iso/ascs/cs/le_adv_report/
+  decode_app_params/sco_mon/core6_decode/l2cap all bounds-check before unpack). One fix **P-OBEX-1**:
+  `ObexHeader.decode` crashed with IndexError on a truncated U8 header (and silently misparsed a truncated
+  U32) on the inbound-peer path (client response + server request). Now raises the decoder's typed
+  ValueError (consistent with its length<3/envelope guards), U32 rejected not misparsed; well-formed
+  unchanged. Triple-pass VV&A confirmed the truncation-tolerance tests are sub-codec (unaffected).
+  `tests/test_obex_client.py` (+3). IrOBEX 1.5 §2.1 cited.
+- [x] **Mesh correctness sweep — DONE 2026-12-22 (CLEAN, no code change).** Finding: **BLEEP has no mesh
+  provisioning crypto to sweep** — k1/k2/s1, AES-CMAC/CCM and the ECDH confirmation all run inside BlueZ's
+  `bluetooth-meshd`; `bleep/mesh/` is purely D-Bus wrappers + `org.bluez.mesh.*` service skeletons that
+  exchange provisioning *parameters* and receive callbacks (node/network/management/element/application/
+  proxy_solicitation do zero raw byte-parsing). The one byte-handling surface BLEEP owns is the
+  **access-layer codec** (`access.py`): opcode encode/decode (1/2/3-octet + vendor CID), 12-bit key-index
+  packing (§4.3.1.1), access-PDU split/build, and the inbound Config-Server status/list parsers
+  (`parse_composition_data_status` + `parse_*_status`/`_list`). **All CLEAN** — every `unpack_from` is
+  length-guarded, truncation is flagged not raised, and the 12-bit key-index pair math is round-trip-fuzz
+  **PoC-proven** (2000 cases) + the opcode codec round-trips. Spec-cited (Mesh Profile §3.7.3.1/§4.2.1/
+  §4.3.1.1; BlueZ config-model.h; Zephyr key_idx_pack_pair). 25 codec tests (framing 10 + access 15).
+  **Deeper re-sweep 2026-12-23 (`[3.7.97]`):** re-ran with a larger PoC (200k random/edge inputs × 14
+  parsers → 0 crashes; opcode + single/list key-index + composition-data `num_sig`/`num_vendor`
+  round-trips all exact), added a **consumer check** (`mesh_provision.py` guards on `"error"`; opcodes
+  valid-by-construction) and an **error-mapping check** — all 10 `org.bluez.mesh.Error.*` constants
+  verified against authoritative BlueZ `doc/mesh-api.txt` (`Abort` not `Canceled`, `NotSupported` not
+  `NotImplemented`; 8 others verbatim). Still **0 correctness bugs**. One cosmetic nit fixed (N1):
+  `parse_beacon_status` reused `_ON_OFF` so an out-of-spec Beacon `0x02` rendered `"not_supported"`;
+  Secure Network Beacon is off/on only (§4.2.3.1) → now its own `_BEACON_STATE`, any other octet
+  `"reserved"` (raw value preserved; Proxy/Friend keep real `0x02`→`not_supported`). +3 beacon asserts.
+- [x] **LE Audio BASE/LTV decoder sweep — DONE `[3.7.91]` (2026-12-22).** Swept the BASE/LTV decoders in
+  `ble_ops/le_audio/recon.py` (`_walk_ltv`, `parse_base`, `parse_codec_specific_config`, `parse_metadata`,
+  `parse_broadcast_receive_state`, `parse_pac_records`, `parse_sirk`, `parse_broadcast_audio_announcement`).
+  **Clean** — a fuzz PoC (32,632 calls: every truncation prefix of plausible BASE/BRS seeds + 4000 random
+  blobs) found **0 crashes**; all parsers length-guarded + degrade to `{"truncated": True}` (cited to
+  BAP/BASS + BlueZ bap.c/bass.c/ascs.h). One defence-in-depth hardening: `_codec_id` read `blob[0]`
+  directly (IndexError on empty) — now guards `len<5 -> {"truncated": True}`, consistent with the module;
+  no live bug (all 3 callers already guarantee 5 bytes). `tests/test_le_audio_recon.py` (+1).
+- [x] **Classic SDP/AT/HFP decoder sweep — DONE 2026-12-22 (CLEAN, no code change).** Swept the inbound
+  decoders of `bleep/ble_ops/classic/`: the recursive binary **SDP data-element** parser
+  (`sdp_native.read_element` + `_parse_ssa_response`) and the **AT/HFP text** parsers
+  (`hfp_state.parse_brsf/parse_cind_test/parse_cind_values/parse_ciev/ciev_indicator/parse_chld`,
+  `hfp_commands.parse_at`), plus the `sdptool` text/XML output parsers (`sdp._parse_records`,
+  `_parse_xml_record`). **All clean** — two fuzz PoCs: SDP binary **12,080 calls** (seeds + every
+  truncation + 6000 random blobs) → **0 unexpected exceptions** (only typed `SdpParseError`/`SdpError`;
+  depth-limited, every length/value bounds-checked, callers catch with per-record isolation); AT text
+  **35,119 calls** (malformed AT + 5000 random noise) → **0 crashes** (regex-guarded `\d+` captures make
+  `int()` safe). `_parse_records` wraps `int()` in try/except; `_parse_xml_record` raises `ParseError` but
+  its sole caller catches it (`except ET.ParseError: continue`, per-record skip → no live bug). Latent-
+  fragility observation (left as-is, caller-catch is the established pattern): `_parse_xml_record` relies
+  on the caller guarding `ParseError`. Cited to SDP Vol 3 Part B §3.3/§4.7; HFP 1.9 AT grammar.
+- [x] **Provenance / citation review (`bleep/` scope) — DONE 2026-12-23 (STRONG, minor hygiene pass).**
+  Exhaustive-review treatment of how `bleep/` tracks references/citations/incorporations so a user can
+  VV&A the evidence. Scope = the `bleep/` package only (R&D-root `*_PLAN.md` etc. explicitly excluded).
+  **Verdict: provenance is strong and systematic** across every layer — spec citations (`Vol X Part Y §Z`
+  / `Mesh Profile §` / Assigned Numbers), public upstream code named by repo+file+license (BlueZ,
+  PipeWire SPA, `hegdi/libldacdec` MIT, `WillyBilly06/LHDC-V5-Decoder` Apache-2.0; clean-room decoders
+  **referenced + shelled out, never copied**), reference data (`bt_ref/*.json` + `update_*.py` refresh
+  tools from SIG `public/assigned_numbers`), and a model ledger (`core6_decode_provenance.md`). Magic
+  numbers are sourced inline (`pcap.py` libpcap `0xa1b2c3d4`, `adv_spam.py` Continuity/Fast Pair/Swift
+  Pair) — my initial "un-sourced magic numbers" finding was **disproven** (grep false-negative). Two
+  low-severity hygiene items fixed, all within `bleep/`: **(P-2)** removed the 3 `memory bti-*` private-
+  memory provenance pointers in `audio_codec.py` (each kept its public source); **(P-1)** added an
+  authoritative **"Provenance & external references"** convention section to `docs/README.md` labelling
+  every out-of-tree breadcrumb class (`*_PLAN.md`/`*_RUNBOOK.md`/`*_HANDOFF.md`/`*_ROADMAP.md`/
+  `*_ANALYSIS*`/`*_RESEARCH_*`/`memory bti-*`) as R&D-root records **not distributed** with the package +
+  never the sole provenance, and explicitly labelled the 3 doc sites that cited a PLAN without an external
+  marker (`sco_audio.md`, `hfp_emulation.md`, `cli_usage.md`). 110 `.py` breadcrumb occurrences are now
+  labelled-by-convention (no fragile 110-site churn; all were design/status pointers, not provenance
+  defers — verified). Docs/comment-only, no behaviour change, no version bump. Out-of-`bleep/` note:
+  `tests/test_v5_lhdc_render_fidelity.py:32` still has a `memory bti-*` pointer (left as-is — outside the
+  `bleep/` scope).
+  **⚠ P-1 approach SUPERSEDED 2026-12-23** (operator VV&A): labelling breadcrumbs "(R&D root)" was wrong —
+  `bleep/` docs must be *self-contained*, pointing at **nothing** at the R&D/root level. See the
+  self-containment plan below; P-1's README convention note + the 3 doc labels are corrected there.
+- [x] **DOC SELF-CONTAINMENT — remove all R&D/root pointers from `bleep/` (incorporate knowledge inline). DONE `[3.8.0]` (2026-12-23).**
+  P0 README reframe + P1 non-status docs (`0e1230c`); P2 code — 127 doc pointers + 5 `bti-*` memory
+  pointers across 62 `.py` (`26a9511`); P3 status-doc clear-deferral scrub (`c2c68c7`); P4 `y` bump
+  3.7.97→**3.8.0**. Acceptance met: 0 out-of-tree `.md`/`bti-*` refs in `bleep/` code + non-status docs;
+  changelog/todo retain only historical narrative (Category-D opt 1). R&D-root files untouched. **Problem:** `bleep/` references ~59 R&D-root `.md` docs in ~295 places (112
+  code, 183 docs). The self-contained-docs principle (and operator directive) requires each site to
+  **incorporate the required knowledge inline, then drop the R&D/root pointer** — so the package references
+  nothing outside itself. **Scope guards:** edit `bleep/` only; R&D-root files are read-only *sources*,
+  **never modified** (they have a separate project-root documentation process); `tests/` excluded (sibling
+  of `bleep/`); root tooling scripts (`*.sh`, already labelled "outside the package") are tooling, not
+  docs — out of scope; **incorporate before removing** (no knowledge lost). **Per-category treatment:**
+  (A) genuine knowledge-deferral (6 non-status doc sites + any code defers) → read the R&D source, write a
+  self-contained inline version, remove the pointer; (B) breadcrumb (knowledge already inline) → remove the
+  pointer, keep the inline spec/repo source; (C) code design/status pointer (`§`, `S-3`, `I4`, `CS-2`) →
+  state the rule self-contained inline, remove the pointer; (D) status docs changelog/todo (173 refs,
+  Category-D = **option 1**) → scrub only knowledge-deferrals ("Detail/decisions: X", "See X §n for the
+  thread"); keep pure historical narrative ("found while writing X"). **Phases:** P0 correct the superseded
+  P-1 (reframe README note to "provenance is always inline"; replace the 3 doc labels with incorporation);
+  P1 the Category-A incorporations; P2 code breadcrumb/design-pointer removal by subsystem; P3 status-doc
+  deferral scrub; P4 bump the **`y`** (3.7.97 → **3.8.0**, a documentation-self-containment milestone) +
+  extend the versioning note + acceptance. **Acceptance:** `grep` for the R&D-`.md` pattern in `bleep/`
+  returns 0 in code + non-status docs, and only historical narrative in changelog/todo; imports/tests
+  green; triple-pass per phase; footer-clean. **Report all work for final VV&A before committing.**
+- [x] **Behavioural / flow correctness review (state machines, not parsing) — DONE 2026-12-22.** New
+  class of review (vs the parse-sweeps): lifecycle/state-machine logic the unit tests didn't exercise.
+  **Arc result: 6 subsystems reviewed, 5 bugs fixed, 3 came back clean.** (1) HFP AG state machine —
+  B-HFP-1 `[3.7.92]` + B-HFP-2 `[3.7.93]` (call/callheld indicators); (2) HFP MITM relay — clean; (3)
+  enumeration connect/resolve/retry — B-ENUM-1 + B-ENUM-2 `[3.7.94]` (transient-retry infinite loop +
+  max_attempts=None TypeError); (4) reconnect monitor — B-RECON-1 `[3.7.95]` (stop can't prevent a
+  post-stop reconnect); (5) pairing-agent flow — clean (3 documented nits); (6) classic SDP/RFCOMM connect
+  lifecycle — clean. The bugs clustered in hand-rolled state-indicator logic and thread/stop lifecycles;
+  the three most-tested/mature modules (MITM, pairing agent, RFCOMM/SDP) were clean. Details per sub-item
+  below.
+  **B-HFP-1 FIXED `[3.7.92]`:** the HFP-AG `_recompute_call_indicators`
+  computed `call` from active-only + `callheld` binary, contradicting its own `CIND_RANGES["callheld"]=(0,2)`
+  and HFP §4.34.2 (verified vs the ESP-IDF `esp_hf_call_status_t`/`esp_hf_call_held_status_t`). Holding the
+  sole call (`AT+CHLD=2`) wrongly reported call=0,callheld=1 (held call looked ended) → now call=1 (active
+  OR held), callheld 0/1/2. `test_hfp_ag_tells.py` (+2). **B-HFP-2 FIXED `[3.7.93]`:**
+  `_h_answer`/`_h_dial` set `call`/`callheld` directly instead of recomputing from the call list, so
+  answering an incoming call while another is held leaves `callheld` stale (reports 2, should be 1). Fix =
+  route those handlers through `_recompute_call_indicators` (single source of truth). Observations (not
+  bugs): incoming calls are scenario-driven (not an AT handler); SLC ordering is lenient (honeypot choice).
+  **HFP AG state-machine review COMPLETE 2026-12-22:** beyond B-HFP-1/B-HFP-2 (call/callheld), the rest
+  is clean — codec negotiation (`+BAC`/`+BCC`/`+BCS`, spec-cited HFP 1.8 §4.11, int-guarded, correct
+  OK-then-+BCS ordering + offer/confirm/re-offer), volume (`+VGS`/`+VGM`), `+CMEE`/`+COPS`/`+CCWA` — all
+  int-guarded, no state bugs. +CIEV emission is the scenario engine's job (correct). Both fixes verified
+  vs the ESP-IDF HFP reference impl + the AG's own `CIND_RANGES`.
+- [x] **HFP MITM relay behavioural review — DONE 2026-12-22 (CLEAN, no code change).** Reviewed the
+  highest-risk logic in `ble_ops/classic/hfp_mitm.py`: the **CIND-index translation** (`CindTranslator`/
+  `translate_ciev` — remap `+CIEV` indices between the phone's and headset's divergent `AT+CIND=?` orders),
+  the relay directions (`_relay_ag_to_hf`/`_relay_hf_to_ag`), semantic-vs-transparent modes, SLC-handshake
+  local-answering, and the call-presentation bridge (`_bridge_phone_presentation`). **All correct** —
+  `_down` is 1-based (`i+1`, matches `+CIEV`), case-insensitive, drops out-of-range/downstream-absent
+  indicators; `make_mitm_relay` wires phone=upstream/headset=downstream correctly; CIEV remap applied only
+  AG→HF in semantic mode (transparent forwards verbatim); handshake answered locally HF→AG; the bridge
+  re-enables CLIP/CCWA on the phone to cover the locally-terminated-SLC gap, guarded. PoC'd translate_ciev
+  across 10 divergent-order cases (0 failures); already covered by `test_hfp_mitm.py` (48 tests). On-air-
+  proven 2026-12-17/18.
+- [x] **Enumeration connect/resolve/retry lifecycle behavioural review — DONE 2026-12-22 (2 bugs fixed,
+  [3.7.94]).** Reviewed `ble_ops/le/connect.py::connect_and_enumerate__bluetooth__low_energy`.
+  **B-ENUM-1 (infinite loop, FIXED):** the outer loop's transient-retry path (`InProgress`/`Failed`)
+  looped `sleep(1); continue` with no bound → a persistently-transient peer/controller spun forever,
+  hanging the enum on one target (reachable via `max_attempts>1`: scan_modes=2, internal=5). Capped at
+  `_MAX_TRANSIENT_RETRIES`=15 (transient still doesn't burn a `max_attempts` retry; persistent now raises).
+  **B-ENUM-2 (TypeError on failure, FIXED):** aoi forwards `max_attempts=None` (le/unknown) → `None>1` /
+  `attempt<None` TypeError on failure paths; normalized at the function top (None/0/neg→1).
+  `_wait_for_services` (R1 stale-ACL recovery) reviewed = already well-bounded (one recovery + one re-poll,
+  gated on is_connected). Tests: test_enum_connect_retry_bounds.py (+6).
+- [x] **Reconnect monitor lifecycle behavioural review — DONE 2026-12-22 (1 bug fixed, [3.7.95]).**
+  Reviewed `ble_ops/le/reconnect.py::ReconnectionMonitor`. **B-RECON-1 (reconnect-after-teardown, FIXED):**
+  the backoff was a non-interruptible `time.sleep(delay)` with no `_stop_event` re-check before
+  `device.connect()`; since `device.disconnect()` calls `stop_monitoring()` *before* `Device1.Disconnect()`,
+  a stop mid-backoff (delay>1s, attempt≥2) let the join(1.0) return while the thread slept, then the thread
+  woke and **reconnected the device the caller just tore down**. Fixed with `_stop_event.wait(delay)` +
+  break (and interruptible poll waits). External check: BlueZ Device API = client-side reconnect is the
+  client's job (no competing Connect() auto-reconnect); Event.wait returns True on set. **Disproven candidate:**
+  a thread-leak (monitor never stopped) — false, `stop_monitoring` is called from device_le disconnect/release.
+  Tests: test_reconnect_monitor_stop.py (+2, negative-control-validated).
+- [x] **Pairing-agent flow behavioural review — DONE 2026-12-22 (CLEAN, no code change).** Reviewed the
+  decision + lifecycle core of `dbuslayer/agent.py` + `agent_io.py`. **Decision logic correct end-to-end:**
+  the Agent1 void methods (`RequestConfirmation`/`RequestAuthorization`/`AuthorizeService`) raise
+  `RejectedException` (`_dbus_error_name="org.bluez.Error.Rejected"` — canonical) on a False callback, so a
+  reject reaches BlueZ; `ProgrammaticIOHandler.request_confirmation/authorization` return the registered
+  callback's value else `auto_accept`; `create_io_handler("programmatic", auto_accept=…)` applies auto_accept
+  after construction (the `__init__` `self.auto_accept=False` is a correctly-overridden default). The honeypot
+  `_build_honeypot_pair_callbacks` latch (`pending`/`device`) correctly prevents reject+cancel double-emit and
+  attributes a device-less `Cancel()` to the last requester. Registration singleton (`ensure_default_pairing_agent`)
+  + `register`/`unregister` (finally-based object un-export) sound. Well-tested (test_honeypot_pairing.py).
+  **Nits (no fix — documented/gated):** (a) passkey/PIN honeypot callbacks don't reject on auto_accept=False
+  (scoped to confirmation/authorization by design; default io=NoInputNoOutput never invokes them); (b)
+  ensure_default reuse path doesn't update auto_accept on a reused global agent; (c) `unregister()` leaves
+  `_is_registered=True` if `UnregisterAgent` raises (object still un-exported by the finally).
+- [x] **Classic SDP/RFCOMM connect lifecycle behavioural review — DONE 2026-12-22 (CLEAN, no code change).**
+  Reviewed the socket/connect/teardown chain: `rfcomm.py::open_rfcomm_channel` (try/finally shutdown+close),
+  `_prepare_rfcomm_link`, `connect.py::classic_rfccomm_open` (`sock.close()` on **every** OSError path before
+  retry/raise — no leak on connect failure), `rfcomm_open_with_profile_release` (bounded ENOMEM/EBUSY/
+  profile-release retries; EACCES/EPERM/ELOOP fast-fail to avoid worsening the LMP auth throttle;
+  `_disconnect_profile` best-effort-guarded), and `sdp_native.py::SdpClient` (context-managed, idempotent
+  close, no leak when connect() raises). Error propagation layered correctly (OSError propagates with sockets
+  already closed; best-effort helpers never raise). Extensively tested (test_rfcomm_enomem.py pins the retry
+  bounds + socket handling; test_rfcomm_bind/test_sdp_goep_psm pin SDP-empty/SDP-error). No leaks, no unbounded
+  retries, no lifecycle bugs.
+
+### BLE-CTF mode issues — SEPARATE TRACK (surfaced during the GAP-3 V&V, 2026-11-02; NOT part of signals)
+
+**CONSOLIDATED STATUS (updated 2026-11-02): ✅ COMPLETE — BLEEP solves the FULL board, `Score:20/20`
+confirmed by `gatt-enum` on Kali.** The last two flags landed as: **Flag-1** (`solve_literal_flags` →
+literal `12345678901234567890`, →19) and **Flag-15** (`sudo -E … --bdaddr-method csr` CSR BCCMD spoof,
+`aca16920583e42bdcf5f`, 19→20). The device's own `gatt-enum` flag-number labels confirmed FF09 is **not** a
+flag (Flag-8's write target) and Flags #1 (literal) / #4 (GAP Device Name) are the two non-FF flags — the
+full map is in `ble_ctf_mode.md` § "Device reference & solver matrix". Target device: BLE-CTF
+`CC:50:E3:B6:BC:A6` (ESP32). Two validation hosts: **WSL2/RTL8761BU/Python-3.12** (gatttool backends,
+unprivileged) and **Kali/CSR+RTL8761/Python-3.14** (native raw-ATT, CSR BD_ADDR spoof, sudo). The
+**authoritative device map + per-flag solver matrix live in `bleep/docs/ble_ctf_mode.md`** (§ "Device
+reference & solver matrix") — the single source of truth; this block is the status summary.
+
+> **✅ RE-CONFIRMED 20/20 on the primary bench (2026-12-01).** `sudo -E python -m bleep ctf --solve
+> --advanced --device CC:50:E3:B6:BC:A6` on this host (CSR hci0/1 + RTL8761 hci2/3/4, **Python
+> 3.14.10**) took the live BLECTF **0/20 → 20/20 (+20 this run)** — the first full-board solve on
+> this bench (the earlier 14/20 cap here is **lifted**: Python is now 3.14+ so the native raw-ATT
+> LE-L2CAP path runs, and the CSR BCCMD BD_ADDR path is available). GATT phase: **16 newly solved**
+> (incl. **Flag-13 `char0045`** multi-notify capture) + 1 already / 5 deferred; advanced: **MTU**
+> `b1e409e5a4eaf9fe5158` (native), **NOTIFY/Flag-18** `fc920c68b6006169477b` (native raw-ATT),
+> **PROPERTIES/Flag-19 `char0053`** `fbb966958f07e4a0cc48` (native split), **BD_ADDR/Flag-15**
+> `aca16920583e42bdcf5f` (CSR). This closes the CTF-D/CTF-E "PENDING confirm run" items below —
+> **Flag-13 and Flag-19 both score on-air.** (`test_ctf_engine.py` 50/50; full suite 7107 green.)
+
+- **Readable flags (FF03–FF08, FF0A, FF0B, FF0C/0D/0E, FF0F/10/11, FF14, FF17):** `solve_ctf_live`
+  discovery engine (read hint → classify → act → submit, score-verified). Includes device-name
+  `md5("BLECTF")`, twitter `md5("hackgnar")`, GAP name, the notification/indication capture classes.
+- **Flag-13 (FF0F multi-notif) + Flag-17 (FF14 write-then-read):** solve over BlueZ but were timing-flaky
+  (solved, not every run). Now have a **scoped, outcome-driven retry backstop** in `solve_ctf_live`
+  (`_RETRY_BACKSTOP_CHARS = {char0045, char004f}`): the whole mechanic (`_solve_one_char`) is re-run until
+  the score moves (bounded by `_BACKSTOP_ATTEMPTS`), with a settle pump after FF14's write and a
+  `_score_after_submit` that absorbs the device's score-update lag (a live run showed FF17 returning the
+  stale hint as `no_flag` and FF13 racing the score read). An earlier *acquisition-driven* pass
+  (`_acquire_with_backstop`) was the wrong shape and was replaced. Other chars keep single-attempt
+  behaviour; `submitted_no_delta` is never re-run.
+- **Flag-16 (FF13 MTU):** native raw-ATT MTU exchange (Py3.14, `solve_mtu_flag`) → gatttool fallback.
+- **Flag-18 (FF15):** `solve_notify_flag` — **triggered raw-ATT notification capture** (write-trigger +
+  passive ATT listen) for a char that advertises no notify flag / no CCCD. Native (Py3.14) or gatttool.
+  The general capability is `ble_ops/le/att_notify.py` + `signal --raw-att`; see
+  `TRIGGERED_ATT_NOTIFY_CAPTURE_PLAN.md`.
+- **FF16 ("So many properties!"):** `solve_properties_flag` — SPLIT flag: read half + triggered-
+  notification half, raw-ATT reassembly (both orders, score-verified). Backstops the flaky BlueZ capture.
+- **Flag-15 (FF12 BD_ADDR):** `solve_bdaddr_flag` CSR BCCMD spoof — **validated on Kali** (`hci0` is CSR):
+  `sudo -E python3 -m bleep ctf --solve --bdaddr-method csr` → spoof→connect→read→submit→restore, 18→19.
+  On RTL8761BU (WSL) mgmt Set-Public-Address is `0x0c Not Supported` → that host cannot solve Flag-15.
+- **Flag-1 ("Gimme"):** `solve_literal_flags` — the real 20th flag. Its token is a **literal** from the
+  challenge description (`12345678901234567890`), not read from any char, so the read-driven engine never
+  submitted it. Submitted score-verified in the connected phase. Shipped; one `--solve` to confirm 20/20.
+  **(Correction: the earlier `solve_write_brute_flag` aimed at FF09 was a misdiagnosis — FF09/`char0039` is
+  NOT a flag, it is Flag-8's write target ("write 0xC9 to handle 58"); the brute challenge is Flag-9 =
+  FF0A/`char003b`/`0x3c`, already handled by the `brute` class. Reverted; verified against the full
+  camercu/jasper/lessonsec flag list 2026-11-02.)**
+
+**Key reusable insights (hard-won this session — see ble_ctf_mode.md for detail):**
+1. **These ESP32 BLE-CTF chars lie about their properties:** FF15 advertises no notify yet notifies on a
+   write-trigger; FF09 advertises write-only yet returns a byte on read. Classify by *behaviour*, not the
+   advertised `Flags` — and BlueZ gates subscription on those Flags, so the raw-ATT layer is required for
+   the unadvertised-notify class.
+2. **Observability ceiling:** the device exposes only an aggregate score. `no_flag` / `submitted_no_delta`
+   are ambiguous (already-solved vs wrong). Per-flag state is only visible by solving from a reset device.
+3. **Host/backend matrix:** native raw-ATT needs Python 3.14+ (LE L2CAP CID sockets); Py3.12 falls through
+   to gatttool. gatttool was unreliable for the FF16 notification where native succeeded. CSR controllers
+   do BD_ADDR spoof (CSR BCCMD); RTL8761BU cannot (mgmt `0x0c`).
+4. **Probe-first paid off:** two hypotheses were *disproved* by reading first — `char004f` is not raw-att
+   notify; `char0039`'s `c9` read is not a flag token — avoiding two wrong "fixes".
+
+- **Signals/reconnect work (the original thread): COMPLETE + green** (SIG-0…10, delegation, §3 reconnect,
+  GAP-3 closed). The CTF track is this separate effort.
+
+Found while using `bleep ctf --solve` as the GAP-3 notification trigger. Orthogonal to the signals work;
+reviewed for VV&A.
+- [x] **CTF-A — interactive shell ran the OLD broken solver. FIXED 2026-11-02.** Extracted
+  `_run_live_solver(device)` (`modes/blectf.py`) and pointed the interactive `auto-solve`/`solve-all` verbs
+  **and** the `ctf --solve` CLI path at it, so all three use `solve_ctf_live` (score-verified) instead of the
+  pre-Phase-2a `auto_solve_flags`/`blectf.solve_all` that wrote hint-words and scored 0/20. Removed the dead
+  `auto_solve_flags` import. (`blectf.solve_all` left defined but now unreferenced.)
+- [x] **CTF-B — log flood on Flag-10. FIXED 2026-11-02.** The two `[INFO] Direct insert into database…`
+  logs in `ble_ops/le/ctf.py` (the `char003d` "Read me 1000 times" path + the generic BLECTF read) demoted
+  from `LOG__GENERAL` to `LOG__DEBUG` — no more 1000-line floods.
+- [x] **CTF-B2 — SIG-0 de-contamination of `ble_ctf__read_characteristic` backup insert. DONE 2026-11-07.**
+  The read path's two "Direct database insert as a backup" blocks no longer fabricate a hardcoded
+  `CC:50:E3:B6:BC:A6` MAC or assume FF-series service UUIDs. New module helpers `_persist_ctf_read()`
+  (attribute from the live device's real `address` + resolved UUIDs; **skip** — never fabricate — when
+  attribution is absent; ROE-safe) and `_service_uuid_for_char_uuid()` (resolve the parent service from
+  the device's real GATT tree, no prefix assumption). **Behaviour-preserving on the validated path:** on
+  the real BLE-CTF device the resolved values equal the former literals, and the score-verified solver
+  reads the score live from the device (never from `char_history`), so the extra device-agnostic inserts
+  cannot affect a solve. The *redundant insert itself* is intentionally **kept** (its removal stays
+  deferred to a pass that can re-prove 20/20 on the ESP32). `tests/test_ctf_decontam.py` (8); existing CTF
+  suites green (83 passed/2 skipped). Mirrors the SIG-0 `store_signal_capture` de-contamination.
+- [x] **CTF-C — handle-based indication flags: it's the TRIGGER, not the subscribe. FIX v2 VALIDATED
+  (2026-11-02).** An isolated `ctf --solve` + full `gatt-enum` confirmed the fix: **`char0041` and
+  `char0047` now solve** (were `no_flag`), score **10 → 12/20**. The GATT dump proves the layout — Flag-12
+  hint `FF0D`/char0041 (read-only) → emitter `FF0E`/char0043 (read/write/**indicate**, value handle 0x0044);
+  Flag-14 hint `FF10`/char0047 → emitter `FF11`/char0049 (read/write/**indicate**, value handle 0x004a). v2
+  subscribes **and** triggers the writable declaration char (`char{value_handle-1}` = char0043/char0049),
+  which fires the indication. `char0043`/`char0049` now correctly show `deferred` (they are the emitter
+  chars, read back `01`, not scored flags). *First fix attempt (v1) targeted the value handle + `.handle`
+  matching — wrong (no such D-Bus object; regressed char0043/0049) — reverted.* Confirmed via gatt-enum.
+  **Remaining unsolved are SEPARATE, pre-existing classes (not CTF-C), newly clarified by the dump:**
+  - `char0045` (Flag-13 multi-notif) `submitted_no_delta` + `char0053` (Flag-19 "so many properties")
+    `no_flag` — SELF-subscribe multi-notification **extraction** yields the wrong token (both writable, the
+    capture fires but the pure-hex concatenation mis-extracts). Phase-2b/2e extraction issue.
+  - `char002f` (Flag-3 "MD5 of Device Name") `error` + `char0015` (Flag-4, GAP Device Name) `read_error` —
+    the md5-of-device-name / GAP-read path.
+  - `char004f` (Flag-17 "Write+resp 'hello'") + `char0051` (Flag-18) — write-variant classes.
+  - `char004b` (Flag-15 BD_ADDR), `char004d` (Flag-16 MTU) — deferred by design (Phase 2d, hardware).
+  *(Original v2-pending notes retained below for history.)*
+  *First fix attempt was WRONG and was reverted.* Two isolated single-terminal `ctf --solve` runs + the
+  BLEEP `debug.log` corrected the diagnosis:
+  - BlueZ exposes these characteristics as D-Bus objects named by **declaration handle**
+    (`service0028/char0041`, `char0043`, `char0047`, `char0049`) — there is **no `char0044`/`char004a`
+    object**, so the v1 fix (target the value handle + match `.handle`) didn't resolve and **regressed
+    `char0043`/`char0049` from solved → `no_flag`**. The original `value_handle-1` subscribe target was
+    already correct.
+  - The real bug: `debug.log` shows `char0041`/`char0047` writes **fail** (read-only hint chars) while
+    `char0043`/`char0049` writes **succeed** (the writable notification chars). The capture used
+    `trigger=SELF` (the read-only hint char), so the trigger write silently failed and the device never
+    fired → `no_flag`.
+  - **Fix v2:** for "Listen to handle 0xNNNN", subscribe **and** trigger `char{value_handle-1}` (the
+    writable declaration char), not `SELF`. Reverted the value-handle/`_resolve_notify_target` change.
+    Unit-tested (`tests/test_ctf_engine.py`). Should solve all four (char0041/0043/0047/0049).
+  - **Lesson:** the v1 root-cause ("char0049 is Flag-17's hint char") was wrong — char0049 is the writable
+    notification char; the handle layout needed the live `debug.log` to read correctly.
+  - **PENDING:** isolated single-terminal `ctf --solve` on a reset device to confirm char0041/0047 now
+    score (expect ~14/20). `char0045`/`char0053` `submitted_no_delta` remain most-likely already-solved;
+    `char002f`/`char0015` (md5-name/device-name) are a separate read path.
+- [x] **CTF-D — multi-notification extraction (Flag-13 / Flag-19). ✅ CONFIRMED ON-AIR 2026-12-01**
+  (primary bench; `ctf --solve --advanced` 0/20→20/20 — Flag-13 `char0045` scored in the GATT capture
+  phase, Flag-19 `char0053` `fbb966958f07e4a0cc48` via the native split solver). The PENDING confirm
+  run below is satisfied. DIAGNOSED from live `[capture]` payloads (2026-11-02); Flag-19 timing fix
+  landed.**
+  - **Flag-13 (char0045) — NOT a bug; already-solved.** Every capture returns `c9457de5fd8cafe349fd` (the
+    device's own emitted flag; `_clean_hex` correctly strips the trailing `0x00` seen in `payload[0]`).
+    `submitted_no_delta` is because the score already counts it — the arithmetic confirms it: 11 solved this
+    run + Flag-13 carried = 12/20. Extraction is correct; no change needed.
+  - **Flag-19 (char0053) — TIMING bug, fixed.** The flag is split into two slow chunks:
+    `07e4a0cc48` + `fbb966958f` = `07e4a0cc48fbb966958f`. One capture got both (reconstructs fine); another
+    got only the first half → `no_flag`. Cause: the `"so many properties"` hint lacks `"multi"`, so it only
+    got a fixed **6 s** window and the second half didn't arrive. **Fix:** `_capture_flag` now pumps in
+    `_CAPTURE_SLICE_S` slices with **early-exit** once a flag is reconstructable, **re-triggers each slice**,
+    and uses a uniform **12 s** budget (`_extract_flag` extracted; the `"multi"` duration heuristic removed).
+    Single-notification flags still return instantly.
+  - **Also landed earlier (CTF-D v1):** `_clean_hex()` (trailing-`0x00` tolerance) + consecutive-repeat
+    collapse + `[capture]` DEBUG logging — all confirmed correct against the live payloads.
+  - Unit-tested (`tests/test_ctf_engine.py`). **Flag-19 UPDATE (2026-11-02):** the re-trigger-each-slice
+    approach did **not** score on an isolated run — reverted to **trigger-once** + sliced pump (re-trigger
+    likely restarts the device's emission at the first chunk and starves the second half). **PENDING:**
+    confirming run + the `[capture] char0053` payloads if it still fails.
+- [~] **CTF-E — remaining non-capture flags toward a complete BlueZ/D-Bus solve (2026-11-02).**
+  - [x] **Flag-3 (`char002f`, "MD5 of Device Name").** md5-name solver read `char0015` (errors here); now
+    takes the name from BlueZ `Name`/`Alias` (`device.get_name()`/`get_alias()` = "BLECTF"), falls back to
+    `char0015`, score-verified. `md5("BLECTF")[:20]` expected. Needs confirm run.
+  - [x] **Flag-17 (`char004f`) — SOLVED (confirmed 2026-11-02).** The slot reads `d41d8cd98f00b204e980\x00`
+    (a 20-hex flag + the device's trailing NUL); `_plan_for_hint`'s anchored submit regex rejected it →
+    deferred. Fixed by stripping the trailing NUL/whitespace before classifying. Live `ctf --solve`:
+    `char004f` ✓ solved.
+  - [x] **Flag-19 (`char0053`) — SOLVED (confirmed 2026-11-02).** FF16's read rotates between the hint and a
+    leftover half-chunk (`fbb966958f`); the latter deferred, so the capture never ran. Fixed: a short
+    pure-hex read (6–15 chars) now classifies as capture, so `07e4a0cc48fbb966958f` is reassembled from the
+    notifications (trigger-once). Live `ctf --solve`: `char0053` ✓ solved. **Score 12 → 14/20.**
+  - [~] **Flag-3 (`char002f`) — still unsolved; `BLECTF` candidate added.** The `[md5_name]` log showed
+    BlueZ reports the device Name as **`devname123`** (not `BLECTF`), and `md5("devname123")` did not score
+    (my earlier "md5 of BLECTF" claim was never even tried by the score-verified engine). Added `"BLECTF"`
+    (the ESP32 BLE-CTF default name) as a score-verified candidate alongside `get_name`/`get_alias`/char0015.
+    **Need a confirm run**; if still no_flag, the device's original (pre-rename) name is required.
+  - [x] **Flag-18 (`char0051`), Flag-4 (`char0015`). ✅ SOLVED ON-AIR 2026-12-01** — Flag-18 via the
+    native raw-ATT NOTIFY solver (`fc920c68b6006169477b`); Flag-4 `char0015` (GAP Device Name) scored in
+    the GATT phase (`[✓] char0015: newly solved`). Both part of the bench 20/20 run.
+  - [x] **Flag-15 (`char004b`, BD_ADDR) / Flag-16 (`char004d`, MTU) — WIRED into `--solve`.** `ctf --solve`
+    now runs the Phase-2d solvers (`solve_bdaddr_flag`/`solve_mtu_flag`) after the GATT solve, so one
+    command attempts all 20; they own their own connection and degrade gracefully (`operator_command`) when
+    privileges are missing. (Privileged — may need sudo/`CAP_NET_RAW`/`CAP_NET_ADMIN`.)
+  - [~] **Flag-16 (MTU) — PROBE-FIRST root-caused on this host (2026-11-02).** The run used
+    `method='gatttool'` and failed. **Probe finding (corrects an initial wrong suspicion):** the native
+    raw-ATT path (`att_raw.AttClient`, the *proven* path — live-validated 2026-10-13 on the CSR/Kali host,
+    15/20) genuinely **requires Python 3.14+** for LE L2CAP CID sockets. Verified by probe on this host
+    (Py 3.12.3): a 2-tuple L2CAP bind works, but the **3-tuple `(addr,psm,cid)` and 4-tuple fail**
+    (`cid`/`bdaddr_type` unsupported before 3.14) — so the `att_raw` guard + "needs Python 3.14+" docs are
+    **correct** (I did *not* relax them). On 3.12 gatttool is the only avenue. **Changes:** (a) the swallowed
+    native exception is now logged (`[mtu] native raw-ATT path unavailable: …`) so the Py-3.14 cause is
+    visible instead of a silent fallback; (b) `_mtu_via_gatttool` upgraded to the documented **interactive**
+    form (pexpect: connect→wait→`mtu 444`→wait→`char-read-hnd`) with the piped form as fallback — the
+    one-shot/piped form races the async exchange. **Clean path: run the lab host on Python 3.14+** →
+    the native MTU solver (already proven) works unprivileged. Tests: `test_ctf_advanced_solvers.py`
+    (piped + interactive/pexpect-mocked).
+  - [~] **Flag-16 interactive gatttool READ confirmed; added the missing SUBMIT (2026-11-02).** Live run:
+    the interactive gatttool path **read the flag `b1e409e5a4eaf9fe5158`** (the fix worked), but
+    `solve_mtu_flag` returned `solved: None, "submit via engine"` and **nothing submitted it** — a real
+    gap (the GATT engine never gets the MTU flag). **Fixed:** `_submit_flag_via_gatttool(mac, flag)` writes
+    the flag to FF02 (`_H_SUBMIT`) and verifies the FF01 score delta (submission needs no MTU 444), and
+    `solve_mtu_flag`'s gatttool branch now submits + reports `solved`. **Needs a confirm run** → expect
+    Flag-16 to score (15 → 16/20). Tests: `test_ctf_advanced_solvers.py` (+2).
+
+## Strategic R&D prep packages (options 1 & 4) — decisions pending (2026-10-22)
+
+Prep for the two large frontier capability classes (per operator roadmap: done after options 2+3).
+Both are decision/staged-plan docs; no code yet (each gated on a decision/hardware).
+- [x] **Option 1 — LE-Audio Tier-2/ISO (the audio data plane).** `LE_AUDIO_TIER2_ISO_PLAN.md` — decision
+  package + staged build T2-0→T2-7 (ISO sockets → CIS/BIS capture + LC3 decode → ASCS active → BIS
+  sniff/BCode → broadcast-assistant injection → rogue-source R5), each VV&A'd + live-validatable on the
+  3 BT5 radios. **D-T2-1 RESOLVED 2026-10-22** — there is no `CONFIG_BT_ISO` symbol; ISO is the BlueZ
+  `KernelExperimental` ISO-socket runtime feature (`scripts/le_audio_host_setup.sh`), now ENABLED. **Build
+  underway:** T2-0 (`iso-probe`), T2-1 (`iso-listen` BIS sink), T2-2 (`capture`), T2-6a (`iso-emit` BIS
+  source) all shipped + live-validated (self-contained real-audio BIS loopback works). **Since shipped
+  (reconciled 2026-10-26 against `changelog.md`):** T2-3 ASCS control-plane (2026-10-23), T2-4 BIS
+  sniff/BCode (2026-10-24), and T2-6b full rogue BASE+BIG source (2026-10-23 — R5-a `iso-emit --base`
+  + R5-b `auracast --with-audio`). **Remaining: only the T2-3 CIS *audio-data* capture, which is
+  hardware-blocked/deferred.** See `changelog.md`.
+- [x] **Option 4 — external-attack frontier (MITM + sniff/jam).** `EXTERNAL_ATTACK_FRONTIER_PREP.md` —
+  **GATT MITM proxy (A-4) is now hardware-unblocked** (5 controllers; no kernel, no external radio) →
+  staged M-0→M-4 (clone → relay → hooks → replay → export), strict `--authorized` ROE. Class-B
+  sniff/jam/hijack (B-1..B-4) needs an external radio (Micro:Bit/nRF/Ubertooth) — **D-EXT-2** hardware call.
+- [ ] **Decisions for the operator:** ~~D-T2-1 (kernel rebuild → unlock Tier-2)~~ **RESOLVED** (ISO
+  enabled via `KernelExperimental`, no rebuild) · D-EXT-1 (build the MITM line now) · D-EXT-2 (external
+  sniffer hardware).
+- [ ] **Option 5 — Bluetooth 6.0 Channel Sounding (CS) — secure fine ranging (PBR + RTT).** R&D plan
+  package: [`CHANNEL_SOUNDING_PLAN.md`](../../CHANNEL_SOUNDING_PLAN.md) (root) + reference
+  [`channel_sounding.md`](channel_sounding.md) + [`channel_sounding_enablement_matrix.md`](channel_sounding_enablement_matrix.md)
+  + probes [`channel_sounding_poc/`](../../channel_sounding_poc/). **No code yet.** 14 LE CS HCI
+  commands (`0x2089`–`0x2096`) / 8 LE-Meta subevents (`0x2C`–`0x33`); feature bits 46/47/48; mirrors
+  the raw-HCI/readiness/CLI pattern of periodic-adv + LE-Audio. Staged CS-0 (detection/readiness, no RF,
+  buildable now) → CS-1 (passive `0x31`/`0x32` decode) → CS-2 (active `cs range`, `--authorized`,
+  **[HW]**) → CS-3 (GATT Ranging-Service `0x185B` recon). **Keystone guardrail — the marketing-label
+  trap:** the lab RTL8761BU `0bda:a760` enumerates as USB "Bluetooth 6.0 Radio" but reports **HCI/LMP
+  5.1** → NOT CS-capable; gate on `0x2089`/FeatureSet bit 46, never on product strings/version labels.
+  **Triple-gated** (controller < 6.0, kernel < 7.0, BlueZ < ranging-profile) → BLOCKED on every current
+  bench. **Decisions:** D-CS-0 (acquire a CS-radio pair — nRF54L15-DK ×2) · D-CS-1 (build Tier CS-0 now,
+  hardware-free) · D-CS-2 (raw-HCI `mgmt 0x5B` route vs the unreleased BlueZ ranging profile).
+  **Broader Core-6.0 survey** (the other five 6.0 features — Monitoring Advertisers [extends the
+  existing `advmon`], ISOAL unsegmented-framed [extends LE-Audio Tier-2], DBAF, LL Extended Feature
+  Set, Frame Space Update): [`BLUETOOTH_6_CAPABILITY_SURVEY.md`](../../BLUETOOTH_6_CAPABILITY_SURVEY.md)
+  — all share the same HCI-6.0-controller gate; prepare-now = detection/passive-decode/readiness.
+  **R&D planning (2026-10-28):** [`CAPABILITY_DASHBOARD_PLAN.md`](../../CAPABILITY_DASHBOARD_PLAN.md)
+  (unified `bleep --capabilities` consolidating `--check-env`/`--le-audio-readiness`/`--bt6-readiness` +
+  framework hardening: shared env-probe/I-1 sweep, spec-extraction tool) ·
+  [`DBAF_ISOAL_DECODE_PLAN.md`](../../DBAF_ISOAL_DECODE_PLAN.md) (hardware-free Core-6.0 passive decoders:
+  DBAF decision PDUs/data, ISOAL unsegmented-framed). **DBAF-0 + ISOAL-0 + DBAF-1 SHIPPED**
+  (DBAF-1 2026-10-31: on-air `ADV_DECISION_IND` Decision Data decode in `protocols/dbaf.py`, once
+  **Vol 6 Part B** was captured; live validation still needs 6.0 adv traffic). **ISOAL-1 SHIPPED
+  2026-10-31** — framed ISO Data PDU Segmentation-Header + segment walk (`protocols/iso.py`,
+  `parse_segmentation_header`/`parse_framed_pdu`) pinned from **Vol 6 Part G** (Figure 2.3 read from the
+  embedded capture figure); live wiring into `iso-listen`/`capture` needs a 6.0 framed ISO source. **The
+  DBAF/ISOAL passive-decoder set is now complete** (DBAF-0/DBAF-1/ISOAL-0/ISOAL-1); only live 6.0-traffic
+  validation remains. **Capture wiring SHIPPED 2026-10-31** — `protocols/core6_decode.py` is a
+  layer-aware dispatcher and `bleep capture --decode` folds the **HCI-layer** pair (DBAF-0 + ISOAL-0)
+  into a `core6_decode` summary (runnable now); the **on-air/LL** pair (DBAF-1 + ISOAL-1) is staged for a
+  sniffer-pcap consumer, NOT wired into the host HCI capture (the controller resolves decisions and does
+  ISOAL reassembly itself, so the host HCI stream cannot carry those structures). Layer map +
+  `§`-provenance audited in [`core6_decode_provenance.md`](core6_decode_provenance.md). **Mesh scoping (2026-10-28, updated
+  2026-10-31):** `bleep/mesh/` is a thin, offline-tested D-Bus client over BlueZ `bluetooth-meshd`
+  (`org.bluez.mesh`) — provisioning/management front-end only; NO own mesh crypto/network-or-beacon
+  capture; **`create-network` + `import` now wired** (2026-11-01: `mesh create-network` over
+  `Network1.CreateNetwork` and `mesh import` over `Network1.Import`, both yielding a token via
+  `JoinComplete` — the network/token bootstrap is now BLEEP-native, leaving only `bluetooth-meshd`
+  startup external); live meshd validation deferred (MESH-3).
+  **Config-Client recon now present** (offline `config-build`/`config-decode` codec + live read-only
+  `mesh config` Config-Server-enumeration verb over `DevKeySend`, MESH-3 for the live session;
+  `node-reset` excluded as destructive) — so Config-Server enumeration is addressed within meshd's
+  cooperative API. Still-absent attack/recon gaps: provisioning MITM, relay/network-layer + beacon/PB-ADV
+  sniffing, access-layer capture (meshd's cooperative API can't observe/inject at adv/network/beacon
+  layers — these need a raw radio).
+  Design/plan spin-outs (hardware-free to build): [`BT6_READINESS_DESIGN.md`](../../BT6_READINESS_DESIGN.md)
+  (unified `--bt6-readiness`, probe-not-version + the HCI-version `0x0e`=6.0 reconciliation vs the
+  `ControllerCaps.version` "14=BT5.2" comment) · [`MONITORING_ADVERTISERS_PLAN.md`](../../MONITORING_ADVERTISERS_PLAN.md)
+  (Core-6.0 Monitoring Advertisers over the shipped `advmon`; MA-1 adds attacker arrival/**departure**
+  to honeypot tracking, buildable now on BT5). **MA-0 + MA-1 SHIPPED 2026-10-28** (`advmon_backing`,
+  `controller_is_bt6`, `monitoring_advertisers_readiness`, `dbuslayer/presence.py`;
+  `tests/test_advmon_backing.py` + `tests/test_presence_monitor.py`); **MA-2/MA-3 remain [HW]**.
+  **MA-0 LIVE-VALIDATED 2026-10-28** on the WSL RTL8761BU (`backing=host`, exp-blocker cleared, after
+  `ENVIRONMENT_RND_SETUP.md` §2–§3). **`--bt6-readiness` B6-0 SHIPPED 2026-10-28** (`bt6_readiness()` +
+  `print_bt6_readiness()` + flag; `tests/test_bt6_readiness.py`; CS + Monitoring-Advertisers rows live,
+  other four detection-stubs BLOCKED pending opcode detection). All six BLOCKED on current benches (no
+  6.0 controller). **B6-2 SHIPPED 2026-10-28** — page-aware FeatureSet decoder (`le_feature_pages`/
+  `feature_bit`/`page0_featureset`, `tests/test_feature_pages.py`) for the LL Extended Feature Set
+  (192-bit pages); forward-proofs CS bit-46 + bits beyond 63. **Remaining: B6-1** (DBAF/ISOAL/
+  Frame-Space live opcode detection — needs Core 6.0 Vol 4 Part E opcode verification; HW-gated live).
+  **Shipped 2026-10-28 (hardware-free):** MA-1 `advertise-monitor start --presence` (live-validated on
+  hci0; arrival/departure → observation DB → myrmecocystus feed) + I-1 cleanup; **CS-0a**
+  `le_features_support_channel_sounding` (bits 46/47/48); **CS-1a** `bleep/protocols/cs.py` (CS HCI
+  constants + builders + 0x2089/0x31/0x32 parsers; host-feature bit corrected 32→**47** per kernel
+  patch); **CS-3** `bleep/ble_ops/ranging_recon.py` (Ranging Service 0x185B GATT recon). Tests:
+  test_cs_protocol, test_ranging_recon, test_presence_monitor, test_advmon_backing. **Remaining CS:**
+  CS-2 (active `cs range` driver) + MA-2 — HW-gated on a 6.0 CS-radio pair.
+
+## GATT MITM proxy (A-4 / EXTERNAL_ATTACK_FRONTIER_PREP.md) — M-0..M-4 DONE 2026-10-22 (line complete; M-5 optional)
+
+Hardware-unblocked (5 controllers; no kernel, no external radio). Strict `--authorized` ROE on every
+impersonation/transmit path. Staged M-0→M-4.
+- [x] **M-0 — clone fidelity (`mitm clone`).** `ble_ops/le/gatt_clone.py` (`enumeration_to_gatt_facet`
+  + `normalise_device_enumeration`: live GATT enum → servable `gatt` facet, flags filtered to the
+  serveable subset, read values captured, malformed entries skipped). `gatt-server --gatt-facet-file`
+  serves an arbitrary facet (fails closed). `mitm clone <target> --authorized [--serve-adapter]
+  [--out] [--no-serve] [--no-read]` connects + enumerates the target, writes the clone facet, and
+  serves it as a decoy with the target BD_ADDR spoofed. Tests: test_gatt_clone.py + test_mitm_clone.py.
+- [x] **M-1 — relay core (`mitm relay`).** `ble_ops/le/gatt_relay.py` (`GattRelay` + `UpstreamTarget`:
+  pure relay brain — relay_read/relay_write proxy to the live target, upstream notifications captured +
+  pushed down; every op → transcript + event bus `gatt-mitm`). `gatt_server._RelayChar` +
+  `build_relay_app_from_facet` + `_select_gatt_app` relay branch (reuses the one serve loop).
+  `mitm relay <target> --authorized` connects upstream + serves the relay-backed clone (BD_ADDR spoofed).
+  Tests: test_gatt_relay.py + test_mitm_relay.py.
+- [x] **M-2 — intercept hooks (`mitm relay --rewrite/--block-write/--drop-notify`).** `GattRelay.add_hook`
+  + `Decision` (PASS/REPLACE/DROP), ordered hooks on read/write/notify (DROP short-circuits, REPLACE
+  transforms, a raising hook is skipped); captures `modified`/`dropped`/`original_hex`. Declarative
+  `build_hooks_from_specs`; a bad `--rewrite` is refused. Behavior-preserving for M-1 when no hooks.
+- [x] **M-3 — record → replay (`mitm relay --record` + `mitm replay`).** `GattRelay(transcript_path=…)`
+  streams each op to JSONL (crash-safe); `load_transcript`/`iter_replayable_writes`/
+  `replay_transcript_writes` replay captured writes against a target (`mitm replay <t> --target --authorized`,
+  skips hook-dropped by default). ROE: replay writes to a real device → --authorized-gated.
+- [x] **M-4 — transcript export (`mitm export`).** `render_transcript(fmt=text|json|hexii)` (+reuses
+  `debug_utils.hexdump`); read-only, no device contact.
+- [x] **M-5 (optional) — Bad-BT BLE-HID injection** (S4) — **ALREADY SHIPPED as A-16 / `hid-attach`**
+  (DONE + triple-pass reviewed 2026-10-01; see P4 BLEShark roll-up below). BLE HID-over-GATT (HOGP) +
+  Classic BR/EDR + DuckyScript compiler (`modes/hid_attach.py`, `dbuslayer/hid_gatt.py`,
+  `ble_ops/le/hid_keyboard.py`/`hid_classic.py`). Remaining = close-out, NOT build:
+  `BAD_BT_BLE_HID_PLAN.md` — **M5-1 on-host live validation** (never operator-run), **M5-2 HOGP
+  encryption-flag fidelity + bond cleanup** (gated on M5-1), **M5-3 optional extends** (consumer/mouse,
+  layouts, persona spoof, honeypot/MITM hand-off).
+- Live clone/relay/replay are operator-run (need a real LE target on the bench). **GATT MITM line
+  LIVE-VALIDATED vs BLECTF 2026-10-22** (clone/relay/export; 3 real-HW bugs fixed — see changelog).
+
+## Multi-adapter honeypot live-validation sprint (option 2) — tooling ready 2026-10-22; operator live runs pending
+
+Live-proof the built-but-unproven multi-adapter honeypot code on the 5-antenna Kali bench. Tooling shipped;
+the live runs are operator-attended (fold each VERDICT back here on sign-off).
+- [x] **Tooling** (2026-10-22): `scripts/multi_adapter_honeypot_probe.sh` (G6 orchestrate across adapters →
+  per-adapter capture VERDICT + bundle; verdict logic validated offline); `HW_VALIDATION_RUNBOOK.md` host block
+  refreshed to the 5-antenna bench + a §MA sprint section (MA-1 G6 orchestrate, MA-2 G5 `--mimic-identity`,
+  MA-3 item-3 auracast honeypot). No `bleep/` code change (G5/G6 already built + unit-tested).
+- [x] **MA-1 (G6) live — PROVEN ON-AIR 2026-12-20 (GATT across hci2/hci3/hci4).** Orchestrator served
+  all three BT5 radios; ≥2 captured independently with correct per-adapter tagging — hci4: connect×2 +
+  disconnect×2 + pair_complete (de-anonymized the OnePlus RPA → identity `78:ED:BC:23:67:96`); hci3:
+  pair_request (RPA `53:55:A8:9D:3E:FD`); all adapters restored. **UX lesson:** one `--personality`
+  advertises the *same* GAP name on every adapter, so the phone keeps landing on one radio — for the
+  attended run, serve one `myrmecocystus gatt --adapter hciX --name IOT-HCIX` per adapter (distinct
+  names) sharing one `BLEEP_EVENT_LOG`; capture still tags by adapter. (classic-on-hci0/hci1 portion not
+  re-run.)
+- [x] **MA-2 (G5) live — persona SLC VALIDATED 2026-12-20 (PLT V8200 → AG honeypot on hci0/CSR).** Full
+  HFP SLC against `oneplus_15r` (`AT+BRSF`/`AT+CIND`/`AT+XAPL → +XAPL=iPhone,2`; 21 captured events).
+  **Findings:** (a) HFP-AG registered via `ProfileManager1.RegisterProfile` = **system-wide, not
+  adapter-scoped** → `--mimic-identity --adapter hciX` mimics only that adapter's name/CoD but the
+  profile accepts on any adapter (PLT bonded on both hci0/hci1 connected via hci1 and saw the unmimicked
+  `kali #2`); (b) **CSR CoD mimic doesn't stick** (`0x400104` not persona `0x5a420c`); (c) leading-`\x00`
+  AT → spurious ERROR — **FIXED [3.7.81]** (`dispatch()` strips C0 control bytes). Dedicated-controller
+  happy-path not shown live (headset won't fresh-SSP-pair to CSR — bench limit, not code).
+- [x] **MA-2 follow-up (a) — adapter-scoped acceptance: DONE [3.7.82], ON-AIR PROVEN.** When
+  `--mimic-identity`/`--spoof-address` is set, `classic-spp register` **refuses persona sessions arriving
+  on a non-mimicked adapter** (`_off_mimicked_adapter()` + `_on_connect` guard in `classic_profiles.py`):
+  logs a `rejected_off_adapter` capture + closes the socket before serving. Fail-open (no mimic → no
+  scoping; unparseable path → not refused). 4 unit tests. **Proven on-air 2026-12-20** (mimic on hci0, PLT
+  bonded hci1 reconnected via hci1 → `hfp/rejected_off_adapter` {connected_adapter=hci1}, no SLC served;
+  pre-fix this served a full SLC under `kali #2`). **Honest limitation (documented):** keeps the honeypot
+  identity-coherent + captures the attempt, but does NOT hide the **ACL-level device-name** tell (read
+  before the profile connection) — needs a deployment action (non-mimicked adapters non-connectable) or
+  mimic-on-all-adapters.
+- [x] **MA-2 follow-up (b) — CSR CoD-mimic limitation: DOCUMENTED** in
+  `bleep/docs/honeypot_decoy_fidelity.md` §7. The persona `class_of_device` doesn't persist on CSR
+  controllers (live reads `0x400104` Computer+Telephony, not Phone `0x5a420c`): HFP-AG registration adds
+  the Telephony service bit but the Phone major/minor is reverted (CSR rejects mgmt Set-Device-Class;
+  bluetoothd re-asserts its CoD over a direct HCI write). Remedies: serve on a non-CSR radio, pin CoD in
+  `main.conf [General] Class`, or accept the tell (name + SDP/SLC fidelity still hold). Controller/stack
+  limitation, not a BLEEP defect.
+- [~] **MA-3 (item 3) live — V-RA1 emit-airborne + V-RA4 restore PROVEN ON-AIR 2026-12-20.**
+  `scripts/auracast_honeypot_probe.sh hci3 hci2 hci4` (persona `lab_auracast_demo`, bid `0xB1EE95`):
+  btmon on the emit radio captured the full train — `Service Data: Broadcast Audio Announcement (0x1852)`
+  + `Basic Audio Announcement (0x1851)` + `LE Set Extended/Periodic Advertising Parameters/Data/Enable`;
+  coarse watch saw 13 observer hits; all adapters restored (hci3 force-restored by the harness).
+  **Still open — V-RA3 (decoy BASS capture):** needs an **external Auracast Broadcast Assistant** (or any
+  GATT client to write BASS Control Point `0x2BC7` on the decoy) — hardware-gated, not available on the
+  bench. Verdict reads INCOMPLETE only for that reason.
+
+## Rogue-Auracast-source honeypot (item 3) — SOFTWARE COMPLETE R0–R5 (R0–R4 2026-10-22; R5/ISO 2026-10-23); operator live run remains
+
+Plan: `ROGUE_AURACAST_HONEYPOT_PLAN.md` (triple-pass reviewed + corrected — F-plan-1: BASS receive-states
+are GATT, so the BASS/Scan-Delegator **GATT decoy is the PRIMARY capture surface** (R2); passive monitor
+(R2b) is coarse/secondary). Reuses the Phase-2c emitter + the GATT-server honeypot + menura facets.
+- [x] **R0 — menura `broadcast` persona facet** (2026-10-21): `load_broadcast()` + `MimicryProfile.broadcast`
+  /`has_broadcast()`; synthetic lab persona `profiles/lab_auracast_demo/broadcast.json` (BLEEP-AURACAST /
+  0xB1EE95, synthetic/captured=false; ROE non-impersonating). +5 tests; suite 4633/41/0.
+- [x] **R1 — emit-lure surface + serve callable** (2026-10-22): `surfaces/auracast_source.py` (auto-discovered,
+  `cli_subcommand="auracast"`) + `modes/myrmecocystus_auracast.py::run_source` (persona flag>facet>default →
+  `--authorized`+capability gate → `PeriodicAdvEmitter` → `log_event("auracast","emit",…)` → transmit, SIGTERM-safe).
+  CLI `myrmecocystus auracast …` + debug-twin handoff. Reuses emitter/load_broadcast/event_log/sigterm-teardown
+  (no duplication). +9 tests (`tests/test_myrmecocystus_auracast.py`) + surface set/count → 4; suite 4641/41/0.
+- [x] **R2 (PRIMARY capture) — BASS/Scan-Delegator GATT decoy** (2026-10-22): `profiles/lab_auracast_demo/gatt.json`
+  (service 0x184F + control-point 0x2BC7 write + two 0x2BC8 receive-state slots) served by the EXISTING gatt-server
+  honeypot (`myrmecocystus gatt --personality lab_auracast_demo`) — no new server code; the control-point write is
+  auto-captured as gatt/write. New `recon.parse_bass_control_point` decodes it (Add Source → our Broadcast_ID;
+  Set Broadcast_Code → captured BCode; Modify/Remove; Remote Scan Start/Stop). +7 tests; suite 4648/41/0. Pure GATT,
+  no ISO. *Follow-on (optional): wire parse_bass_control_point into the `myrmecocystus events` display (R2-work-1).*
+- [x] **R2b — passive coarse monitor** (2026-10-22): `watch_observers` + pure `select_new_observers` —
+  baseline→`passive_scan`→diff→log new advertisers as `auracast/observer` (coarse; NOT receive-states/syncs —
+  that's the R2 decoy). The "watch" role for R3. +3 tests.
+- [x] **R3 — orchestrated emit/decoy/monitor** (2026-10-22): new `orchestrator.role_worker_factory` ({adapter:(target,args)})
+  + `_orchestrate_auracast`/`_auracast_role_map` (emit=run_source, decoy=gatt_server.run+gs_action=start, monitor=watch_observers;
+  per-role args via parse_as_cli). CLI `myrmecocystus orchestrate auracast --emit-adapter/--decoy-adapter/[--watch-adapter]
+  --authorized`. +5 tests (factory + gate/role-map/dispatch/CLI); suite 4656/41/0.
+- [x] **R4 — live harness + docs** (2026-10-22): `scripts/auracast_honeypot_probe.sh` (serve orchestrate auracast +
+  btmon + operator-driven decoy write + decode captures + VERDICT + bundle); `myrmecocystus events` now decodes BASS
+  control-point writes (`_bass_capture_decode` — folds in R2-work-1); docs `myrmecocystus_mode.md`. +1 test; suite 4657/41/0.
+  **Item 3 SW COMPLETE (R0–R4).** Remaining: operator live run (`auracast_honeypot_probe.sh` + an external assistant).
+- [x] **R5 — Phase-B BIS audio data plane** — **SHIPPED 2026-10-23** as T2-6b: `le-audio iso-emit --base`
+  (R5-a, full discoverable Auracast source) + `myrmecocystus auracast --with-audio` (R5-b, delivers real
+  BIS audio). ISO enabled via `KernelExperimental` (not kernel-gated). Remaining: operator live run only.
+
+## LE-Audio — close the Phase-1 Auracast discover→sync→BASE loop (item 1) — DONE 2026-10-21
+
+Phase-1 broadcast **discovery** already existed (`analysis/adv_dissect.py` → 0x1852 Broadcast_ID +
+`[auracast bid=…]` tag, wired into scan/survey/db, unit-tested) but was never proven against a real
+source. Reviewed-and-confirmed: **do not rebuild discovery** — only prove + wire the loop.
+- [x] Offline emit↔discover guard (CI): `tests/test_auracast_emit_discover.py` — the emitter's 0x1852
+  output decodes through the discovery path to the same Broadcast_ID (+ scan tag, no false positive;
+  has_base correctly false). Pins emit↔discover against drift.
+- [x] Live discovery stage in `scripts/periodic_emit_loopback.sh` (V-D0): a passive `scan` on the RX
+  radio surfaces the emitter's `[auracast bid=…]` before broadcast-sync — one run now validates
+  **discover → sync → BASE** end-to-end (7th arg `discover` s; 0 skips). Docs: `le_audio.md`.
+  Suite 4628/41/0. **✅ Live-validated (operator, 2026-10-21):** loopback reported `V-D0 discovery: yes
+  (0x112233 via scan)` + V-E1..V-E4/AC-3 byte-match PASS + AC-4 restored — discover→sync→BASE proven in-lab.
+
+## LE-Audio Phase 2c — periodic-adv BASE emitter (Option-D loopback) — COMPLETE + LIVE-VALIDATED (2026-10-21)
+
+Resolves the Phase-2b **D-LEA-2** blocker by building a periodic-adv BASE **emitter** (Option D), so the
+shipped `broadcast-sync` capture can be live-validated in a self-contained loopback. Plan + triple-pass
+review + acceptance gates. Decisions **D-E-1..4 resolved** (verb · add
+`base_hex` · include `0x1852` · btmon for the independent-decoder cross-check). Additive throughout.
+- [x] **E0 — capability gate + readiness row + ROE verb scaffold** (2026-10-21): `supports('periodic_adv_emit')`
+  (version proxy, mirrors sync) + pure `le_features_support_periodic_adv()` FeatureSet **bit-13** decoder
+  (live read wires in at E2); `periodic_adv_emit` readiness row + env field; **`--authorized`-gated**
+  `le-audio broadcast-emit` verb **scaffold** (ROE + capability preflight, `status="scaffold"`, **no TX**).
+  `core/capabilities.py`, `cli/parsers/le_audio.py`, `modes/le_audio.py`; +10 tests
+  (`tests/test_broadcast_emit.py` + `test_capabilities` + `test_le_audio_readiness`); suite 4582/41/0.
+- [x] **E1 — pure TX framers + authored BASE fixture + `0x1852` builder** (D-E-3) (2026-10-21): new
+  `bleep/protocols/periodic_emit.py` — 7 `build_*` framers (0x2035/36/37/39/203E/203F/2040) byte-exact vs
+  Core Spec §7.8 (reuses `frame_hci_command`/`mac_to_le_bytes`); `fragment_adv_data` First/Int/Last/Complete;
+  interval helpers; `service_data_16` + `build_basic_audio_announcement` (0x1851) + `build_broadcast_audio_announcement`
+  (0x1852); `REFERENCE_BASE` fixture (BAP-cited; verified `parse_base`→LC3/32k/10ms/120/Media/1-BIS; extractor
+  round-trip) + `resolve_base`. +21 tests (`tests/test_periodic_emit.py`); suite 4606/41/0.
+- [x] **E2 — USER-channel emitter driver** `PeriodicAdvEmitter` (2026-10-21): same user-channel lifecycle as
+  `PeriodicSyncSession` (reuses `_hci_dev_down_up`/`bind_hci_channel`/`adapter_index`); live FeatureSet
+  **bit-13** TX preflight (`build_le_read_local_supported_features`+`parse_le_features_cc`→`le_features_support_periodic_adv`,
+  aborts+restores if clear); `emit_base()` full sequence with PeriodicEnable→ExtEnable ordering (P1-5),
+  0x1851→periodic/0x1852→extended placement, static-addr (P1-3), 1M-primary non-legacy (P1-4/6); `stop()`+`_close`
+  restore-on-exit; never raises. +10 fake-socket tests; suite 4618/41/0. Live TX operator-gated (runnable on hci2+hci3).
+- [x] **E3 — verb body + `base_hex` retention** (D-E-2) (2026-10-21): `_run_broadcast_emit` drives
+  `PeriodicAdvEmitter` (resolve_base → emit_base → transmit --timeout/until-Ctrl-C → context-exit stop+restore);
+  exit 2/1/0. Additive `base_hex` in the `broadcast-sync` recon report (rides --json + persisted JSON, no schema
+  change). Verb tests rewritten (fake emitter) + recon base_hex assertions; suite 4621/41/0.
+- [x] **E4 — two-adapter loopback harness + docs** (2026-10-21): `scripts/periodic_emit_loopback.sh` — reads the
+  emit adapter's public BD_ADDR (sync target), btmon on both adapters, emit on A (bg) → `broadcast-sync` on B →
+  byte-equality VERDICT (`sync.base_hex == emit.base_hex`, volatile fields excluded) → btmon RX trace = independent
+  decoder cross-check (P3-1) → both-adapters-restored check + force-restore → VERDICT.txt + gitignored .tgz. Verdict
+  logic validated offline. Docs `le_audio.md`/`cli_usage.md`; `.gitignore` run-dir pattern. **Live loopback runnable
+  on hci2+hci3** (operator run signs off AC-3 / D-LEA-2).
+
+**Phase 2c COMPLETE (E0–E4) + LIVE-VALIDATED (operator, 2026-10-21).** The Option-D loopback
+(`sudo bash scripts/periodic_emit_loopback.sh hci3 hci2`, evidence `periodic_emit_loopback_20261021-223949/`)
+**PASSED**: emit hci3 → sync hci2, captured BASE == transmitted `REFERENCE_BASE` byte-for-byte —
+V-E1/V-E2/V-E3 ✅, **V-E4/AC-3 byte-match PASS**, AC-4 both adapters restored, AC-E5 ROE (--authorized).
+**D-LEA-2 CLOSED** — Phase-2b BASE capture is live-proven end-to-end with no external Auracast source.
+**AC-E-xcheck (P3-1) CONFIRMED (operator, 2026-10-21):** btmon 5.87 (independent decoder) decoded the
+synced periodic report as `Service Data: Basic Audio Announcement (0x1851)` at 100 ms with the `0x1852`
+announcement — agrees with BLEEP, ruling out a shared-assumption bug. **Phase 2c fully closed.** (Trace
+also showed ambient `0x184f`/`0xfe0f` from BlueZ periods; by-address sync + byte-equality excluded them.)
+
+## Debug Mode AT execution & recon (DEBUG_AT_PLAN.md) — COMPLETE + live-validated I1–I6 (2026-10-20)
+
+Additive (no existing path lost); reuses the `classic-hfp probe` AT machinery. D-ATDBG-1/2/3 accepted.
+- [x] **I1 — `parse_value` `at:` format** (latin-1 + trailing CR); `csend at:AT+CGSN` → `b"AT+CGSN\r"`.
+  Tests `tests/test_debug_at.py` (+ no-functionality-loss regression).
+- [x] **I2 — `chfp` command group** (`at`/`slc`/`close`): `bleep/modes/debug_classic_hfp.py`, reuses
+  `HfProbeSession`; reuse-copen-else-own socket policy; registered in capability registry (`classic-hfp`
+  → parity `full`, dual-surface like scan/cscan). Tests `tests/test_debug_at.py` (13) + parity guard.
+- [x] **I3 — `chfp probe` + `chfp resolve`**: `chfp probe` reuses `probe_ag` (full enumeration +
+  identical persistence; closes a chfp-owned socket first, warns on open copen); `chfp resolve` re-reads
+  `get_hfp_observations`. Both accept explicit MAC or current device. Tests `tests/test_debug_at.py` (18).
+- [x] **I4 — recording wiring + `--record` raw toggle**: ad-hoc `chfp at`/`slc` persist via
+  `store_hfp_observation` + `log_event` on `chfp save`/`close`/shell-exit (tagged in findings; no schema
+  change). `chfp record on|off|status` gates raw `csend`/`crecv` capture (default off; default behavior
+  unchanged). `chfp resolve` renders AT + raw TX/RX; `chfp probe` self-persists (no double-write).
+  Refinements resolved: toggle = `chfp record` session flag; raw bytes recorded as `{raw_tx|raw_rx}`
+  entries. Tests `tests/test_debug_at.py` (26).
+- [x] **I5 — documentation**: `at_enumeration.md` §8 (Debug Mode `chfp` + raw path) + §9 (AT comms
+  requirements by device type: CR/latin-1, SLC prerequisite, profile-release/contention, `+CIEV`,
+  `AT+CMEE`, HFP-vs-HSP, generation tells); `debug_mode.md` "AT / HFP recon" section (two paths +
+  close-copen-before-switching note); fixed the CR-less `csend str:AT+COPS?` example in
+  `bl_classic_mode.md` (→ `csend at:…`, hex kept). **DEBUG_AT_PLAN.md COMPLETE (I1–I5).**
+- [x] **I6 — `--adapter` for `chfp` verbs** (found during live validation): sticky `DebugState.hfp_adapter`
+  + `chfp adapter [hciX|none]` + `--adapter` on `chfp slc`/`probe`; `chfp at` opens on the sticky adapter;
+  adapter flows to socket open / `probe_ag` / persistence. Default unchanged. Tests `tests/test_debug_at.py`
+  (32). **Live-validated** on OnePlus 15R (hci1) — full AT enumeration reproduced (MSISDN/operator/phonebook;
+  IMEI refused). DEBUG_AT_PLAN.md COMPLETE (I1–I6).
+
+## Framework audit (2026-10-12) — findings accepted for remediation
+
+Exhaustive read-only audit of `bleep/` (enumeration→DB, modes/CLI, core/protocols/dbus,
+docs). Items below are **accepted for remediation**; each will be fixed, tested (full
+suite green), and committed in sequenced batches. IDs match the audit report.
+
+**Batch 1 — documentation self-sufficiency + R&D relocation (DONE this pass):**
+- [x] `bleep/` documentation is now **fully self-contained** — removed every reference to
+  project-level R&D docs (plan/runbook/handoff/analysis) and de-pathed the upstream BlueZ
+  citations (BlueZ docs / example scripts / source tree → bare upstream provenance labels).
+  The changelog was rewritten to be self-contained. Codebase-relevant knowledge was
+  internalized (SCO-over-HCI vendor matrix → `sco_audio.md`; adapter selection /
+  source-adapter bind → `adapter_config.md`), without PII.
+- [x] Relocated the R&D environment docs (host inventory + a dated environment scan)
+  to **project level**; `bleep/` keeps only the general (no-PII) operational knowledge.
+
+**Batch 2 — enumeration → observations-DB integrity (data-loss) — DONE 2026-10-12:**
+- [x] **DB-1 (HIGH)** `enum-scan passive` now routes through `scan.passive_enum` →
+  `_base_enum` (new `_run_passive`), so passive persists the full device record
+  (enrichment + DIS + classification) with adapter/timeout threaded + `device_props`
+  for display, matching naggy/pokey/brute.
+- [x] **DB-2** `brute_enum` returns `write_result`; `enum-scan` displays it and persists
+  it to `security_maps.write_results` (schema v27).
+- [x] **DB-3** `gatt-enum` now calls `_extract_dis_version_data` → DIS columns promoted.
+- [x] **DB-4** `media-enum` (active) wraps the singular `player` into the `players` list.
+- [x] **DB-5** `media-enum --passive` persists the assessment under `capabilities`
+  (not an empty row from absent active-enum keys).
+- [x] **DB-6** `scan --monitor` records every found device (device row + adv sample);
+  `-d` is display-only.
+- [x] **DB-7** adv-report sample kept when RSSI is absent but payload is present.
+- [x] **DB-9** pokey/brute verify read-backs persisted to `char_history`.
+- Tests: `tests/test_db_integrity_batch2.py` (+9); schema pin → v27; SR-N3 patch point updated.
+
+**Batch 3 — adapter / hardware correctness (impacts the dual-CSR/hci1 host) — DONE 2026-10-13:**
+- [x] **H-1 (HIGH)** `cli/main.py` preflight now validates the mode's `--adapter`
+  (hciN form; BD-address form falls back to the default check), not always hci0.
+- [x] **H-2 (HIGH)** `analyse`/`analyze`, `signal-config`, `aoi` added to `_non_bt_modes`
+  (aoi `scan` self-guards) → offline modes run without an adapter.
+- [x] **M-1** `--adapter` threaded on the LE connect + pairing paths: `connect` (BLE
+  `_connect_enum` + classic hand-off argv), `signal`, `agent` (`_get_device_path`),
+  `pair --passkey-brute` (`PinBruteForcer` adapter_path). Tests: `test_cli_adapter_preflight.py` (+8).
+- [x] **M-1b (classic SDP/RFCOMM core) — DONE 2026-10-13.** `discover_services_sdp`
+  (every source: dbus fast-path/`dbus`/auto chain/single/`merge`/connectionless +
+  `discover_service_channel`) takes `adapter` → `sdptool -i hciX` + adapter-scoped
+  D-Bus `Device1`; `connect_and_enumerate__bluetooth__classic` takes `adapter_name`
+  (→ `_Adapter`/`_ClassicDevice`/internal SDP); `probe_rfcomm_channel` takes `adapter`
+  (→ `resolve_adapter_address` src-bind). Wired through `classic-enum`,
+  `classic-rfcomm`, `classic-connect` (`classic_connect_sdp_rfcomm`), and `aoi`.
+  Additive (default = current behaviour). Tests: `test_m1b_classic_adapter.py` (+13).
+  **Live validation on a multi-controller host is a runbook item** (CI is single-adapter).
+- [x] **M-1b follow-up (SDP callers) — RESOLVED 2026-10-13.** Audited every remaining
+  `discover_services_sdp` / `list_mas_instances` caller for `--adapter` threading:
+  - **pair (`_post_pair_connect_cli`) — FIXED.** The helper already received `adapter_name`
+    (`run _do_pair` passes `getattr(args,"adapter",None)`) but its post-pair SDP enumeration
+    called `discover_services_sdp(mac)` on the default controller; now `adapter=adapter_name`.
+    Test `test_m1b_classic_adapter.py::test_m1b_followup_pair_profile_sdp_honours_adapter`.
+  - **OBEX modes (`classic-map/opp/ftp/pbap/sync/bip`) — default-only BY DESIGN.** These
+    subparsers expose **no `--adapter`** flag, and OBEX transfers run through obexd
+    (`Client1.CreateSession`), which is not adapter-selectable via BlueZ — only an SDP
+    preflight could be, which would be misleading end-to-end. Not wired; recorded as a
+    deliberate limitation (adding real multi-controller OBEX is a separate feature).
+  - **debug-shell SDP callers (`debug_classic`/`debug_pairing`/`debug_classic_rfcomm`/
+    `debug_classic_obex`) — default-only BY DESIGN.** `DebugState` has no session adapter;
+    the interactive shell operates on the default controller (per-command `--adapter` exists
+    only for `netenum`/`cping`/`adaptercfg`). Not an SDP-discovery gap worth session-adapter
+    plumbing.
+  - **classic-spp** `--adapter` drives the HFP-AG binding; `run_spp` has no SDP-discovery
+    caller — N/A.
+
+**Batch 4 — robustness / leaks (long sessions) — DONE 2026-10-13:**
+- [x] **H-3 (HIGH)** `signals.py` `register_device`/`unregister_device` now mutate `_devices`
+  under `self._lock`; all five signal handlers snapshot `list(self._devices.items())` under
+  the lock before iterating → no "dict changed size during iteration" / dropped notification.
+- [x] **M-2** `Characteristic.release()` now calls `release_acquired()` → no AcquireWrite/Notify fd leak.
+- [x] **M-3** `start_notify()` removes the match + resets `_notify_signal` (and re-raises) when `StartNotify()` fails.
+- [x] **M-4** `event_log.log_event` uses `default=str` + catches `(OSError, TypeError, ValueError)`.
+- [x] **M-5** `gatt-server`/`advertise`/`monitor`/`scan --monitor` run their unregister/identity-restore teardown in a `finally`.
+- Tests: `test_robustness_batch4.py` (+4), `test_characteristic_descriptor.py` (+2).
+
+**Batch 5 — security + correctness/UX + docs — DONE 2026-10-13:**
+- [x] **M-6 (security)** `hid-attach` (both BLE + classic paths) captures pre-attach
+  alias/pairable/discoverable, wraps serve in try/finally, and in the finally restores
+  adapter state + calls `clear_default_pairing_agent()` on every exit path.
+- [x] **M-7** exit-0-on-failure fixed: `analysis.main` returns 1 on missing/unparseable
+  file; `agent` tracks `_rc` → 1 on trust/untrust/remove-bond failure; `audio-config`
+  returns 1 when `add`/`backup` fail.
+- [x] **M-9** `advertise start` guard corrected to `avail <= 0` (BlueZ `SupportedInstances`
+  = free-remaining, not total) — no longer refuses valid registers when free ≤ in-use.
+- [x] **M-10** `gatt-server --name` sets the adapter Alias (GAP device name) when not a
+  creature; the M-5 finally restores the original alias.
+- [x] **M-11** `media-enum` (passive + active) honours `OutputContext` — JSON in `--json`,
+  readable `_media_text_summary` text otherwise (was always JSON).
+- [x] **E-banner** `gatt-server` start banner + `gatt_server_started` JSON now derive
+  services/chars/flags from the built `app.services` (+ new `services` JSON key), not the
+  hard-coded demo app.
+- [x] **D-1 (doc)** `bl_classic_mode.md` moved `classic-spp` to the `--adapter`-available list.
+- Tests: `test_framework_batch5.py` (+14). Full suite green.
+
+**Batch 5 — closed as not-a-defect:**
+- [x] **M-8 (mis-flag)** registry `parity="full"` on `mesh` denotes CLI↔debug-shell parity
+  (both delegate to `handle_mesh`), **not** feature-completeness. `mesh provision` correctly
+  returns 1 with guidance and genuinely needs a live mesh node (unimplementable in SW/CI).
+  No code change.
+
+**Open follow-ups (deferred from Batch 5):**
+- [x] **M-11b (DONE 2026-10-13)** cross-mode `--json`/`--quiet` consistency — completes
+  the P3-B5 deferral (aoi, scan variants, classic-enum, media-enum, gatt-enum) + the broader
+  sweep. **Operator-accepted full scope (Option 2)**: every in-scope mode emits a
+  JSON-serializable result via `output.emit_result()` gated on `is_json`/`is_quiet`; terminal
+  output stays byte-identical. Reuses existing structures (the `format_gatt_tree` mapping,
+  `EnumerationResult.serialized_annotations`/`persist_security_maps`, `aoi._prepare_for_json`,
+  `summarize_vcards`/`summarize_bmessage`, `find_network_servers/devices`) — no new data models
+  except one shared **transfer-result shape** `{action, ok, path, bytes, dest_dir}` for the
+  path+size ops. Modes: media-enum, audio-profiles/config, pair, enum-scan, gatt-enum, connect,
+  classic-scan/enum/rfcomm, aoi (all subcommands), and **all nine** `classic_profiles.run_*`
+  (pbap, opp, map, ftp, pan, network-enum, spp, sync, bip). Long-lived modes (spp register,
+  map/pan monitor) emit **per-event** JSON lines (mirroring monitor/advertise). Side-effect
+  actions emit `{action, ok}` status. Local `--json` (network-enum) becomes an alias
+  (`is_json or args.json`). **PII posture (operator-accepted):** stdout JSON is **summary/paths/
+  counts only** by default for PBAP/MAP/SYNC; a new global **`--raw`** flag (`dest=include_raw`,
+  default off) includes raw PII payloads in JSON; the `--out`/file sink and `observations.db`
+  continue to hold complete, accurate data (the PII rule governs the repo tree + stdout, not
+  local deployment data stores). Phased B5-1…B5-6, each its own commit + per-mode shape tests,
+  full suite green between.
+- [x] **PL-1 (print→print_and_log sweep — PURE HANDLERS DONE 2026-10-13)** Convert bare
+  `print()` on **non-interactive core paths** to `print_and_log()` so user-facing output is
+  captured to the log files (and routes correctly in `--json`/`--quiet`), completing the P3-B8
+  deferral. **Done for the genuinely-unlogged pure-handler modes** (no OutputContext, no
+  structured output): `adapter_config.py` (35), `device_sets.py` (9), `mesh_provision.py` (6) —
+  single-arg stdout `print()` → `print_and_log(…, LOG__GENERAL)`; `print(…, file=sys.stderr)`,
+  multi-arg, and kwarg'd prints left untouched (terminal output byte-identical). AST-span
+  transform (byte-correct offsets; handles multi-line). Exempt: interactive REPL surfaces
+  (`debug*`, `interactive`, `user`, `ctf` per `service_api_contract.md:46-49`), `scripts/`,
+  one-off tools (`bt_ref/update_ble_uuids.py`). Tests: `test_pl1_logging.py` (no convertible
+  bare prints remain in the three handlers + behavioural checks).
+- [x] **PL-1b (print→print_and_log — mixed OutputContext/json modes) — DONE 2026-10-14.**
+  All mode handlers that mix human text with structured output now route human stdout through
+  `print_and_log` (so it is logged) with stderr diagnostics / machine-result emitters preserved.
+  The last in-scope straggler `cli/dispatch.py` (15 human mode-results: capture quality, HID
+  classification, profile connect/disconnect, audio-capture, classic-ping RTT) + `cli/main.py`
+  (Ctrl-C message) were converted. **Locked by `test_pl1_logging.py`** — the
+  `test_no_convertible_bare_prints_remain[_cli]` guard now pins 20 modes + `cli/dispatch` +
+  `cli/main` at zero convertible bare prints, so the conversion cannot regress.
+  **Explicitly OUT of PL-1b scope (documented):** the interactive debug shell
+  (`modes/debug*`, `interactive`, `blectf` REPL — ~1120 prints; a separate **PL-1c** proposal,
+  pending approval), the standalone `bt_ref/update_*` data-regen scripts, the dead
+  `picow`/`test`/`scratch` modules, the machine-result emitters (`uuid_translate`,
+  `service/rssi_api`), the startup banner, example scripts, and library-layer diagnostics
+  (`dbuslayer/adapter.py`, `core/observations/{_devices,_connection}.py`; the `_connection.py`
+  schema-migration prints are a separate `--json`-cleanliness follow-up). Per-print classification
+  (human text → `print_and_log`; structured → `emit_result` / left raw):
+  - **classic_profiles / classic_enum**: the M-11b `_say`/`_p` print shims now route stdout human
+    output through `print_and_log` (logs ~200 call sites + routes), stderr `file=` writes pass
+    through. (`_mode_setup` shim test in `test_pl1_logging.py`.)
+  - **media**: json paths → `output.emit_result` (was bare `print(json.dumps)`); human/progress →
+    `print_and_log`; the live `\r` monitor status is terminal-gated.
+  - **M-11b modes** (`connect`, `classic_scan`, `classic_rfcomm`, `enum_scan`, `gatt_enum`,
+    `audio`): the `is_terminal`-gated human renders → `print_and_log` (added module import +
+    fixed a `connect` local-import shadowing `print_and_log`).
+  - **menagerie** (25), **db** UUID-catalogue (9), **gatt_rw** (5), **events** (1),
+    **obex_server** status (2): human output → `print_and_log` (+ `set_output_mode` where missing).
+- [x] **PL-1b-residual — survey/survey_segments DONE 2026-10-13 (operator-directed).**
+  The terminal result-display prints now log too: `survey` `print(json_str)` →
+  `print_and_log(json_str, LOG__USER)` and `survey_segments` `print(payload)` →
+  `print_and_log(payload, LOG__USER)` (the `--output` file and `--json`/`emit_result` paths
+  were already handled; `set_output_mode` is already applied, so terminal stdout is
+  byte-identical and now logged). **`uuid_translate` left as-is per operator** — its
+  `print(json.dumps)`/dual json-or-text prints are the machine result and it has no
+  OutputContext; revisit only if it gains a logging requirement.
+**BLE CTF solver rework (2026-10-13) — driving BLEEP LE-GATT augmentation:**
+- [x] **Phase 2a — engine correctness — DONE.** Fixed the submission-encoding bug
+  (`ble_ctf__write_flag` now submits flags as ASCII, not hex-decoded) and replaced the
+  hardcoded/unverified `auto_solve_flags` with `ctf_discovery.solve_ctf_live()`
+  (discovery-driven, score-verified; value-handle fallback). `bleep ctf --solve` rewired.
+  Live **0/20 → 5/20**. Tests `test_ctf_engine.py`.
+- [x] **Phase 2b — notification/indication capture — DONE.** Fixed the broken notify
+  primitive (`start_notify`→`enable_notifications`); new `_capture_flag` + `_pump_glib`
+  (subscribe→trigger→GLib-pump→extract, single + multi). Live **5/20 → 11/20**. Also
+  confirmed a flag landed in the GAP device-name char (prior-run artifact), now scored.
+- [x] **Phase 2c — brute-force + repeated-read — DONE.** `_brute_force_flag` (FF0A, 00→ff
+  in-place write + re-read) and `_read_loop_flag` (FF0B "read me 1000 times"). Both worked
+  first live try; reads reach the device (no cache block). Live **11/20 → 13/20**.
+  (Minor follow-up: the read path persists a DB row per read — a loop-read fast-path could skip it.)
+- [x] **Phase 2e — write-variants / notify-tricks / known-answer md5 — DONE.** `md5_known`
+  (FF17 framework; needs the correct twitter string — external research), capture-extractor
+  fix (pure-hex-chunk concat → **FF16 solved**), FF15 best-effort write→re-read. Live
+  **13/20 → 14/20**. Residual content/research (not capability gaps): FF14 (stale slot),
+  FF15 (mechanic unknown — read/write-only), FF17 (twitter handle).
+- [x] **md5 submission fix (FF17) — DONE + firmware-verified 2026-10-13.** `md5_known`/`md5_name`
+  submitted the full 32-char digest; BLE-CTF flags are the **first 20 chars** (and a 32-char
+  write exceeds the 20-byte ATT payload → fails). New `_md5_flag_forms`/`_submit_md5_forms`
+  try the 20-char form first, then full (score-verified). Firmware-confirmed: `ble_ctf`
+  `main/gatts_table_creat_demo.c` checks the final flag via `strcmp(…,"d953bfb9846acc2e15ee")`
+  = `md5("@hackgnar")[:20]` — exactly what the solver now emits. On the lab device FF17 was
+  already banked; banking the two unsolved capture-class flags with their firmware-confirmed
+  values took the live score **16 → 18/20**.
+- [x] **Capture-class live robustness (follow-up) — DONE + live-validated `[3.7.83]` (2026-12-21).**
+  On-air vs BLE-CTF (`CC:50:E3:B6:BC:A6`, hci0), `bleep ctf --advanced` solved **both** hidden-notify flags
+  **autonomously** via the settle+retry native capture: **FF15/flag 17 (NOTIFY `0x0052`)** →
+  `fc920c68b6006169477b`, **FF16/flag 18 (PROPERTIES `0x0054`, split)** → `fbb966958f07e4a0cc48` (the latter
+  on the next run, once FF16's device-side read half rotated to its flag value — independent of the capture
+  robustness). btmon corroborated **4 Handle-Value-Notification PDUs** vs 12 write-triggers across 7 fresh
+  connections; score 1→3/20. Note (deprecated-tool): `hcitool lescan` on this host fails
+  `Set scan parameters failed: Input/output error` — use BlueZ-managed discovery for pre-flight (the solver
+  uses the managed stack + connect-by-MAC, unaffected). Implementation (unchanged, shipped in `a5da964`):
+  `AttClient.listen_notifications` gains `settle` (sleep before the first trigger on a fresh
+  link) + `retries` (re-trigger across attempts, split timeout, return on first match) — threaded through
+  `_capture_via_native`/`triggered_notify_capture` + a matching gatttool re-spawn loop;
+  `solve_notify_flag`/`solve_properties_flag` pass `settle=0.3, retries=2`. Defaults `(0.0, 0)` =
+  unchanged single-shot (zero-detriment). Unit-proven against the real logic with a scripted socket
+  (`tests/test_att_raw.py`): default misses a 2nd-trigger notify, `retries=2` recaptures, early-break on
+  first capture, `settle` sleeps. **(Live-validation above satisfies the former "needs BLECTF on the
+  bench" gate — version `[3.7.83]` tagged.)** **Fresh-device re-validation (2026-12-21, post power-down+reset):**
+  both flags solved autonomously again with identical values — conclusion confirmed — but needed **3 passes**
+  (passes 1–2: `NOTIFY ✗ no flag token` + `MTU ✗ gatttool no flag`; btmon only 4 notification PDUs total).
+  No aborts + consistent values ⇒ **device-side intermittency** on a freshly-reset unit (not a BLEEP defect).
+- [x] **Pass-level reconnect-retry for the advanced CTF solvers — DONE `[3.7.85]` (2026-12-22).** The
+  settle+retry recovers a *missed re-trigger on the same link*, but not a pass where the device emits
+  **nothing**; a fresh reconnect (new pass) was decisive (2026-12-21: passes 1–2 "no flag token", pass 3
+  captured). Shipped as `ctf_discovery.solve_with_retry(solver, max_passes=3, settle, sleep, label)` wrapping
+  `solve_notify_flag`/`solve_properties_flag`/`solve_mtu_flag` in `--advanced`; CLI `--solve-passes` (default
+  3; 1 = single pass). **VV&A correction:** NOT built on `reconnect_check` (that reconnects a BlueZ
+  `_LEDevice`; the advanced solvers run BlueZ-disconnected over raw-ATT and self-connect per call, so a
+  re-invocation *is* the reconnect). Retry triggers strictly on `flag is None` (capture failure); a captured
+  flag stops the loop even if `solved=False` (re-submitting an already-solved BLE-CTF flag is inert → would
+  mask the outcome). Unit tests in `test_ctf_advanced_solvers.py`; live BLE-CTF FF15 captured on pass 1
+  (happy-path integration; true intermittency-recovery is device-side, unit-proven). Distinct from the
+  `--fd` fast-fail (D1) line [3.7.84].
+- [x] **Phase 2d — native capability subsystems (BLEEP framework expansion) — code-complete
+  2026-10-13; live validation is an attended gate (see Status).** Confirmed by
+  live D-Bus introspection (2026-10-13) that BlueZ's D-Bus surface **cannot** do either:
+  `Adapter1.Address` is read-only with no setter method; `GattCharacteristic1` has no
+  SetMTU/RequestMTU (MTU property read-only, BlueZ auto-negotiates). So FF12/FF13 require
+  net-new low-level subsystems. **BLEEP should support BOTH native AND external-tool avenues**
+  (operator directive: be capable via all tools/avenues):
+
+  **(A) Raw-L2CAP ATT MTU client (FF13 "MTU 444") — no root needed.**
+  - *Native:* open an `AF_BLUETOOTH`/`BTPROTO_L2CAP` socket to the peer on **ATT CID 0x0004**
+    (LE), send an **ATT Exchange MTU Request** (opcode `0x02` + 2-byte client-rx-MTU=444),
+    read the Exchange MTU Response, then issue ATT Read Requests on the flag handle over the
+    *same* socket (the 444 MTU holds for that connection). Requires releasing BlueZ's managed
+    connection first (BlueZ owns the ACL) — or connecting via the socket while BlueZ is
+    disconnected. New module e.g. `bleep/ble_ops/le/att_raw.py` (`AttClient`: connect,
+    exchange_mtu, read/write by handle). Research: Linux `l2cap` LE connect (`sockaddr_l2`
+    with `cid=4`, `bdaddr_type`), the ATT PDU formats (BT Core Vol 3 Part F). Reusable for
+    large-attribute reads/throughput and any MTU-sensitive device.
+  - *External:* shell out to `gatttool` (present) — reliably via **interactive** mode
+    (`connect` → `mtu 444` → `char-read-hnd`, with inter-command delays; the one-shot
+    `--mtu` doesn't trigger the exchange before the read) or `btgatt-client` (not installed).
+    Lower effort; depends on a deprecated tool.
+
+  **(B) mgmt-socket BD_ADDR spoofing (FF12 "connect as 11:22:33:44:55:66") — root.**
+  - *Native:* a Linux **BlueZ management socket** client (`AF_BLUETOOTH`/`BTPROTO_HCI`,
+    `HCI_CHANNEL_CONTROL`) issuing `MGMT_OP_SET_PUBLIC_CONFIG` (set public address) on the
+    adapter index, with power-cycle + restore. Needs `CAP_NET_ADMIN`/root. New module e.g.
+    `bleep/hardware/bd_addr.py` (`set_public_address`/`get`/`restore`). Honeypot value:
+    `--mimic-identity` could then spoof BD_ADDR (not just Alias/CoD). Research: mgmt API
+    (`mgmt-api.txt`), the `public-addr`/`static-addr` opcodes, CSR vs non-CSR support.
+  - *External:* `btmgmt public-addr <addr>` (present; needs root + adapter down) or
+    `bdaddr`/`bccmd` CSR vendor tools (**not installed** here). BLEEP wraps whichever is
+    available; surfaces the exact `sudo` command when it lacks privilege.
+
+  **Delivery:** each as its own module + unit tests (PDU/command construction) + a CTF solver
+  wired into `solve_ctf_live`; live validation gated on connection ownership (MTU) / root
+  (BD_ADDR). Report for VV&A before building.
+
+  **Status (2026-10-13) — code-complete + live-validated; FF12 hardware-gated on CSR:**
+  - [x] **Native foundation (committed `2bc574e`).** `ble_ops/le/att_raw.py` (`AttClient`:
+    raw LE ATT over L2CAP CID 0x0004 — Exchange-MTU/Read/Write) and `hardware/bd_addr.py`
+    (mgmt public-address spoof + `restore()` + `btmgmt`/`operator_command` externals, 0x14
+    permission-denied surface). Tests: `test_att_raw.py` (+7), `test_bd_addr.py` (+6).
+  - [x] **Solver integration + external paths + CLI (committed `2ea4ac2`).**
+    `ctf_discovery.solve_mtu_flag` (native AttClient + interactive-`gatttool` fallback) and
+    `solve_bdaddr_flag` (native mgmt spoof→connect→submit→restore + `btmgmt` fallback);
+    wired to `bleep ctf --advanced` (`--mtu-method`/`--bdaddr-method`), which releases the
+    managed ACL before the native solvers connect. Tests: `test_ctf_advanced_solvers.py`
+    (+12). Full suite green.
+  - [x] **Method-label fix.** `solve_bdaddr_flag` now reports the `method` that **actually**
+    set the address (tracks the path taken, not the `method` arg), so an auto→btmgmt
+    fallback is labelled `"btmgmt"`, not `"native"`. Covered by
+    `test_solve_bdaddr_auto_btmgmt_success_labels_btmgmt` **and confirmed live** (FF12
+    unprivileged reported `method: 'btmgmt'`).
+  - [x] **FF13 live-validated (2026-10-13).** `bleep ctf --device AA:BB:CC:DE:00:20 --advanced`
+    on the CSR host: native raw-ATT MTU exchange negotiated **444**, read the flag
+    (`b1e4…5158`) and submitted it — score **14 → 15/20**, `solved: True`. Unprivileged, no
+    BlueZ ACL held (released first). The native path is the proven one; the `gatttool`
+    fallback is timing-sensitive and did not yield on a re-read after the flag was already
+    taken (secondary path; not a blocker).
+  - [x] **FF12 live-checked — BLOCKED on CSR hardware (not a code gap).** As **root**, the
+    native mgmt **Set Public Address (0x0039) returns status 0x0c "Not Supported"** on the
+    CSR controllers; `btmgmt public-addr` fails identically (0x0c). Same CSR mgmt-setter
+    limitation family as the broken CoD setter. BLEEP tried native→btmgmt and **failed
+    gracefully**, surfacing `sudo btmgmt --index 0 public-addr …`; the adapter restored to
+    its real BD_ADDR cleanly. Remaining avenue is the **CSR vendor PSKEY tool**
+    (`bccmd`/`bdaddr`, **not installed**) — see the hardware-gated follow-up below.
+  - [x] **FF12 on CSR — Tier-B spike DONE 2026-10-13 (SUCCESS).** `bccmd`/`bdaddr` are gone
+    from BlueZ 5.87, but the same vendor HCI command via `hcitool cmd 0x3f 0x00 <bytes>`
+    works: a **volatile** (`stores=0x0008`) PSKEY_BDADDR SETREQ returned status 0x0000 and a
+    transient warm reset (varid 0x4002) applied it — hci0 live address changed and reverted
+    cleanly, **same hciN index** (no USB re-enum). Genuine CSR, not a locked clone. Byte
+    templates + provenance are in the `hardware/bd_addr.py` header. Operator decisions:
+    build Tier A + B, volatile-only now.
+  - [x] **FF12 Tier-A build — DONE + LIVE-VALIDATED 2026-10-13 → 16/20.** Native BCCMD over an
+    exclusive `HCI_CHANNEL_USER` socket (`CsrHciSocket` + `csr_set_bdaddr`/`csr_spoof_bdaddr`/
+    `is_csr`/`get_manufacturer` in `hardware/bd_addr.py`; `HCIDEVDOWN/UP` ioctls for down/up).
+    `solve_bdaddr_flag` avenue chain is mgmt→btmgmt→CSR BCCMD (`auto` uses CSR only on a CSR
+    radio; `--bdaddr-method csr` pins it); a bounded flag-read retry absorbs the stale first
+    read after a spoof+reconnect. Volatile (RAM) store so it reverts on cold re-plug. BCCMD
+    framing re-implemented from BlueZ `tools/bdaddr.c` (cited in the module header, not copied);
+    byte-exact KATs. **Live:** FF12 solved on `AA:BB:CC:DE:00:20` — spoofed hci0 →
+    `11:22:33:44:55:66`, connected, submitted, **15 → 16/20**, restored cleanly (hci1 untouched).
+    Tests: `test_bd_addr.py` (+5), `test_ctf_advanced_solvers.py` (+3).
+  - [x] **FF12 persistent/flash BD_ADDR mode — DONE 2026-10-13 (Phase G).** `adapter-config set
+    address <MAC> --persist --yes` writes the CSR flash store (`stores=0x0000`); gated behind
+    `--yes` + a loud irreversibility warning, CSR-only, default stays volatile. Also generalised
+    the BCCMD write into `build_csr_ps_write(pskey, value_words, transient=)` (the reusable PSKEY
+    API; BD_ADDR bytes KAT-unchanged). Not live-validated by design (a flash write permanently
+    alters the controller) — KAT-pinned; the volatile path is the live-proven one.
+- [x] **Dead modules** `modes/{test,picow,scratch}.py` — unwired (no CLI registry entry,
+  no dispatch, no tests; reachable only via legacy `python -m bleep.modes.<name>`).
+  **SETTLED (operator, reaffirmed 2026-10-13): leave in place until noted otherwise.**
+  Not an open item — do not re-surface or re-ask; revisit only if the operator raises it.
+
+**Closed by operator decision (intentional / by-design — NOT defects):**
+- [x] **DB-S1** RPA `identity_key` collapse stays **operator-gated opt-in** (manual `db` rebuild) — correct as-is.
+- [x] **M-S1** `classic-sco record/play/trigger` + `classic-ofono capture` ungated audio is an **intentional diagnostic**.
+- [x] **DB-8** v26 `adv_reports` PHY columns + `le_adv_report` parser **left as deferred BT5 wiring** (future hardware).
+
+## Recently completed — 2026-10-19
+
+- [x] **LE-Audio CSIP coordinated-set recon** (`le-audio recon --csip`): reads CSIS (`0x1846`) SIRK
+  (encrypted/cleartext) + set size / lock / rank over GATT (no ISO) — set-membership topology
+  (earbud pairs); cleartext SIRK flagged as a privacy/tracking signal. Persisted in the recon
+  snapshot + shown in `db show`; not a sole `is_le_audio` signal. SIRK type verified vs BlueZ
+  `csip.h`. `parse_sirk` + `bt_ref` CSIS constants. Tests +4.
+- [x] **LE-Audio broadcast — offline BASE parser (Phase 2a)**: `parse_base()` decodes the Basic
+  Audio Announcement (`0x1851`) BASE — PresentationDelay + per-subgroup Num_BIS/Codec_ID/CC/Metadata
+  + per-BIS index/CC (reuses `parse_codec_specific_config`/`parse_metadata`). Verified vs BlueZ
+  `bap.c` `bt_bap_parse_base`; never raises. Offline (no live producer until Phase 2b periodic-adv
+  sync). Tests `tests/test_le_audio_recon.py` (+2).
+- [x] **LE-Audio broadcast discovery (Phase 1)**: `analysis/adv_dissect.py` decodes the Broadcast
+  Audio Announcement (`0x1852`) Broadcast_ID + flags `0x1851`, surfaced in `scan`/`survey`/`track`
+  via `summary.le_audio_broadcast` + an `[auracast bid=…]` tag (passive; no connect/sync/ISO). Reuses
+  `parse_broadcast_audio_announcement`. Tests `tests/test_adv_dissect_le_audio.py` (4). BASE decode
+  (`0x1851`, periodic adv) is Phase 2 (periodic-adv-sync-gated).
+- [x] **LE-Audio readiness reconcile**: `--le-audio-readiness` `pacs_recon`/`ascs_recon` reclassified
+  BLOCKED→**READY** (GATT-level Tier-A recon; no ISO/exp) with a clarifying note; printer renders
+  notes; Enablement-Matrix doc updated (active ASE control-point fuzz noted as Tier-B). `overall_ready`
+  unchanged. Tests `tests/test_le_audio_readiness.py` (+1).
+- [x] **LE-Audio broadcast — Phase 2b I0 (capability gate)**: `--le-audio-readiness` gains a
+  `periodic_adv_sync` row — `capabilities.Controller.supports('periodic_adv')` (BT5 via HCI version ≥ 9;
+  no mgmt periodic-adv bit) + `user_channel_capable()` (non-disruptive CAP_NET_ADMIN probe). **Not**
+  CONFIG_BT_ISO-gated (controller capability over an HCI user channel); adapter chosen by capability
+  (`select('periodic_adv')`), not index — resolves to RTL8761 `hci2`. Tests `tests/test_capabilities.py`
+  (+3), `tests/test_le_audio_readiness.py` (+4).
+- [x] **LE-Audio broadcast — Phase 2b I1 (HCI decoders + BASE reassembly)**: `protocols/le_adv_report.py`
+  pure, never-raise decoders for the periodic LE Meta subevents (`0x0E`/`0x0F`/`0x10`),
+  `PeriodicAdvAssembler` (BASE split across reports, keyed by sync_handle), `extract_basic_audio_announcement`
+  (AD-walk → raw `0x1851` BASE), and the six LE command opcodes for the I2 driver. Field order verified
+  vs BlueZ `monitor/bt.h`. Tests `tests/test_le_adv_report.py` (+16, incl. reassembly→extract→`parse_base`).
+- [x] **LE-Audio broadcast — Phase 2b I2 (user-channel sync driver)**: `protocols/periodic_sync.py` —
+  pure HCI command framing (Reset / Set Event Mask w/ LE-Meta bit 61 / LE Set Event Mask / Ext Scan
+  Params+Enable / Periodic Adv Create-Sync/Cancel/Terminate) + `PeriodicSyncSession` exclusive
+  `HCI_CHANNEL_USER` driver (adapter selectable, bind index derived from name; scan→create-sync→
+  reassemble→extract `0x1851` BASE→terminate; adapter restored on every exit). Returns raw BASE for
+  the I3 orchestrator (no `ble_ops` dep). Framing/orchestration unit-tested; live loop operator-run
+  (root + Auracast source). Modelled on `bd_addr.CsrHciSocket`. Tests `tests/test_periodic_sync.py` (17).
+- [x] **LE-Audio broadcast — Phase 2b I3 (CLI verb + orchestrator + DB ingest)**: `le-audio
+  broadcast-sync <MAC> [--adapter hciX] [--sid N] [--timeout S]` (`cli/parsers/le_audio.py` +
+  `modes/le_audio.py`); `ble_ops/le_audio/recon_broadcast_base()` joins the I2 driver → `parse_base`,
+  persists a captured BASE via `ingest_le_audio_recon` (source `le-audio broadcast-sync`); exit 0 on
+  BASE else 1; never raises. Adapter selectable, no index hardcoded. Tests `tests/test_le_audio_recon.py`
+  (+5).
+- [x] **LE-Audio broadcast — Phase 2b I4 (operator live-validation harness)**: `scripts/periodic_sync_probe.sh`
+  (sudo; `<MAC> [adapter] [sid] [timeout]`) — readiness + btmon + `broadcast-sync` JSON + pre/post
+  adapter-restore check + parsed `VERDICT.txt` + gitignored evidence `.tgz`. Validated in-session on hci2:
+  **V1** (ext-adv/LE-Meta flow — Event-Mask bit-61 fix live), **AC-4** (adapter restored), **AC-5**
+  (HCI-level receive-only), clean no-source degrade.
+- [ ] **LE-Audio broadcast — Phase 2b live Validation/Acceptance (operator; D-LEA-2) — ⏸ PAUSED 2026-10-19,
+  RESUME HERE**: the whole Phase-2b *build* is complete + CI-green (I0–I4; full suite 4540 passed), with
+  V1/AC-4/AC-5 live-confirmed on hci2. The ONLY remaining work is the live sign-off **V2–V4 / AC-3** (sync
+  + BASE decode + reference match), gated on a live source. **Next step on resume:** decide **D-LEA-2**
+  (source-acquisition options; recommended **Option D** = build a
+  periodic-adv **BASE-beacon emitter** on a 2nd BT5 dongle), then run
+  `sudo bash scripts/periodic_sync_probe.sh <MAC> <adapter>` against it and check its `VERDICT.txt`.
+- [x] **LE-Audio recon full per-state ASE parameter decode**: `ase[].params` now decodes
+  Codec-Configured (codec config: LC3 freq/duration/channels/octets + presentation delays/PHY/RTN),
+  QoS-Configured (CIG/CIS, SDU interval, max SDU, latency, PD), and Enabling/Streaming metadata;
+  raw remainder kept as `params_hex`. New `parse_codec_specific_config`. Verified vs BlueZ
+  `ascs.h`/`lc3.h`; guarded against short/malformed blobs. Tests +5.
+- [x] **LE-Audio recon multi-instance enumeration**: `le-audio recon` enumerates **all** ASCS ASE +
+  BASS Broadcast Receive State instances per-object (`get_service`→`get_characteristics`→
+  `read_value_with_fallback`), not just the first-by-UUID; by-UUID single-read fallback retained. ASE
+  gains an `instance` index; `report["bass"]` → `{present, receive_states:[…]}`. Tests +2.
+- [x] **LE-Audio recon DB persistence** (schema **v30** `le_audio_recon`): `le-audio recon` persists
+  confirmed LE-Audio observations as append-only snapshots (promoted columns + full report JSON),
+  FK `ON DELETE CASCADE`, surfaced in `db show <mac>`. New `core/observations/_le_audio.py`
+  (`ingest_le_audio_recon`/`get_le_audio_recon`). Migration v29→v30 verified (fresh + upgrade).
+  Tests `tests/test_le_audio_db.py` (6).
+
+## Recently completed — 2026-10-18
+
+- [x] **LE Audio Tier-A recon shipped** (`le-audio recon` [`--bass`]): GATT-level PACS
+  codec-capability + ASCS ASE-state + BASS broadcast-receive-state (A1/A2/A3) reconnaissance (no ISO
+  kernel). New `bleep/ble_ops/le_audio/` (pure BAP/PACS/ASCS/BASS parsers + orchestrator reusing the
+  LE connect+enumerate path), `modes/le_audio.py`, CLI + registry row. Tests
+  `tests/test_le_audio_recon.py` (22). Docs `le_audio.md`. BASS BIG-encryption/BCode state is the
+  broadcast-security signal. The isochronous data path (CIS/BIS capture/inject) remains a later
+  kernel-gated tier.
+- [x] **BLE-CTF live tests made opt-in** (`tests/_ctf_preflight.require_ctf_bench`): skip unless
+  `BLEEP_CTF_BENCH=1` (bench with the device) + a discovery preflight; deterministic skip elsewhere,
+  so they no longer red the suite off-bench. See `changelog.md`.
+- [x] **`--check-env` HFP/HSP role + CoD surfacing** (`core/capabilities.hfp_role_summary`): per-adapter
+  `profiles:` line + warnings for AG-only / no-HF-backend / Computer-CoD (the conditions that block a
+  phone AG from routing call audio here). Tests `tests/test_capabilities_hfp_role.py`.
+- [x] **`classic-sco trigger --json` → stdout** confirmed already satisfied by the global `--json`
+  (`OutputContext(mode=json)` → `emit_result` to stdout; human lines → stderr). No new flag.
+
+## Recently completed — 2026-10-12 open-item sweep
+
+See `changelog.md` ("Open-item sweep") for detail. **DONE:**
+- [x] **`media-enum` resolves the vendor codec name** (aptX/aptX-HD/LDAC/LHDC) — shared
+  `bt_ref.constants.resolve_codec_name` now backs both enumerate + observation-DB paths.
+- [x] **menura facets for the BLE-light menagerie creatures** — `gatt.json` for
+  `govee`/`pixie_light`/`symphony_light` (+ `identity.json` for `pixie_light`); honest
+  per-creature provenance (`pixie_light` captured, `govee`/`symphony` RE/`captured:false`);
+  `sdp`/`media` intentionally N/A for BLE-only devices.
+- [x] **BLE PHY decoder + schema v26** — `protocols/le_adv_report.py` (HCI LE Ext-Adv
+  Report → PHY/periodic-interval) + `adv_reports` PHY columns + `insert_adv` plumbing.
+  **Inert on current pre-5.0 radios** (BT5-only feature); channel 37/38/39 + legacy
+  adv-interval remain ubertooth/btlejack-gated. Live consumer wiring deferred behind the
+  `phy_reports_from_mon_event` seam.
+- [x] **G1 doc-truth** — runbook + handoff corrected (PLT `+BRSF` capture was already
+  DONE, `f4fd612`).
+- [x] **Observation-DB retention applied** (operator-authorized, backup in place) —
+  pruned 17,668/18,328 rows (all durable + lab targets kept); VACUUM 55 MB → 13 MB.
+- [x] **Honeypot re-assessment (A1–A3 + A5 + A6 + A7 + B1–B4 fixed).** Re-assessment
+  triggered by the BLE-light personas — full findings in `honeypot_reassessment_2026-10-12.md`.
+  Fixed: **A6** govee/symphony write-flag over-declaration (→ `write-without-response` only);
+  **B1** HFP-AG now honours a persona's top-level `responses` block (mode-faithfully), so
+  `samsung_sm_g891a`/`samsung_galaxy`/`nokia_6230` canned replies reach the live honeypot
+  instead of answering `ERROR`; **A1–A3** the BLE `gatt-server` honeypot now presents AS the
+  mimicked device (applies identity Alias/CoD + registers the captured LE advertisement);
+  **B2** `+BCS:`/`+BVRA:` now follow `OK` (byte-order), **B3** IMEI de-correlated (iphone_se
+  refuses `AT+CGSN`; per-host-derived default IMEI; single Luhn-valid constant); **A7**
+  `gatt-server` fails closed on an unresolved `--personality` (no demo-app fallback); **B4**
+  per-persona polish (CLIP/CCWA read side-effect, oneplus `+VGS: 7` echo, placeholder
+  operator/number removed; generic CSCS + `+CIND` drift declined on honesty grounds).
+  Remaining honeypot findings tracked below.
+
+### Open — honeypot fidelity (re-assessment 2026-10-12)
+Full detail + classification: **`bleep/docs/honeypot_reassessment_2026-10-12.md`**.
+- [x] **A1–A3 (highest) — BLE `gatt-server` now advertises + applies identity.** The
+  `--personality` path calls `_start_mimic_identity`: applies the creature's `identity.json`
+  Alias/CoD (A2) and registers its captured LE advertisement via the existing
+  `LEAdvertisingManager`/`LEAdvertisement` (A1). `pixie_light/identity.json` gained a
+  captured `adv` block (A3) — byte-exact service UUID `0x5A00` + MAC-embedding service_data;
+  `manufacturer_data` honestly omitted (not byte-complete in the capture). RE-derived lights
+  have no identity → not advertised. Best-effort (adv failure keeps serving GATT). Residual
+  **A8** (BD_ADDR/OUI) stays hardware-bound.
+- [x] **A7 — fails closed on an unresolved `--personality`.** `_select_gatt_app` serves the
+  `_build_default_app` demo (service `12345678-…`, `"Hello"`, 2 s counter) **only** when no
+  personality is given; a requested-but-unresolved personality (missing gatt facet / empty
+  `services`) raises `_PersonalityUnresolved` → `_handle_start` refuses and returns `1`
+  (JSON `gatt_personality_unresolved`). `test_menura_profile.py::TestGattAppSelectionFailClosed`.
+- [x] **A5 — pixie notify-subscribe now replays the captured `0x00`.** The single `0x00`
+  FF02/FF22 emit on CCCD enable is captured (ORIGIN §3.1), so replaying it is faithful:
+  `pixie_light/gatt.json` FF02/FF22 carry `subscribe_artifact_hex: "00"` (distinct from the
+  forbidden command `value_hex`), and `_FacetChar.StartNotify` sends it once (idempotent;
+  silent without an artifact). `test_gatt_server.py::TestFacetCharSubscribeArtifact` +2,
+  `test_menura_profile.py` +3.
+- [ ] **A4 (capture-gated)** — govee `2b12` read returns 0 bytes; the real BGC capability
+  byte is **not** in the RE export (ORIGIN §4: reply layout needs a live v1/v2 SKU). Do
+  **not** fabricate it.
+- [x] **A8 — RECLASSIFIED 2026-10-13: hardware-limited → resolvable.** BD_ADDR **is** now
+  settable on CSR (native BCCMD, live-validated) and wired into `apply_mimic_identity`; the BLE
+  `gatt-server` honeypot exposes `--spoof-address <MAC>` / `--mimic-bdaddr`. Full fidelity for a
+  MAC-echoing persona (pixie) needs the operator's exact `--spoof-address` (no PII baked into
+  menura, per I1); OUI-mimic is clean for non-MAC-echoing personas. See the 2026-10-13 addendum
+  in `honeypot_reassessment_2026-10-12.md`.
+- [x] **A8-HFP — DONE 2026-10-13.** `classic-spp register` gains `--spoof-address <MAC>` /
+  `--mimic-bdaddr`, threaded into `apply_mimic_identity` (BD_ADDR-first ordering; reverted in
+  the teardown `finally`, SIGTERM included). CLI-only (as `--mimic-identity`/`--hfp` already
+  are; debug `cspp` is the minimal SPP register, unchanged). Tests: `test_classic_spp_spoof.py`
+  (+5); parity guards green. **Live-validated 2026-10-13** on both honeypot surfaces
+  (gatt-server + classic-spp): spoof → register → serve on the spoofed address → clean revert
+  (auto-stop + SIGTERM teardown). The reset-after-registration concern is resolved.
+- [x] **B2 — `+BCS:`/`+BVRA:` ordering fixed.** `Reply.unsolicited` is emitted after the
+  `OK` trailer, so the AG answers `OK` first then the unsolicited result code (HFP 1.8).
+- [x] **B3 — IMEI de-correlated.** `iphone_se` refuses `AT+CGSN` (real iOS does); the
+  default disclosed IMEI is per-host (`derive_imei` seeded from the adapter BD-address),
+  the literal collapsed to one Luhn-valid `hfp_state.DEFAULT_IMEI` fallback. Residual: the
+  raw AT-server (BlueBug) path has no adapter seed → uses the constant.
+- [x] **B4 — per-persona polish (fixed/declined).** Fixed: `AT+CLIP?`/`AT+CCWA?` read no
+  longer mutates the subscription (mode-aware `_h_clip`/`_h_ccwa`); `oneplus` `AT+VGS`
+  echoes the captured `+VGS: 7` via persona `hfp.vgs_echo` (silent personas unchanged);
+  placeholder operator `"Carrier"`/`555-01xx` number removed → `+COPS: 0` + bare-`OK`
+  `AT+CNUM` when unprovisioned. Declined (honesty): generic `AT+CSCS` default (over-answering;
+  per-persona via B1) and `+CIND` drift (no captured drift model → capture-gated, below).
+  `test_hfp_ag.py::TestB4PersonaPolish` +6, `test_hfp_persona_cind.py` +2.
+- [ ] **B4 residual (capture-gated)** — `+CIND` signal/battery drift: needs a timed `+CIND`
+  capture to model a per-device drift rate; fabricating one is forbidden. Do **not** invent.
+
+**Still open (capture-/hardware-gated):** `identity`/`sdp`/`media` facets for
+`iphone_se`/`nokia_6230`/`samsung_galaxy` (no captured ground truth yet); BLE PHY live
+capture (needs a BT5 controller); channel/adv-interval (needs ubertooth/btlejack);
+LDAC/LHDC decode (decoder libs); HF full-duplex capture+inject (no duplex driver); the
+live SCO/mimic gates **G2–G6** (operator-attended — see the "(e)SCO lifecycle" section
+of `sco_audio.md`; the full per-gate runbook is maintained at project level).
+
+---
+
+## Environment & antennas (Linux, multi-controller) — read before SCO/HFP work (2026-10-06)
+
+The host-specific inventory is maintained at project level; the general antenna /
+SCO-over-HCI guidance is in `sco_audio.md` and `adapter_config.md`. Key facts:
+
+- **Host:** Linux (BlueZ 5.72). Current antenna = **hci0 "Lyre-Bird", Intel Corp.,
+  LMP 4.2** — good for scan/GATT/enum/HFP-AT/OBEX/PBAP/C3, but **Intel does NOT
+  route SCO over HCI** (raw SCO → `Errno 111`), so **no raw SCO audio on this
+  antenna**.
+- **For SCO audio, attach a CSR (Cambridge Silicon Radio) antenna** (testbed has
+  them; CSR routes SCO over HCI — proven by live `sco:` counters). Verify any
+  antenna with `bleep --check-env` + `bleep classic-sco check <MAC>`.
+- **Primary real target:** `AA:BB:CC:DD:EE:F2` "SAMSUNG-SM-G891A" (Android, bonded;
+  HFP-AG WBS-capable; PBAP ✓ 179 contacts; MAP permission-gated). Honeypot
+  `00:11:22:33:44:55` "iPhone 14" (BlueZ; HFP functional, OBEX decoys, AT-only → no
+  real SCO). AG emulation now drives full `+BCS` codec negotiation (CVSD/mSBC) when the
+  persona advertises `codec_neg` — see `hfp_emulation.md`.
+
+### Open — antenna/adapter selection (multi-antenna fidelity)
+- [x] **Source-adapter bind for connection-oriented sockets — DONE (2026-10-06).**
+  SCO: `protocols.sco.sco_connect(mac, src=…)` + `sco_listen(local)`. RFCOMM:
+  `connect.classic_rfccomm_open(mac, channel, src=…)` binds the local adapter before
+  connect; `rfcomm_open_with_profile_release(adapter=…)` resolves the adapter
+  (`connect.resolve_adapter_address`, hciX→Adapter1 Address), prefers that adapter's
+  Device1 object (`_bluez_device(adapter=…)`) for ACL bring-up, and passes `src` down —
+  so the control channel and the (e)SCO link share one controller. `--adapter` is
+  threaded through `classic-hfp probe` (incl. `probe_ag(adapter=…)`), `classic-sco`,
+  and `hfp_audio.record_call`/`play_file`. (Preflight `check_external_hardware`
+  integration remains a nice-to-have, not required for correctness.)
+- [~] Re-run SCO **D1 `classic-sco check`** + **D2 `classic-sco record`** and the new
+  **D4 capture** (`--hfp --audio` / `classic-hfp probe --audio`) against the Samsung
+  AG **on a CSR antenna** to capture real CVSD audio. (Dual-CSR host is now live —
+  hci1 has SCO-over-HCI history per live `sco:` counters.)
+  - **CVSD call-audio capture PROVEN end-to-end (G3, OnePlus, 2026-10-11):** 24 s
+    non-silent 8 kHz via `classic-hfp emulate` (A/V-CoD lever). See changelog.
+  - **G3 RE-CONFIRMED live (2026-10-15):** with the OnePlus (`78:ED:BC:23:67:96`) bonded
+    on `hci1` (AUTH ENCRYPT) and `hci1` CoD flipped to A/V Hands-free (`0x4c0408`), a live
+    call routed call-band audio over (e)SCO — `classic-sco check` = **DATA FLOWING: 50
+    frames / 2400 bytes** (vs the prior `Errno-111` refusal). 48 B/frame = CVSD. CoD
+    reverted to `0x4c0104` after. **G3 PASS.**
+  - **Samsung wideband (G2) BLOCKED — no SIM (2026-10-11).** Host-as-HF SLC to the
+    Samsung AG works (ch 3; AG BRSF=4079, codec_neg/WBS). But SIM-free (e)SCO
+    triggers (`AT+BCC`/`AT+BVRA`) only yield a momentary link that resets with no
+    audio, and a VoIP app-call is **not bridged into the Samsung's HFP telephony**
+    (no RING/`+CIEV`/`+BCS`) on this older-Android device. Wideband needs a
+    sustained session on a WBS phone: a SIM in the Samsung, or confirmed mSBC on the
+    OnePlus. Transparent-eSCO + `+BCS` + mSBC-decode path is implemented & ready.
+  - **OnePlus confirmed mSBC/WBS-capable (2026-10-12).** HFP-AG SLC probe (ch 4,
+    `OnePlus CPH2771`, AT&T) shows AG BRSF with **`codec_neg`** advertised.
+  - **OnePlus live call captured — but AG chose CVSD, not mSBC (2026-10-12).** With
+    A/V CoD + BlueALSA stopped, the accept path got the OnePlus to report the call
+    (`+CIEV call=1`), open the (e)SCO, and we captured **real call audio** (8 kHz,
+    10 s, RMS 0.020, non-silent). The AG negotiated **`+BCS:1` = CVSD** despite
+    advertising `codec_neg` — the codec choice is the AG's and this (non-HD) cellular
+    call leg was narrowband. **WBS (mSBC/`+BCS=2`) therefore still unproven** — it
+    needs a call the AG actually negotiates wideband for (HD/VoLTE both-legs-HD); the
+    HF cannot force it (dropping CVSD from `AT+BAC` is non-compliant). The full
+    accept→`+BCS`→Transparent-eSCO→mSBC-decode path is proven correct and will land
+    a 16 kHz sample the moment an AG selects `+BCS=2`.
+  - **G6 — HD/VoLTE wideband (mSBC) capture — PLANNED (2026-10-12).** Close G2
+    wideband on the OnePlus (AA:BB:CC:DD:EE:F1, codec_neg-confirmed, SIM'd). Needs a
+    call the AG negotiates wideband for (VoLTE/HD, both legs HD) so it selects
+    `+BCS=2`. **Step 0 DONE** (`record_call`: continuous `+BCS` ack through the accept
+    window + Transparent-air-mode accept listener), so `classic-sco trigger
+    --trigger none --codec msbc` works for a live call. Full procedure + pass
+    criteria are tracked at project level (G6). **Pass** = `+BCS=2` + 16 kHz
+    non-silent decode; on `+BCS=1` despite a confirmed-HD call, document a
+    BT-narrowband cap for this handset.
+  - **G6 attempt 2026-10-15 — still OPEN (not a code issue).** Ran `classic-sco trigger
+    --trigger none --codec msbc` on a live OnePlus call; the leg was **CVSD narrowband**
+    (passive `classic-sco check` = 48 B/frame), so no `+BCS=2`. VoLTE/HD Voice was **not
+    configured** on the handset for this call. Also note: stopping BlueALSA for the raw
+    path dropped the HFP-AG the phone was routing to (G3 rode on BlueALSA's `hfp-ag` on
+    `hci1`) → unstable route; BlueALSA restored to its original invocation after. **G6
+    needs VoLTE/HD ON + an HD-capable callee** (both legs HD) before retrying.
+  - **T1-2 / G6 bench investigation 2026-10-16 — RTL8761 SCO-over-HCI CONFIRMED at the
+    HCI level; BLOCKED on HFP presentation. Replicable procedure: `sco_audio.md`.** 8
+    bench captures against OnePlus 15R
+    (`78:ED:BC:23:67:96`) on hci2 (RTL8761 `B0:82:E2:23:E9:35`). **btmon proves hci2
+    emits `Setup Synchronous Connection` over HCI + negotiates eSCO** (not an Intel-style
+    offloader) → the T1-2 **hardware wall is cleared**. Every capture still FAILED, root
+    cause = HFP **procedure/presentation, not hardware**: (1) in HFP the **AG** owns
+    (e)SCO setup and the phone sent **0 incoming Sync-Conn-Requests** in all runs — it
+    never initiated to BLEEP; BLEEP correctly `sco_listen`s, times out, HF-initiates →
+    phone rejects `0x0d Limited Resources` (userspace `Errno 111`); CSR hci1 = `Errno 38
+    ENOSYS` (can't HF-initiate). (2) The host advertised **AG roles only** (`0x111F`/
+    `0x1112`); **no HF/HS/A2DP-sink** (`0x111E`/`0x1108`/`0x110B`) → to the phone (also an
+    AG) it looks like another phone → no audio-routing offered; `AT+BCC`/`AT+BVRA=1` →
+    `ERROR`. (3) CoD reverts to Computer (`0x000104`) without `main.conf Class`. **Two
+    valid paths forward** (see `sco_audio.md`): **A** — prove BLEEP's own raw SCO
+    with a **headset** (BLEEP-as-AG initiates, the legitimate direction); **B** — present
+    the host as **HFP-HF via BlueALSA** (`bluealsa -i hci2 -p hfp-hf -p a2dp-sink`,
+    durable `nohup`; v4.3.1 has **no `hsp-hs`**; default service is A2DP-only) + audio CoD
+    + re-pair, then capture via `classic-sco record --audio-method daemon` (`bluealsa-cli
+    list-pcms` `PROFILE=sco` is the go/no-go gauge). Evidence: `sco_hw_validation_*.tgz`.
+    Memory: `bti-t12-sco-validation-state`, `bti-bluealsa-hfp-hf-capture`.
+  - **✅ T1-2 Path A — PASS (2026-10-16). Raw host-initiated (e)SCO-over-HCI PROVEN on the
+    RTL8761.** BLEEP-as-AG originated a CVSD eSCO to the **PLT V8200 headset** on the
+    Lyre-Bird host (WSL2, RTL8761 `hci0` over USB/IP) and captured **32.7 s of non-silent
+    call audio** through its own `BTPROTO_SCO` socket. Evidence chain: honeypot
+    `[SPP] NewConnection` + full SLC (`AT+BRSF=793`→`ATA`) → `[SCO] AG audio link up
+    (mtu=255)` → btmon **`< HCI Command: Setup Synchronous Connection`** (host-initiated) →
+    `Synchronous Connect Complete  Status: Success (0x00)`, Link type eSCO, 10,914 SCO Data
+    RX pkts, clean teardown; WAV RMS 0.0142 / peak ±0.22–0.43 (non-silent). **Decisive fix:
+    present a Phone CoD** (`adapter-config set class Phone Smartphone --persist` →
+    `0x0C020C`) — with a Miscellaneous CoD the headset connected A2DP only and never opened
+    HFP RFCOMM. `--sco-initiate` made the AG originate the eSCO promptly (connect-first).
+    Confirmed replicable procedure: `bleep/docs/sco_audio.md` ("AG-initiated raw SCO capture
+    to a headset"); full record `sco_audio.md`. **SCO-over-USB/IP also validated.**
+    Scope: **CVSD narrowband only** — the PLT's BRSF `0x319`/793 lacks codec-negotiation
+    (bit 7), so **wideband/mSBC is NOT possible with the PLT** (needs a WBS-capable headset).
+    This closes the T1-2 hardware question; G2/G6 wideband remain open (need WBS hardware).
+  - **✅ SCO TX framing fix (2026-10-16) — inject no longer crashes the controller.** CVSD
+    **inject** had sized each SCO write to the controller host-write *buffer* bound
+    (`ScoLink.mtu`=255 on RTL8761) instead of the negotiated *air* packet (60); over USB/IP the
+    oversized `SCO Data TX dlen 255` writes removed hci0 from the bus (btmon `Index Removed`).
+    New `ScoLink.tx_frame_size(codec,peer)` resolves the write size layered/graceful: explicit →
+    live-negotiated (`BT_SNDMTU`→`SCO_OPTIONS`, hardened) → capability estimate
+    (`PeerCaps.sco_tx_frame_estimate`: mSBC/HFP-eSCO→60, HSP-only→30) → default, **clamped to
+    `SAFE_SCO_TX_FRAME`=60** on the non-authoritative paths so an oversized packet can never be
+    emitted. RX recv-buffer sizing and mSBC (fixed 60-byte H2) are unchanged. Tests:
+    `test_sco_mtu.py` (+7), `test_hfp_ag_sco_initiate.py` (+1). **Operator-attended inject
+    re-validation pending** (expect `SCO Data TX dlen 60`, hci0 stays attached, audible sweep).
+  - **✅ Adaptive SCO MTU resolution + transport investigation `--sco-mtu` (2026-10-16).**
+    Research proved Linux SCO socket options return the controller **buffer** MTU
+    (`conn->mtu`=`hdev->sco_mtu`), = the air packet only when btusb applied the USB isoc
+    alt-setting (native USB); **USB/IP doesn't apply it** → socket=255 + SCO-TX isoc endpoint
+    unconfigured (`dmesg: SCO packet for unknown connection handle`). New `ScoMtuProbe`
+    (`protocols/sco_mon.py`) reads the true air packet from the HCI monitor
+    (Sync-Conn-Complete `tx_packet_length`); new `analysis/sco_transport.py` reports USB/IP-vs-
+    native + isoc-alt-setting + dmesg + verdict. `tx_frame_size` chain: explicit → monitor →
+    socket(lower-only) → PeerCaps → default(60). **`--sco-mtu auto|probe|safe|N`** (default
+    `auto`, which already clamps the 255 buffer → 60, i.e. the crash fix is in the default).
+    `probe` adds the monitor read + diagnostic; also in `--check-env`. Tests: `test_sco_mon.py`,
+    `test_sco_transport.py`, `test_sco_mtu.py`. **Residual: SCO-TX over USB/IP may still fail
+    even at 60 (isoc endpoint not set up) — native-USB passthrough is the TX remedy (the report
+    says so).**
+  - **Hardware-validated 2026-10-16 (RTL8761 / USB/IP):** `--sco-mtu probe` sized every write to
+    60 (btmon: 6,400 SCO TX @ dlen 60; eSCO Success handle 6); 0 controller removals over two
+    full inject cycles — the oversized-write crash is fixed. No audible audio over USB/IP (as
+    predicted): kernel `SCO packet for unknown connection handle`, 164/6400 TX completed →
+    `vhci_hcd` doesn't configure the SCO isoc endpoint. No code defect remains; raw SCO-TX/inject
+    audio needs native-USB passthrough. Next cross-check: BlueALSA daemon SCO path (Path B).
+  - **🔧 TODO — daemon-backed SCO inject (finding refined 2026-10-17).** Path B cross-check showed
+    over USB/IP: **capture (RX) works** (daemon 43 s clear audio) and **inject (TX) works via the
+    BlueALSA daemon — operator-confirmed audible** — but BLEEP's **raw `BTPROTO_SCO` TX does not**
+    (raw socket↔SCO-connection binding fails over USB/IP; `SCO packet for unknown connection
+    handle`). So inject is BLEEP-solvable WITHOUT native-USB: add a **daemon inject path**
+    (`audio_system.system_play_hfp` → `aplay`/paplay to `bluealsa:DEV=<mac>,PROFILE=sco`, mirroring
+    `system_record_hfp`) + an `--audio-method {auto,raw,daemon}` on `classic-sco play` and the
+    honeypot `--audio-in`, with `auto` preferring the daemon when it owns SCO. Plan pending
+    operator acceptance.
+  - **✅ DONE 2026-10-17 — daemon-backed SCO inject.** `audio_system.system_play_hfp` +
+    `_find_bluealsa_sco_sink` (play to `bluealsa:DEV=<mac>,PROFILE=sco`), `hfp_audio.play_hfp`
+    dispatcher (auto|raw|daemon), `classic-sco play --audio-method {auto,raw,daemon}`, transport
+    verdict refined to point at the daemon path for USB/IP inject. Honeypot `--audio-in`
+    daemon-inject **deferred by design** (owns its own SLC; use `classic-sco play --audio-method
+    daemon` over USB/IP). BlueALSA not auto-started. Tests: `test_audio_hfp_capture.py` (+16).
+    Docs: `sco_audio.md` ("Inject method: raw vs daemon"), `cli_usage.md`.
+
+### Telephony command-verification test-bed — P1 Tier A DONE `[3.7.36]` (2026-12-11)
+Plan: `BLUETOOTH_TELEPHONY_TESTBED_PLAN.md`; doc: `telephony_verify.md`. A composition-only
+harness (no engine change) that scores the HFP AT / call-control surface vs HFP 1.8 / 27.007 /
+V.250 and rolls up disclosures (IMEI/operator/MSISDN).
+- [x] **P1 Tier A (offline loopback).** `ble_ops/classic/telephony_verify.py`: `Driver`/
+  `LoopbackDriver` (HF probe ⇄ AG emulator over socketpair), predicate library (unsolicited-
+  interleave-tolerant), deployment `Envelope` (per-persona capability/constraint → per-case
+  expected-OK/ERROR/skip; `hfp.envelope` override), `build_cases`/`run_suite`/`render_text`+JSON.
+  CLI `classic-telephony verify [--persona …|--all-personas] [--report text|json]` (routed before
+  the Telephony1 lookup — no device/plugin needed). `tests/test_telephony_verify.py` (14).
+  **25/25 PASS across all 5 HFP personas**; telephony regression 306-green. **UNPUSHED.**
+- [~] **P2 Tier B (on-air two-adapter loopback)** — SOFTWARE COMPLETE `[3.7.37]`–`[3.7.39]`. `RfcommDriver`
+  **COMMITTED `0b69b6c`** (reuses `discover_service_channel_ex`+`rfcomm_open_with_profile_release`+`HfProbeSession`;
+  CLI `verify --tier B --target --adapter --channel --persona --authorized`; `verify_target`; hardware-free tests
+  via served-AG-over-socketpair; ROE control gate). Hardened `run_suite` (connect-in-try→`report.error`; timeout
+  floor; **R-B1 mid-suite transport-drop capture `[3.7.39]`** — partial report kept, driver closed, no traceback;
+  25 tests). **B1 harness `scripts/telephony_tier_b_loopback.sh` `[3.7.39]`** (preflight-gate → serve AG → verify
+  --tier B → `--compare-tier-a` transcript diff; channel pinned both sides; evidence `telephony_b1_*/` gitignored).
+  **Remaining = live gate B1 (attended):** run the harness on the bench.
+- [x] **Classic host-readiness preflight (§4.6) `[3.7.38]`** — `classic-telephony preflight [--tier B|C]
+  [--adapter hciY] [--peer-adapter hciX] [--target MAC] [--probe-sdp]`; read-only scorecard in
+  `core/preflight.py` (`TelephonyPrereqReport`/`check_telephony_prereqs`, following
+  `DeploymentPrereqReport`/`PanPrereqReport`), **re-implementing no probe** — aggregates
+  check_path/list_adapters/check_btmgmt/check_device_state/compat.supports/find_telephony_paths(F4)/
+  is_ofono_available(F5)/sco_support. Tier B blocks on RFCOMM+HF-controller; Tier C gaps are advisories.
+  `tests/test_telephony_preflight.py` (16, hw-free); live-rendered on-bench. UNPUSHED.
+- [~] **P3 Tier C (D-Bus plane + cross-check)** — SOFTWARE COMPLETE `[3.7.40]` — commit `3513c1c` on main, UNPUSHED (plan §4.7, **Option C**).
+  `DbusDriver` reads the BlueZ `Telephony1` / oFono plane *as itself* (`run_dbus_matrix`, reusing
+  `CaseResult`/`VerificationReport`), **not** the AT `run_suite`; `cross_check` compares planes fact-by-fact
+  → PARITY/DELTA/**AT-ONLY** (identity opacity)/DBUS-ONLY. CLI `verify --tier C --target MAC [--ofono]
+  [--isolated-switch] [--cross-check-with REPORT.json]`; exit non-zero on F4 or any DELTA. F4 handled as a
+  clean failed run (no Telephony1 object). `tests/test_telephony_dbus_driver.py` (21, hw-free); live-rendered
+  on-bench (F4 here = 0 Telephony1 objects). Wraps existing `dbuslayer/telephony.py` + `dbuslayer/ofono.py`;
+  no AT→D-Bus translation. UNPUSHED.
+  - [x] **C3-1 fix `[3.7.43]`** (commit `0ad15be`, UNPUSHED) — `DbusDriver.connect()` probed oFono *after*
+    raising F4, so the oFono arm was unreachable under F4; now probes oFono first and, with a live oFono
+    fallback, records F4 as a `dbus:slc` SKIP and reads the oFono arm (`driver.f4`). +2 tests. Suite 7357-green.
+  - [x] **C1/C2 SETTLED LIVE (2026-12-16)** vs OnePlus 15R on `hci1` — see changelog live-validation block.
+    **F4 REFUTED:** the telephony plugin is present; F4 is an HFP-**ownership** state. Stopping WirePlumber
+    let bluetoothd win HFP → `Telephony1` materialized (first ever on this host). **C2 cross-check = 0 DELTA**
+    (operator PARITY; CIND DBUS-ONLY; manufacturer/model/MSISDN AT-ONLY; IMEI refused both) — identity-opacity
+    confirmed live. **F5 settled** (oFono active + enumerates the OnePlus as an HFP modem; modems `online=0`).
+  - [x] **F6 (attended): live SCO voice-stream capture — ✅ DONE 2026-12-16** via the proven
+    **Host-as-HF / BlueALSA `hfp-hf`** path (`sco_audio.md` → "Host-as-HF"; reproduces the 2026-11-08
+    validation). Captured 20 s / 32 kHz **LC3-SWB** call audio from the OnePlus 15R (btmon: transparent
+    eSCO, EV3, 2 Mbps EDR, `BR-ESCO` data on hci1). Procedure: oFono **stopped**, sound server down,
+    `media-backends --start --profiles hfp-hf --free-conflicts`, connect phone, call routed to host,
+    `audio-record <MAC> call.wav --hfp --audio-backend bluealsa`. **Routes that do NOT work (don't retry):**
+    `classic-sco record --method raw` (no HF SDP + "Computer" CoD → AG refuses (e)SCO, `0x0d`);
+    `classic-hfp emulate` (same outbound-RFCOMM HF client); oFono-as-HF (bluetoothd's telephony plugin
+    wins HFP → oFono modem power-on times out). All were pre-documented in `T1-2_SCO_HANDOFF.md` §4/§7.
+
+### Native HFP Hands-Free profile (`classic-hfp serve`) — Phase 1 ✅ `[3.7.44]`, Phase 2 ✅ `[3.7.45]`
+Plan: `NATIVE_HFP_HF_PROFILE_PLAN.md`. BLEEP registers the HFP-HF profile (`0x111E`) and a phone connects
+its HFP *to BLEEP* (no BlueALSA/oFono) — the HF counterpart to the AG honeypot (`classic-spp --hfp`).
+- [x] **Phase 1 `[3.7.44]`** — `dbuslayer/hfp_hf_profile.py` (bluez-alsa opt shape, no `Role`) +
+  `hf_engine.py::serve_hf` + `AT+CIND?` trigger hardening + `classic-hfp serve` (ROE-gated) + 6 hw-free
+  tests. **On-air validated:** auto-captured 84.5 s CVSD end-to-end.
+- [x] **Phase 2 (mSBC) `[3.7.45]`** — `capture_link_to_wav(codec=)` mSBC decode (sidecar + 16 kHz WAV,
+  libsbc-degrade) + codec-aware `ag_capture_call`/`hf_capture_call` (Transparent eSCO) + `_run_capture`
+  threads the AG-selected codec + 5 hw-free tests. **On-air finding:** the OnePlus **declines mSBC** (sends
+  `+BCS: 2` then `+BCS: 1` → CVSD, even with `AT+BAC=2`); it commits to **LC3-SWB**, not mSBC. mSBC code is
+  tested; its on-air demo needs an mSBC-committing AG.
+- [x] **Phase 3 (LC3-SWB) `[3.7.46]`** — framing/decode/codec/CLI. On-air: OnePlus declines wideband (see 3b).
+- [x] **Phase 3b Fix A (eSCO-S4) `[3.7.47]`** — HF BRSF advertises eSCO-S4. On-air **insufficient**: the
+  OnePlus still downgrades wideband at `+BCS` (never attempts a Transparent eSCO). Fix A kept.
+- [x] **HF-presentation delta DIAGNOSED + Fix B built/tested `[3.7.60]`–`[3.7.62]`** — cheap AT deltas
+  (AT+BAC=1,2,3, AT+BCC) + session-held 0x0063 SCO socket + ENOSYS→CVSD fallback. On-air insufficient.
+- [x] **Native wideband DISPOSED `[3.7.63]`** — `fixbv3` on-air (btmon): BLEEP's raw-socket approach gets
+  **0 Transparent eSCO** (71 CVSD Setup-Sync, 0 Transparent; silent WAVs) despite `+BCS: 3` in the AT plane.
+  **Root cause:** BLEEP **originates** a CVSD eSCO (`_accept_or_connect` accept→connect fallback, 63 outgoing
+  Setup-Sync) vs BlueALSA's **pure-accept** of the AG's Transparent eSCO. Native wideband made **opt-in**
+  (`serve --experimental-wideband-sco`); default pins capture to proven CVSD (0x0060). BRSF-756 parity kept.
+  **Use BlueALSA-as-HF for wideband** (F6 LC3-SWB proven, [[bti-bluealsa-hfp-hf-capture]]).
+- [x] **Pure-accept HF-capture mode BUILT `[3.7.64]`** (`NATIVE_HFP_HF_PROFILE_PLAN.md` §12.6). The real native
+  wideband fix: `sco_listen(defer=True)` (BT_DEFER_SETUP, SOL_BLUETOOTH opt 7) so the 0x0063 air-mode governs
+  the accept-side negotiation, + `_accept_or_connect(never_originate=True)` so HF-role wideband **only** accepts
+  the AG's eSCO and never originates (originating a CVSD eSCO was `fixbv3`'s downgrade root cause). Wired behind
+  the opt-in flag (`_arm_session_sco` arms `defer=True`; `_run_capture` passes `never_originate=_wideband_serve()`);
+  CVSD fallback keeps originate. +9 hw-free tests; default/MITM/relay/Path-A paths unchanged (triple-passed).
+  **Live-proven** `sco_listen(defer=True)` sets BT_DEFER_SETUP (readback 1), `defer=False` off (readback 0).
+  - [x] **§12.6 ON-AIR DONE `[3.7.64]` (s126, 2026-12-18, 3 calls) — pure-accept WORKS, accept air-coding was
+    CVSD:** btmon — **0 host Setup-Sync** (fixbv3: 71), **7 Accept-Sync**, AG selected **`+BCS: 3` on all 3
+    calls** (fixbv3: 0 — the fix flipped the AG to *attempt* wideband), but **0 Transparent** eSCO; completed
+    CVSD (0x02) + 0-byte `EPROTO`. Root cause: the Accept-side air-coding comes from the ACCEPTED socket, not
+    the 0x0063 listener → Accept went out CVSD → AG's Transparent LMP-failed (0x1e). Evidence
+    `scratchpad/s126_pureaccept_20261218-190907`.
+  - [x] **§12.6b accept-side voice BUILT `[3.7.65]`:** `sco.set_sco_voice` (set BT_VOICE on the accepted
+    deferred socket, BlueALSA parity) + `_accept_or_connect(accept_voice=)` (re-assert 0x0063 on conn) +
+    read-time `EPROTO`→CVSD fallback (never 0 bytes). Default-safe; +6 hw-free tests; 199 regression green.
+  - [x] **§12.6 ON-AIR DISPROVEN (s126) + §12.6c CORRECTION `[3.7.66]`:** btmon showed the Accept is a kernel
+    **auto-accept** (sub-2 ms, from the *listening* socket's voice) — so `BT_DEFER_SETUP` never deferred and
+    §12.6b's accepted-socket voice ran too late; BlueALSA's working Accept uses listener `Setting 0x0003`
+    (`Max latency 13`), BLEEP's was `0x0060`/`65535`. Prime suspect for BLEEP's 0x0060: **WirePlumber left up**
+    (F6 had it stopped) won the auto-accept. §12.6c: present the **listener** Transparent via the existing
+    `sco_listen(transparent=True)` idiom (0x0003); **retired** defer/`set_sco_voice`/`accept_voice`/
+    `VOICE_TRANSPARENT_16BIT`; kept never-originate + read-EPROTO→CVSD fallback. End-to-end proven
+    (`HfSession` arms `BT_VOICE=0x0003`); regression 196 green.
+    - [x] **§12.6c ON-AIR DONE (s126c, 3 calls) — THIRD DISPROOF; native raw-socket wideband structurally
+      unreachable:** WirePlumber stopped + listener 0x0003 → **9 Accepts all `Setting 0x0060` (CVSD), 0
+      Transparent**; never-originate held (0 Setup-Sync). hci1 controller `voice_setting`=0x0060 → the kernel
+      auto-accept takes the air-coding from the **controller/hci_conn voice, not the socket**. BlueALSA reaches
+      Transparent via BlueZ-HFP integration, **without** `Write Voice Setting` (0 in F6). §12.6c capture works
+      (real CVSD, calls 2–3; call-1 32 kHz = decode artifact). Native wideband → §12.7. Evidence
+      `scratchpad/s126c_20261218-221142`. **Proven wideband path stays BlueALSA-as-HF (F6).**
+  - [ ] **§12.7 — native wideband via BlueZ-HFP integration — FUTURE WORK** (plan §12.7): a self-contained
+    BLEEP native wideband path **alongside** BlueALSA (BLEEP must speak both methods). The kernel SCO auto-accept
+    takes the air-coding from the controller/hci_conn voice, set to Transparent only when a BlueZ-integrated HFP
+    backend negotiates mSBC/LC3 — which BLEEP's standalone raw-socket HF is not. Candidate spikes (prove/disprove
+    w/ btmon first): (1) BlueZ-managed HFP registration (Profile1/oFono HandsfreeAudioAgent, mirrors
+    `media_application.py`); (2) `HCI Write Voice Setting`=0x0003 pre-eSCO spike (BlueALSA doesn't use it, so
+    likely insufficient alone); (3) read `net/bluetooth/sco.c` 6.12.20 for the exact auto-accept voice source.
+    Keeps the §12.6c groundwork (never-originate + Transparent listener + EPROTO→CVSD fallback). Low priority
+    (BlueALSA covers the capability) but required for the "speak every method" mandate.
+- **Phase 4** — HF-role uses. See also `MIMICRY_COMMS_METHOD_COVERAGE_PLAN.md`.
+  - [x] **Increment 1 — HF honeypot persona `[3.7.48]`:** `classic-hfp serve --personality <creature>` drives
+    HF features/codecs from a menura `hf.json`. +2 hw-free tests.
+  - [x] **Increment 2 — HF-side SLC/AT fuzzing `[3.7.49]`:** `classic-hfp fuzz <mac>` — 24-case AT corpus,
+    response classifier (disconnect = robustness signal), `HfProbeSession.send_raw`, ROE-gated (else dry-run).
+    +22 hw-free tests.
+  - **Increment 3 — MITM relay (AG↔HF)** — plan `NATIVE_HFP_HF_PROFILE_PLAN.md` §13. Semantic relay
+    (terminate both SLCs, translate CIND indices) — not byte pass-through.
+    - [x] **3a-0 + 3a `[3.7.50]`:** SLC-handshake refactor (`send_at_reply`/`at_verb`/`is_slc_handshake`) +
+      hw-free `HfpMitmRelay` engine (`hfp_mitm.py`: AtDecision/hooks/CindTranslator/transcript). +16 tests.
+    - [x] **3b — live orchestration CODE `[3.7.51]`:** `SocketLineEndpoint`+`make_mitm_relay`+`run_hfp_mitm`
+      + CLI `classic-hfp mitm` (ROE-gated). +9 hw-free tests.
+    - [x] **3b-2 — AG-initiated headset SLC `[3.7.52]`:** `connect_headset_ag` (SDP `0x111E`→outbound RFCOMM,
+      the direction a true HF headset expects) + `--headset-mode {auto,initiate,accept}`; also fixed a latent
+      AG-responder bug (answer the headset SLC via `hfp_commands.dispatch`/`HfpAgState`, not the persona
+      fallback). +7 hw-free tests.
+    - [x] **3b fixes + on-air VV&A `[3.7.53]`:** **Fix 1** crash-safe/tailable transcript (per-line
+      `record_sink`, line-buffered flush — the post-`run()` write was lost on Ctrl-C); **Fix 2** call-presentation
+      bridge (`presentation_enable_cmds`: 2a always `AT+CLIP=1`, 2b mirror headset `AT+CCWA=1`) so the phone
+      emits `+CLIP` to rewrite. +6 hw-free tests. **✅ ON-AIR PROVEN 2026-12-17 (OnePlus 15R + PLT V8200):** full
+      topology, live call relayed, and `--rewrite '+CLIP=…'` replaced a real caller-ID (`+18603412265` "Spam
+      Risk")→`000-MITM-DEMO` in the headset stream — confirmed in transcript (`action=replace`) + btmon. Doc:
+      `hfp_emulation.md` "HFP MITM relay".
+    - [x] **3c-transparent — `--relay-mode transparent` (passive wire-tap) `[3.7.54]`:** a true byte-tunnel
+      (BLEEP answers nothing, forwards verbatim) for faithful passive observation of embedded/headless HFP —
+      `transparent` flag on `HfpMitmRelay` (skips local-SLC-answer + CIND-remap, keeps hooks + record sink) +
+      `run_hfp_mitm(relay_mode=)` (skips `_run_hfp_slc`/`_answer_ag_slc`/bridge, captures raw sockets) + CLI.
+      +6 hw-free tests. **✅ ON-AIR PROVEN 2026-12-17:** end-to-end SLC completed through the tunnel (verbatim
+      `AT+BRSF`/`+BRSF`/`+CIND`/`AT+CMER`, all `action=pass`), live call `RING`/`+CIEV` relayed with zero
+      injection; revealed the PLT doesn't enable CLIP itself (semantic mode masked that). Complements the
+      semantic default. Plan §13.8.10; doc `hfp_emulation.md`.
+    - [x] **3c — SCO call-audio relay MVP `[3.7.55]`:** `classic-hfp mitm --relay-audio` + `sco_relay()`/
+      `_sco_relay_pump` (`hfp_audio.py`) — accept the phone's (e)SCO + originate the headset's, pipe CVSD
+      frames both ways (same-codec passthrough, no transcode), re-arm per call. +6 hw-free tests
+      (`test_sco_relay.py`); PoC `scratchpad/sco_relay_pump_poc.py`. ROE: real voice → `--authorized`.
+      **✅ ON-AIR PROVEN 2026-12-17:** live call audio relayed BOTH directions over TWO CONCURRENT SCO links
+      (hci0+hci1 — the #1 gate passes). Quality degraded (downlink severe/uplink slight); btmon root-cause:
+      frame-size + throughput DISPROVEN (48-byte, 333.4/s streaming), **eSCO instability CONFIRMED** (11
+      disconnects / ~129s of 391s gapped) → fix is `--pace`/pump-efficiency, not a data-path bug. Evidence
+      `scratchpad/sco_reval_20261217-233013/`. **⚠️ superseded — see 3c-instrument `[3.7.56]`.**
+    - [x] **3c-instrument + corrected root-cause `[3.7.56]`:** a triple-pass **disproved** the `--pace` fix
+      (clock drift 0.034%, 0 gaps > 24 ms window, 333/s streaming — host side already near-optimal). Likely
+      dominant cause = **inherent double-CVSD transcode** (CVSD air-coding → HCI carries PCM → relay re-encodes
+      = 2nd lossy hop; Core Spec Vol4 PtE §6.12/§7.3.26), not pacing. Built in-pump instrumentation
+      `_sco_relay_pump(metrics=, clock=)` — per-direction gap histogram/underruns/write-backpressure/rate,
+      logged + folded into stats; the discriminator for a clean re-measure. +6 hw-free tests.
+    - [x] **3c clean on-air re-measure (attended) DONE 2026-12-18:** one 56.9 s call, **no btmon**. In-pump
+      metrics **pristine** both ways (333.6/333.4 fps = ideal; underruns=0, backpressure=0; max gap <24 ms
+      window). Operator by ear: both lanes still fuzzy → degradation **not host-side**. PoC
+      `scratchpad/cvsd_poc/cvsd_double.py`: 2nd CVSD generation = **~4.8 dB SNR / ≈3× noise**. `--pace` CLOSED.
+      Evidence `scratchpad/sco_clean_20261218-083721/`.
+    - [x] **3c re-measure CORRECTION (2026-12-18):** the earlier "phone declines wideband with BLEEP" was
+      **DISPROVEN** — the transcript shows the phone repeatedly selected `+BCS: 2` (mSBC); `--relay-audio`
+      **hardwires CVSD** (no `--audio-codec` on `mitm`; `sco_relay` opens `VOICE_CVSD` independent of `+BCS`),
+      which forced the downgrade. F6 proved this phone does LC3-SWB with BlueALSA-as-HF. **The double-CVSD
+      floor is real for the CVSD relay but NOT inherent to relaying** — see plan §13.8.11.1.
+    - [x] **3c-WB headset probe DONE 2026-12-18 — PLT V8200 is CVSD-ONLY ❌** (`scratchpad/plt_msbc_probe_*/`):
+      AG-side SLC (BLEEP=AG via `connect_headset_ag`+`_answer_ag_slc`) read the headset's `AT+BRSF = 0x0319`
+      (**codec-neg bit 7 CLEAR**) + **empty `AT+BAC`**. Common phone↔headset codec = CVSD → wideband verbatim
+      passthrough **impossible with this headset**; the double-CVSD floor stands *for this bench*, mechanism =
+      **headset** (not the phone). So the CVSD relay is at its quality ceiling on current hardware.
+    - [ ] **3c-WB wideband passthrough** — plan §13.8.11.1. **Now gated on acquiring a WBS-capable HFP headset**
+      (BRSF bit 7 set, `AT+BAC` lists `2`). With one: add `--audio-codec {cvsd,msbc}` to `mitm` (wiring) + drive
+      the (e)SCO air-mode from the relayed `+BCS` (spike) → attended mSBC re-measure (expect ~4.8 dB regained).
+      **3c-transcode** (mSBC phone-leg ↔ CVSD headset-leg) only makes the *phone* leg wideband (forensic
+      capture) — the headset still hears CVSD, so it does not fix the operator-heard degradation; stays deferred.
+    - [x] **3c-record + codec auto-detect `[3.7.57]`:** `classic-hfp mitm --record-audio DIR` (per-call tee →
+      CVSD WAV / mSBC `.msbc` sidecar, `_ScoCallRecorder`) + `--audio-codec {cvsd,msbc,auto}` (`auto` latches
+      the relayed `+BCS` via `NegotiatedCodec`; `sco_relay` re-arms its air-mode to match). CVSD path
+      byte-identical; +12 hw-free tests; suite 7469-green. **`--record-audio` on-air PROVEN 2026-12-18**
+      (49.3 s call → both per-call WAVs, 8 kHz, real voice both ways, metrics pristine). `auto` **wideband**
+      re-arm still pending a WBS headset on-air.
+    - [x] **3c-mute `[3.7.58]`:** `classic-hfp mitm --mute {uplink,downlink,both}` — drop the call audio in
+      one/both directions (the audio analog of `--block`): the pump reads + records the muted direction but
+      skips `write_frame` (`dropped` metric). `_sco_relay_pump(mute_keys=)` + `_mute_keys_for` → `sco_relay`
+      → `run_hfp_mitm` → CLI. +8 hw-free tests (30 in test_sco_relay.py); CVSD-validatable on the bench.
+    - [x] **3c-inject `[3.7.59]`:** `classic-hfp mitm --inject-audio WAV[:dir]` (+ `--inject-mode {replace,mix}`,
+      `--inject-loop`) — substitute/mix a WAV toward one side mid-call (the audio analog of `--rewrite`). The
+      pump replaces the forwarded frame with the clip while recording the real one. `_AudioInjector`/`_mix_pcm16`
+      /`_prepare_inject_frames` → `sco_relay(inject=)` → `run_hfp_mitm` → CLI. `injected` metric. +13 hw-free
+      tests (43 in test_sco_relay.py). **Audio plane now matches the AT plane: record/mute/inject.**
+    - [x] **3c-inject on-air PROVEN 2026-12-18:** live OnePlus call, `--inject-audio tone:downlink --inject-loop`
+      → all 6010 downlink frames injected(INJECT) + forwarded (headset heard the 1 kHz tone, not the caller);
+      uplink relayed (5996). Spectrum dual proof: the recorded downlink was voice-like (156 Hz, tonality 0.13),
+      **NOT the 1 kHz tone** (tonality 1.00) → the inject replaced the forward, the recording stayed pre-injection.
+    - [ ] **3c variants** (plan `NATIVE_HFP_HF_PROFILE_PLAN.md` §13.8.11) — remaining, after 3c-WB:
+      3c-SWB → `--pace` (CLOSED unless drops ever prove dominant) → `--transcribe` → transcode (deferred).
+    - [x] **HF-presentation delta DIAGNOSED + cheap fixes `[3.7.60]`** (plan §12): offline btmon diff
+      (`f6_pathB` BlueALSA vs `p3b` BLEEP) proved the wideband downgrade is at the **eSCO accept** (BLEEP
+      accepts CVSD+don't-care-QoS; BlueALSA Transparent+eSCO-S4), not the AT `+BCS`. Fixed the cheap AT deltas:
+      `AT+BAC`→`1,2,3` (`_hf_codecs_for_codec`) + `AT+BCC` on wideband attempts (CVSD path unchanged). +8 tests.
+    - [x] **HF-delta Fix B IMPLEMENTED `[3.7.61]`** (plan §12.5): spike confirmed eSCO-S4 QoS is kernel-auto
+      (`esco_param_msbc`) + the correct accept air-mode is `BT_VOICE=0x0063` (0x0003 = garbage on accept;
+      6.12.20 accepts 0x0063). `sco.py` `VOICE_TRANSPARENT_16BIT`+`sco_listen(voice=)`; `_prearm_wideband_sco`
+      arms a 0x0063 listener at a wideband `+BCS` before `AT+BCS` (released on CVSD, oscillation-safe; CVSD
+      no-op); `_run_capture` hands it to the capture (`listener=`). +6 hw-free tests; CVSD path byte-identical.
+    - [x] **HF-delta Fix B on-air VALIDATION DONE 2026-12-18 — `+BCS`-time pre-arm FAILED:** `serve --codec
+      lc3-swb` + btmon → pre-arm `sco_prearm_failed [Errno 98] Address already in use`; eSCO still accepted CVSD;
+      AG still downgraded `+BCS: 3→1`. Cause: `call_active` fires BEFORE `+BCS` for this phone → the capture
+      already bound the adapter's SCO listener → the pre-arm's 2nd bind = EADDRINUSE (one listener/adapter). The
+      `_on_bcs` pre-arm is too late + conflicts. Evidence `scratchpad/fixb_val_20261218-134920/`.
+    - [x] **HF-delta Fix B v2 IMPLEMENTED `[3.7.62]`:** `_arm_session_sco` arms ONE `0x0063` SCO listener at
+      `HfSession.run()` start (post-SLC) for a wideband serve; capture always accepts on it (`listener=`);
+      re-armed per call (`_stop_audio`); `+BCS`-time pre-arm removed. CVSD/unauth/no-audio/inject do not arm
+      (byte-identical). +8 hw-free tests. No EADDRINUSE (one socket, ready before the eSCO).
+    - [x] **HF-delta Fix B v2 on-air DONE 2026-12-18 — session-arm works; native wideband NOT achieved:**
+      `serve --codec lc3-swb` + btmon → session-arm fired (no EADDRINUSE), BUT the OnePlus did not negotiate
+      wideband this run (0× `+BCS`; 30× *basic* Setup-Sync, CVSD) → `0x0063` accept = ENOSYS → fallback to CVSD.
+      AG wideband negotiation is **inconsistent**. Added graceful **ENOSYS→CVSD fallback** (`ag_capture_call`) so
+      a wideband-requested capture never yields 0 bytes (removes the `[3.7.61]` regression). +11 tests. Evidence
+      `scratchpad/fixbv2_val_*`.
+    - **CONCLUSION:** native-HF wideband via raw `BTPROTO_SCO` is **unreliable on this hardware** — use
+      **BlueALSA-as-HF** for wideband phone capture (F6 LC3-SWB, proven). Fix B machinery stays (attempts
+      wideband, falls back to CVSD). Deeper native wideband (BlueALSA kernel path vs raw-socket Enhanced
+      Setup-Sync) deferred — low value since BlueALSA works.
+    - [x] **HF-delta on-air re-test DONE 2026-12-18 — cheap deltas INSUFFICIENT, Fix B confirmed:**
+      `serve --codec lc3-swb` + btmon showed the `[3.7.60]` fixes on the wire (`AT+BAC=1,2,3`, `AT+BCC`) but the
+      AG still downgraded (`+BCS: 3`→`1`) because BLEEP still accepts the eSCO as **CVSD + don't-care QoS** (3×)
+      — identical to the pre-fix `p3b` baseline. Fix B (eSCO-accept socket-lifecycle) is the real requirement.
+      Evidence `scratchpad/hfdelta_retest_20261218-121527/`.
+    - [x] **3c-mute on-air PROVEN 2026-12-18:** live OnePlus call, `--mute downlink` → downlink forwarded 0
+      frames (824 seen, 824 dropped(MUTED)) while uplink relayed (503); the muted direction's recording was
+      non-silent (RMS 79) — dual proof the audio existed and was dropped from forwarding (directional).
+
+### HFP SCO call-audio capture (Phase D4, capture-only) — DONE (2026-10-06)
+- [x] AG honeypot records each active call's SCO (`classic-spp register --hfp --audio
+  [--audio-out DIR]`); `HfpAgSession` call-indicator hook + `hfp_audio.ag_capture_call`.
+- [x] HF probe captures call-band audio (`classic-hfp probe --audio`), **ROE-gated**
+  (`--authorized`) + audit-logged, HFP-AG only.
+- [x] Shared `hfp_audio.capture_link_to_wav` (duration- or stop-driven); unit tests
+  across `test_sco_detect/audio`, `test_hfp_client`, `test_hfp_ag`.
+- [x] **D3a mSBC/WBS wideband (option B)** (2026-10-06) — Transparent-eSCO socket
+  support (`BT_VOICE`), `wbs_socket_capable` detection in `classic-sco check`/`--check-env`,
+  rate-aware daemon capture (`bluealsa_sco_rate` ⇒ decoded 16 kHz mSBC), `--codec msbc`,
+  raw `.msbc` sidecar seam. +12 tests; guide `bleep/docs/sco_audio.md`.
+- [x] **D3b/c raw mSBC codec (option A)** (2026-10-06) — `ble_ops/audio/msbc.py`:
+  libsbc ctypes decode + HFP H2 de-framing (`deframe_msbc`/`decode_msbc_frames`/
+  `decode_sidecar_to_wav`), wired into `record_call(codec="msbc")` (decodes sidecar →
+  16 kHz WAV when libsbc present, honest degrade otherwise). Live round-trip validated.
+  +18 tests (`test_msbc.py` + decode path in `test_sco_audio`). mSBC **encode** (for
+  injection) deferred with D4.
+- [x] **Honeypot re-assessment (2026-12-19) — AG codec control-plane ↔ data-plane consistency
+  (H-2), `[3.7.67]`.** After the HFP/SCO arc: the AG `+BCS` offer was decoupled from the SCO audio
+  it carried — a wideband persona offered `+BCS: 2` (mSBC) but `_run_audio_capture`/`_run_audio_inject`
+  ran CVSD (never read `state.selected_codec`). Per spec mSBC/LC3-SWB need Transparent (0x03) eSCO, so
+  that feeds a real HF garbage. Fix: `select_codec(allow_wideband=)` + `codec_id_name`/`CODEC_NAMES` +
+  `HfpAgState.wideband_ok` (resolved from `msbc_available()`); all 3 offer sites gate mSBC on libsbc
+  (H-2b); capture/inject thread `codec_id_name(selected_codec)`. §12.6 EPROTO→CVSD keeps accept honest;
+  H-1 (offer LC3-SWB) deferred (needs an LC3 SCO encoder). +8 tests (`TestH2NegotiatedCodec`). On-air
+  consistency check (offer→air-coding→decoded-WAV vs PLT) pending.
+- [x] **Honeypot re-assessment finding (mSBC, 2026-10-06) — AG now drives codec
+  negotiation.** RESOLVED: the AG emulation previously advertised `codec_neg` but never
+  sent `+BCS` (fingerprintable; no wideband). Now `AT+BAC`/`AT+BCC`/`AT+BCS` perform the
+  full exchange (`hfp_commands.py`), the AG also offers `+BCS:` AG-initiated on call-active
+  (`hfp_session._maybe_negotiate_codec`), with counter-select/recovery and per-call reset;
+  gated on `codec_neg` so legacy personas stay byte-identical. Documented in detail in
+  `hfp_emulation.md` (*Codec negotiation (WBS/mSBC)* + known-gaps list). +12 tests.
+- [x] **H-2 on-air validation (CVSD end, 2026-12-19).** Wideband `oneplus_15r` AG persona served the
+  CVSD-only PLT V8200 (hci1): btmon confirmed `+BCS: 1` (degraded to the HF), `codec='cvsd'` threaded
+  into capture, `Air mode: CVSD (0x02)` eSCO, 60 s coherent 8 kHz audio — control↔data↔capture
+  consistent, no regression. **mSBC end NOT reachable here** (local controllers refuse to page each
+  other → no BLEEP↔BLEEP loopback; no external wideband HF). `scratchpad/h2_plt_*`.
+- [ ] **H-2 mSBC on-air (pending a wideband HF headset).** The true AG-mSBC consistency test (offer
+  `+BCS: 2` → Transparent eSCO → mSBC-decoded WAV) needs a real mSBC-capable HF (bench scan found none;
+  PLT is CVSD-only). Run `classic-spp register --hfp --personality oneplus_15r --audio-out <dir>
+  --sco-initiate` + btmon when such a headset is available.
+- [x] **AG AT-surface fidelity pass (2026-12-19, re-assessment):** the Razer/PLT HFs probe
+  `AT+CLCC` / `AT+BTRH?` / `AT+XEVENT`. Verified each against **real-OnePlus ground truth** (MITM
+  relay transcripts 2026-12-17/18, OnePlus-as-AG): **CLCC already faithful** (BLEEP emits
+  `+CLCC: 1,1,4,0,0,"num",145` matching the real device; the original "returns ERROR" nit was a
+  misread — proven by PLT btmon showing BLEEP emit `+CLCC: 1,1,4,0`); **BTRH? already faithful**
+  (`_h_btrh` routes through `_err` → `+CME ERROR: 4` under CMEE=1 / `ERROR` under CMEE=0, matching
+  the real OnePlus's dominant reply). **One real tell found + fixed:** `AT+XEVENT` — real OnePlus
+  answers `OK` (HF user-agent/battery/wear info), BLEEP answered `ERROR`; added `AT+XEVENT` to the
+  `oneplus_15r` persona `tolerated` set + a `transcript.json` replay step locking it. See
+  bti-reassess-honeypot.
+- [x] **HFP audio injection — standalone (D4 inject)** (2026-10-07) — `classic-sco play
+  --codec {cvsd,msbc} [--no-pace]`: CVSD + wideband mSBC (libsbc `encode_pcm_to_msbc` +
+  `enframe_msbc`, Transparent eSCO), paced to the frame rate by default. Live round-trip
+  validated. +~20 tests (`test_msbc` TestEnframe/TestEncode, `test_sco_audio` inject).
+- [x] **AG-honeypot audio injection / AG-initiated eSCO — DONE 2026-10-08 (A1).**
+  `ag_play_file()` (symmetric to `ag_capture_call`) + `HfpAgSession(audio_in=…)` +
+  `classic-spp register --hfp --audio-in <wav> [--audio-in-codec cvsd|msbc]`; shared
+  encoder (`_prepare_inject`/`_cvsd_packets`/`_send_inject_packets`) reused by both HF
+  `play_file` and AG `ag_play_file`. `tests/test_hfp_ag_inject.py`. On-hardware audio
+  validation CSR-gated (Intel offloads SCO). AG-side capture (mSBC decode) already
+  shipped in D4 (`ag_capture_call`).
+
+### Multi-path telephony/audio interaction model (2026-10-06) — track for continued R&D
+
+BLEEP must leverage **multiple independent paths** of examination/interaction; keep
+all of them working and documented so R&D can pick the right one per stack/target:
+
+| Path | Transport | Command(s) | State |
+|---|---|---|---|
+| **AT / RFCOMM** (HF-side SLC, AT verbs) | raw `BTPROTO_RFCOMM` | `classic-hfp probe`, `classic-spp --hfp` (AG) | ✅ live-validated (both Android gens) |
+| **Raw SCO** (daemon-independent) | raw `BTPROTO_SCO` | `classic-sco`, `classic-hfp … --audio` | ✅ code; ❌ blocked on PipeWire/CSR host (bluetoothd owns SCO) |
+| **BlueZ telephony** (call ctrl + metadata) | D-Bus `Telephony1`/`Call1` | `classic-telephony` | ✅ live-validated (caller-ID, operator) |
+| **PipeWire/BlueZ media** (audio stream) | PipeWire `bluez_source` | `audio-record --hfp` | ⏳ needs HFP-ownership switch |
+| **A2DP media** | D-Bus `MediaTransport1` | `amusica`, `media-*`, `audio-record` | ✅ (media, not call voice) |
+
+> **AT ↔ D-Bus mapping** (keep both paths navigable): `classic-hfp` speaks the raw AT
+> matrix (`+BRSF`/`+CIND`/`+CLCC`/`+CGMI`/`+CGSN`/`+COPS`/`+CNUM`); `classic-telephony`
+> reads the **same information** via `org.bluez.Telephony1` props (`State`, `Signal`,
+> `OperatorName`, …) + `Call1` (`LineIdentification`, `State`). Control: AT `ATD`/`ATA`/
+> `AT+CHUP`/`AT+VTS` ↔ `Telephony1.Dial`/`Call1.Answer`/`HangupAll`/`SendTones`. Keep
+> the two in sync as the model grows.
+
+### OPEN — audio-stream capture via an HFP-ownership switch (R&D)
+- [ ] Determine, on the live PipeWire+WirePlumber+bluez-5.87 host, which HFP owner
+  yields a **capturable** SCO source and **confirm with audio content** (not silence):
+  - **Option 1 — WirePlumber native HFP:** quiesce bluetoothd's telephony plugin so
+    WirePlumber's `libspa-bluez5` HFP creates a `bluez_card`/source → `audio-record --hfp`.
+  - **Option 2 — bluetoothd telephony + raw SCO:** disable WirePlumber bluez5 so BLEEP's
+    raw `BTPROTO_SCO` owns the link.
+  - **Option 3 — oFono** (install locally, isolated): register an
+    `org.ofono.HandsfreeAudioAgent` → receive the SCO **fd** over D-Bus. Conflicts with
+    the other two; evaluate in isolation.
+- [ ] **Validation with `sox`:** classify each capture — `sox <wav> -n stat` (RMS/peak)
+  / `stats` to distinguish **room-noise/empty** from captures with real fluctuation/sound;
+  gate "success" on measured signal, not just non-zero bytes. (`classic-ofono capture`
+  does this via `classic_ofono.classify_wav`.)
+
+### FINALIZED (2026-10-06) — OnePlus 15R phone-as-AG audio capture is target-policy-gated
+- **Control + metadata: DONE** — caller-ID (`+15551234567`), operator (AT&T), call
+  state captured live via **two** independent D-Bus paths: bluetoothd `Telephony1`
+  (`classic-telephony`, committed) and oFono (`classic-ofono`, new, exhaustively
+  recon'd + incorporated). Both mutually exclusive (one owns HFP at a time).
+- **Audio stream: BLOCKED at the phone (not a BLEEP/host defect).** The OnePlus will
+  not route in-call audio to this host because our adapters present **CoD `0x200104`
+  (major class "Computer")**; Android routes call audio only to **Audio/Video**-class
+  endpoints. No SCO offered → no backend (raw/oFono/PipeWire) can capture. oFono
+  `Acquire → NotAvailable`, zero HCI `Setup Sync`. Confirmed with the user (manual
+  BT-audio routing on the phone also fails).
+- **Levers (future):** (1) present an Audio/Video hands-free CoD (`hciconfig hciX class
+  0x240408` / `main.conf [General] Class`) — may make the phone route, still subject to
+  CSR SCO-over-HCI; (2) **AG-honeypot direction** (BLEEP = AG, real headset = HF) where
+  BLEEP owns routing + initiates SCO — the viable live-audio path (next work item).
+- oFono install is operator-deployed, **not default**; it displaces `Telephony1` while
+  running. Default telephony/audio remains bluetoothd `Telephony1` + raw SCO.
+- [x] **RESOLVED — audio captured (G3/G4, 2026-10-11).** Lever (1) **proven**:
+  presenting hci1 as **A/V Hands-free** (`0x4C0408`, via `adapter-config set class`,
+  the CB-2 setter) flipped the OnePlus from a hard `[Errno 38]` (e)SCO refusal to
+  **DATA FLOWING** (`classic-sco check`). Raw SCO holds no SLC so that link is
+  transient; the sustained capture came from **`classic-hfp emulate`** (HF-emulate
+  engine, Increment 2) which maintains an HFP-HF SLC (RFCOMM ch 4) — it held the
+  (e)SCO for a **24 s non-silent CVSD capture** (8 kHz, RMS 0.0256). So the real
+  live-audio path is **A/V CoD + HF-emulate (we = HF, phone = AG)** — a concrete
+  instance of lever (2). See changelog 2026-10-11. (Fixed a live-surfaced
+  `hf_engine._record()` kwarg-collision bug that was aborting the capture.)
+
+### Local CoD change for target audio routing — INVESTIGATED + CB-1/CB-2 DONE (2026-10-10); CB-3 research OPEN
+Investigated the OnePlus "present an A/V CoD" lever (above). See `changelog.md` 2026-10-10,
+`adapter_config.md` §2.3/§5/§6, `hfp_target_profiles.md` CoD section. Live, dual-CSR host,
+BlueZ 5.87 / kernel 6.12.
+- **Finding — the lever was never actually exercised.** `adapter-config set class` →
+  `bluetoothctl mgmt.class` is **non-functional on CSR**: kernel mgmt `SET_DEV_CLASS`
+  returns `0x0d (Invalid Parameters)` for every major/minor (also via `btmgmt`), and the
+  CLI **reports false success** (keys off `bluetoothctl`'s exit code, ignoring the inner
+  error line). Host stayed Computer-class; the OnePlus refusal was uninformative.
+- **Finding — working path:** direct HCI `Write_Class_Of_Device` via `hciconfig hciX class
+  0x240408` sets A/V Hands-free, persists, and **survives the OnePlus connecting** (ACL +
+  SDP held through, bluetoothd did not override). Sets the full 24-bit value incl. service
+  bits (mgmt is major/minor-only).
+- **Finding — doc currency:** host CoD is `0x4c0104`/`0x400104` (not the documented
+  `0x200104`); `main.conf [General] Class` is commented out (Computer major is BlueZ's
+  default, not a pin). Audio verdict still gated on a **live call**.
+- [x] **CB-1 — fix false success + verify (bug) — DONE (2026-10-10).**
+  `_run_bluetoothctl_mgmt` (`dbuslayer/adapter.py`) scans the mgmt output for failure
+  markers (`fail`, `invalid param`, …) and no longer trusts the exit code alone; `set_class`
+  reads the value back. Covers all mgmt setters. Tests: `tests/test_adapter_cod.py`.
+- [x] **CB-2 — multi-tool CoD setter with hierarchy + temporary/permanent targeting —
+  DONE (2026-10-10).** `set_class(major, minor, *, method, persist, save_original, verify)`
+  + `revert_class()`; CLI `--method {auto,mgmt,hci,main-conf} / --persist / --revert`.
+  Verified live (mgmt honest-fail, auto→hci `0x400408`, revert, persist). One capability
+  that uses *any available tool* to reach the requested CoD, verified by readback:
+  - *temporary* (session): **mgmt is the preferred tool** → read back; only if mgmt fails
+    (or readback mismatches) **and `hciconfig` is present** (`shutil.which` guard), **fall
+    back to the deprecated-but-working HCI write (`hciconfig`/raw `Write_Class_Of_Device`)**
+    → verify; optional capture-original + auto-revert. `hciconfig` is never preferred over
+    mgmt; absent hciconfig → honest error, no silent no-op.
+  - *permanent*: `main.conf [General] Class` + `bluetoothd` restart (destructive host
+    change — **reported/opt-in**, mirroring `deploy --profile legacy-compat`).
+  - CLI: `--method {auto,mgmt,hci,main-conf}`, `--persist|--temporary`, `--revert`. Reuse
+    `bt_ref.cod_names` resolution; no new CoD decoder. Generalizes beyond CoD to a
+    "use-any-tool, verify-by-readback" adapter-config principle.
+- [ ] **CB-3 — FUTURE RESEARCH: OS-file-based configuration/alteration** (item (3)).
+  Examine the effectiveness and scope of editing known Bluetooth Linux OS file locations
+  for persistent configuration — primarily `/etc/bluetooth/main.conf` (`[General] Class`,
+  and peers), and whether BLEEP should **write** them (today it only reads). Catalogue the
+  relevant files (`main.conf`, `/var/lib/bluetooth/<addr>/{settings,info}`, input.conf,
+  network.conf), what each persists, which require a daemon restart, and the
+  revert/backup discipline. Decide read-only-inspection vs managed-write with operator
+  opt-in. Likely a companion to CB-2's *permanent* mode.
+
+### HFP-AG honeypot fidelity — AT-surface audit closure (2026-10-11)
+Closing fingerprint tells found in the 2026-10-11 AT-surface audit (changelog same date).
+- [x] **#1 CoD on the HFP serving path — DONE.** `classic-spp register --hfp` presents the
+  persona `identity.json` Class-of-Device (reverts on exit) via new
+  `adapter.set_class_value` + `mimicry.apply_mimic_cod`; `apply_mimic_identity` now applies
+  (not just logs) CoD; `revert_class` restores the full 24-bit value.
+- [x] **#2 SDP/BRSF wideband consistency — DONE.** codec_neg+mSBC persona sets the SDP
+  Wide-Band-Speech bit (`modes/classic_profiles.py`).
+- [x] **#3 AT+BIA — DONE.** indicator activation (OK + suppresses +CIEV for deactivated).
+- [x] **#4 AT+CHLD=1x/2x — DONE.** indexed release / private-consultation on a call index.
+- [x] **#5 AT+BVRA real dialog + BVRA→SCO — DONE.** VR-gated +BVRA (enhanced form supported);
+  `HfpAgSession` brings (e)SCO audio up/down for a VR session, not just a call.
+  Tests: `tests/test_hfp_ag_tells.py`.
+- [x] **#6 AG-initiated `+VGS`/`+VGM`** post-SLC and on change (volume sync) — **DONE 2026-10-15**.
+      `HfpAgSession._maybe_sync_volume()` emits `+VGS: <speaker>` then `+VGM: <mic>` once after the
+      SLC completes, gated on `HfpAgState.hf_supports_remote_volume()` (HF BRSF feature bit 4) so it
+      is never a tell. `HfpAgState.set_volume("speaker"|"mic", n)` (clamp 0–15) gives the on-change
+      emit (HFP 1.8 §4.29.2). Tests: `test_hfp_ag.py::TestVolumeSync` (bit gate, clamp/format, on-wire
+      ordering after SLC, suppression when the HF lacks remote-volume). Doc: `hfp_emulation.md`.
+- [x] **#7 Dynamic indicator jitter** (signal/battchg drift → periodic +CIEV; static values
+  over a long connection are a behavioural tell) — **DONE 2026-10-15**. `HfpAgSession`
+  `_maybe_start_jitter()`/`_run_jitter()` spawn a post-SLC daemon thread (sibling of the
+  scenario thread) that drifts `signal`/`battchg` with a bounded random walk within
+  `state.cind_ranges` and emits `+CIEV` via `set_indicator` (honours `AT+BIA`; re-checks
+  `cmer_enabled`). Disjoint from the scenario's call/callsetup/callheld → no indicator race;
+  `_send` serialises the wire. Opt-in via `--indicator-jitter SECONDS`
+  (`classic-spp register --hfp`). Tests: `test_hfp_ag.py::TestIndicatorJitter`
+  (off-by-default at the session level, enabled emits in-range +CIEV). Doc: `hfp_emulation.md`.
+  **Realism follow-up (re-assessment B4, DONE 2026-10-15):** `battchg` now drains monotonically
+  (never ticks up), the cadence is jittered (±50%, not a fixed clock), and the honeypot serve
+  defaults jitter **ON** (~30 s; `--indicator-jitter 0` forces off). See
+  `honeypot_reassessment_2026-10-12.md` (2026-10-15 addendum).
+- [x] **#8 `AT+BINP`/`AT+BTRH` + persona-driven `+BIND` test range + gate NREC/BVRA OK on
+  advertised features** — **DONE 2026-10-15**. New `_h_binp` (voice-tag number, gated on the
+  `voice_tag` BRSF bit + persona `hfp.voice_tag_number`), `_h_btrh` (Response-and-Hold,
+  persona-gated via `hfp.btrh_supported`, default ERROR), and `_h_nrec` (OK only when the AG
+  advertised EC/NR, else ERROR — `+BVRA` was already gated on voice-recognition). `_h_bind` is
+  now persona-driven via `state.hf_indicators` (`hfp.hf_indicators`, default `(1,2)`) for the
+  `AT+BIND=?` range and `AT+BIND?` list. State fields + session seeding added; non-PII voice-tag
+  numbers only. Tests: `test_hfp_ag.py::TestHfIndicatorsVoiceTagBtrh`. Doc: `hfp_emulation.md`.
+
+### T1-a IRK byte-order — CONFIRMED little-endian (2026-10-11)
+- [x] Live `db identities` resolved 74/74 RPAs in LE order (handoff §6.2). Doc-pinned in
+  `bluetooth_addressing.md`; BE remains a defensive fallback.
+
+### Audio/telephony consolidation — DONE (2026-10-06)
+- [x] **G1** backend-aware HFP mic capture: `hfp_audio.record_hfp_mic` arbiter
+  (daemon/raw/auto) + `--audio-method` on `classic-hfp probe --audio` and
+  `classic-sco record`. Daemon path reuses `audio_system.system_record_hfp`.
+- [x] **G2** de-dup: one sox analyzer (`audio_tools.analyze_audio_content`), one SCO
+  PCM constants+WAV writer (`protocols.sco`), one dbus converter
+  (`bt_ref.utils.dbus_to_python`), one ROE gate (`modes/_telephony_common.roe_gate`).
+- [x] **G3** latent bugs: `amusica_orchestrator` `output_path`/`path` key; backend-aware
+  `run_audio_intercept`.
+- [x] PII (caller-ID/MSISDN/IMEI) redacted from docs/tests.
+
+### G4 — flat repeat-capture: DIAGNOSED (2026-10-06)
+- [x] **Root cause:** a PLT V8200 headset in HSP mode with **no active call** idles its
+  mic after a few rapid SCO setup/teardown cycles — the SCO link comes up but carries a
+  flat (`0.000031`) stream and **stays flat until reconnected** (disconnect/reconnect
+  restores live audio; plain re-capture does not). Device-side power management, **not a
+  BLEEP defect** — the capture pipeline is correct (real audio when the mic is hot).
+- [x] **Live-validated G1 end-to-end via BLEEP:** `classic-sco record AA:BB:CC:DD:EE:F3
+  --audio-method daemon` → `record_hfp_mic`→`system_record_hfp`→BlueALSA SCO source →
+  real mic audio (max ~0.06-0.08), shared analyzer verdict "LOW — quiet audio/background
+  present (live mic)".
+- [x] **Mitigation:** `record_hfp_mic` flags a flat capture with a `hint` (reconnect /
+  use an active call); modes print it; documented in `sco_audio.md`.
+- [x] **Auto reconnect-and-retry — DONE (2026-10-06):** `record_hfp_mic` daemon path
+  detects a flat capture (`analyze_audio_content.has_content` False) and calls
+  `connect.reconnect_device(mac, adapter=…)` once, then re-captures (reconnect reliably
+  recovers an idled headset mic). `reconnect_retry=True` by default; result carries
+  `reconnected`. Tests in `test_sco_audio::TestRecordHfpMicReconnectRetry`.
+- [ ] Still to run against the headset: the **AG honeypot** path
+  `classic-spp register --hfp --scenario … --audio` (keeps the HF mic hot via an active
+  call) for continuous capture.
+
+---
+
+## BlueZ / D-Bus compatibility layer & modular interaction paths (2026-10-05)
+
+> Accepted by the user 2026-10-05 after a triple-pass plan review.
+> Design/acceptance: `bleep/docs/bluez_compat_layer.md`. Goal: keep BLEEP working
+> across BlueZ library variants by establishing the running version / experimental
+> state / optional-interface presence **once** (reusing preflight probes) and
+> **consuming it at runtime**; raise all errors transparently with detailed logs;
+> and offer multiple **modular** interaction paths (RFCOMM AT, OBEX) that reuse
+> the existing transport code instead of duplicating it.
+
+### Phase 1 — Compatibility core — DONE (2026-10-05)
+- [x] `core/compat.py`: `get_compat()` snapshot, `iface_available()`,
+  `supports()`, version-aware `set_adapter_property()`, `require_feature()`
+  (reuses `preflight._check_bluez_version` / `_check_experimental_mode`).
+- [x] Consolidated duplicated `INTROSPECT_INTERFACE` → single `bt_ref.constants`.
+- [x] `dbuslayer/recovery.py` ADAPTER_RESET → `compat.set_adapter_property`
+  (fixes verified BlueZ-4 `SetProperty` bug).
+- [x] Preflight: `PreflightReport.compat` + `--check-env` "BlueZ compatibility" section.
+- [x] `tests/test_compat.py` (22 cases).
+
+### Phase 2 — Modular interaction-path registry — DONE (2026-10-05)
+- [x] `core/interaction.py`: registry + `check_path()` / `require_path()` / `list_paths()`.
+- [x] `_obex_common.build_session_args()` + migrated all 7 `obex_*` + `pbap.py` session creators.
+- [x] Wired `require_path()` at every OBEX session-creation chokepoint
+  (`obex-map`/`-opp`/`-ftp`/`-sync`/`-bip` in the dbuslayer `connect`/
+  `_build_session_opts`; `obex-pbap` at `pbap.dump_phonebook_pbap`) and both
+  RFCOMM paths (`rfcomm.probe_rfcomm_channel`; `classic-spp register` listener).
+- [x] `--check-env` shows interaction-path availability.
+- [x] `tests/test_interaction_paths.py` (13 cases).
+- [x] Fixed `tests/test_debug_enum_cmds.py` (retargeted to the live
+  `debug_scan.cmd_enum*(args, state)` API after the `debug_scan` refactor).
+
+### Phase 2 cleanup follow-ups
+- [x] **Dead module `bleep/modes/_enum_cmds.py` — REMOVED (verified 2026-10-08, A4).**
+  The file no longer exists in the tree; a repo-wide grep finds no code reference
+  (only a historical docstring in `tests/test_debug_enum_cmds.py`, which passes).
+  Superseded by `debug_scan.cmd_enum*(args, state)`. Nothing further to remove.
+
+### Phase 3 — Capability-aware runtime consumption — DONE (2026-10-05)
+- [x] `MediaControl1`↔`MediaPlayer1` fallback: `device_le._media_command()` prefers
+  `MediaPlayer1`, falls back to deprecated `MediaControl1` (older BlueZ).
+- [x] `compat.warn_if_unsupported()` (transparent, non-breaking) wired into
+  `LEAdvertising`/`GattManager`/`BatteryProvider` registrations + `enumerate_device_sets`.
+- [x] `health.py` HDP: compat-aware `check_hdp_support()`/`require_hdp()` gate.
+- [x] `tests/test_compat_consumers.py` + `warn_if_unsupported`/`_adapter_name` cases.
+
+### Phase 3+ — Remaining roadmap (follow-up)
+- [x] **AdvMon per-adapter probe — DONE 2026-10-08 (A5b).** `supports("advmon")` now
+  does a live per-adapter `iface_available(…, AdvertisementMonitorManager1)` check
+  (falls back to the experimental snapshot), so `warn_if_unsupported("advmon",
+  adapter=hciX)` is accurate per controller instead of reflecting the default adapter
+  only. *(MediaAssistant1 / Bearer.* / AdminPolicy registration-site extensions remain
+  a smaller follow-up.)*
+- [x] **Centralize raw-socket kernel-constant detection — DONE 2026-10-08 (A5a).**
+  New `core/btsocket.py` (`af_bluetooth_available()`, `bt_proto(name)`,
+  `raw_socket_supported(proto)`) is the single source of truth; routed
+  `protocols/sco.py`, `protocols/l2cap.py`, `protocols/hci_monitor.py`,
+  `core/interaction.py`, and `core/compat.sco_support()` through it. `tests/test_btsocket.py`.
+- [~] **Deprecated-CLI-tool fallbacks** (`hciconfig`/`hcitool`/`sdptool`/`rfcomm`).
+  Comprehensive pre-implementation review (every exec
+  site inventoried; SDP already D-Bus-first; all sites guarded except one).
+  - [x] **A5c Phase 1 — DONE 2026-10-08 (Option B).** `core/tooling.py` tool-availability
+    registry (`tool_path`/`tool_available`/`require_tool`, **no caching** — thin
+    `shutil.which` wrapper for full test fidelity) + fixed the one real defect:
+    `recovery.py::_recover_controller_reset` crashed on **absent** `hciconfig`
+    (`FileNotFoundError` is an `OSError`, not a `SubprocessError`) — now guarded + except
+    broadened. **Functional sites routed through the registry:** `version.py`, `sdp.py`,
+    `rfcomm.py` (reporting layer `preflight.py` intentionally keeps direct `shutil.which`).
+    Effectiveness review: real blast radius was 11
+    mechanical test-patch updates in `tests/test_remote_version.py` (not the raw 26 —
+    `test_hardware_providers` out of scope, `sdp` tests mock `_ensure_sdptool`, nothing
+    patches `rfcomm`'s `which`). `tests/test_tooling.py`.
+  - [x] **A5c Phase 2 (controller reset) — DONE [3.7.80], additive.** `_recover_controller_reset`
+    now falls back to a native reset when `hciconfig` is absent: D-Bus `Adapter1.Powered` toggle
+    (`_reset_controller_via_dbus`, unprivileged) → mgmt `Set Powered` (`_reset_controller_via_mgmt`,
+    root) → honest False. Only the previously-dead hciconfig-absent branch changed (present path
+    untouched → zero-detriment). `MGMT_OP_SET_POWERED` added. 8 unit tests. **Mechanism proven on-air**
+    (`_reset_controller_via_dbus("hci2")` toggled an idle controller down→up).
+  - [ ] **A5c Phase 2 (remainder) — DEFERRED (live-validation-gated):** making D-Bus/`btmgmt` the
+    *primary* path (reorder before `hciconfig` everywhere) + version-query replacement. Needs a live
+    matrix (tool present/absent × BlueZ versions × root/non-root); not certifiable by static review.
+  - [x] **Re-audit (2026-12-22) — absent-tool/refusal robustness CLEAN.** Fresh exhaustive inventory of
+    every exec site of `hciconfig`/`hcitool`/`sdptool`/`rfcomm` in bleep/ confirms all degrade gracefully
+    (no crash on absent tool or refusal): `version.py`(hciconfig/hcitool), `sco.py`(hciconfig),
+    `rfcomm.py` ×3, `sdp.py`(sdptool) all gate on `tool_path()==None` (return/diagnostic, or an actionable
+    FileNotFoundError naming the fix); `capabilities.py:259`(hciconfig) via `_run`'s broad except → "";
+    `recovery.py`(hciconfig) via the `:411` tool_path check + Phase-2 D-Bus/mgmt fallback;
+    `adapter.py`(hciconfig class-set) via `shutil.which` guard + try/except. No unguarded sites exist or
+    were added since the Phase-1 inventory. Only the live-gated reorder above remains.
+- [x] HFP AT-command *emulation* (BRSF/CIND/CMER/CLCC/CHLD/ATD/ATA/…) — **DONE
+  2026-10-06 (Phases A+B).** `classic-spp register --hfp [--scenario]`; engine in
+  `ble_ops/classic/hfp_{state,commands,session,scenarios}.py`; per-connection
+  threading + scenario scheduler; HFP-AG SDP (`0x111F` + Features); shared AT
+  fidelity fixes; `iphone_se` personality; `tests/test_hfp_ag.py` +
+  `test_hfp_scenarios.py`; operator guide `bleep/docs/hfp_emulation.md`.
+  - [x] **Phase C (C1+C2) — DONE 2026-10-06.** HF-client probe `classic-hfp probe
+    <MAC> [--listen N] [--profile hfp|hsp|auto]` (`ble_ops/classic/hfp_client.py`,
+    `modes/classic_hfp.py`). SDP-locate (HFP-AG `0x111F` → HSP-AG `0x1112`) → RFCOMM
+    → HF SLC → read-only identity/capability/network/call enumeration + `--listen`
+    unsolicited capture → JSON. Shared decoders in `hfp_state.py`; HFP SDP `0x0311`
+    parse; `tests/test_hfp_client.py` (emulator↔probe round-trip + HSP + errors).
+    Operator guide: `bleep/docs/hfp_emulation.md`.
+    - [x] **Phase C3 — DONE 2026-10-06:** ROE-gated active call control
+      (`classic-hfp probe --dial/--answer/--hangup --authorized`); refuses without
+      `--authorized`, audit-logged; `probe_ag(action=,authorized=)`; tests in
+      `TestActiveControl`.
+  - [~] **Phase D — SCO/eSCO voice audio** (daemon-independent raw
+    `BTPROTO_SCO`). Guide: `bleep/docs/sco_audio.md`.
+    - [x] **D1 — DONE 2026-10-06:** `compat.sco_support()` + `--check-env` SCO
+      section + `protocols/sco.py` + `classic-sco check [MAC]` diagnostic
+      (static capability + live SCO-over-HCI data-flow) + `tests/test_sco_detect.py`
+      + guide `bleep/docs/sco_audio.md`. Subsumes the "centralize raw-socket
+      kernel-constant detection (incl. `BTPROTO_SCO`)" item. **Gates D2+.**
+    - [x] **D2 — DONE 2026-10-06:** CVSD (NB) `classic-sco record/play`
+      (`ble_ops/classic/hfp_audio.py`: SLC → AT+BCC/BVRA trigger → accept
+      AG-initiated (e)SCO / fallback connect → PCM→WAV; `tests/test_sco_audio.py`).
+      **Live finding:** raw SCO-over-HCI works on **CSR**, **not on Intel** (dev
+      host "Lyre-Bird" Intel → Errno 111; Intel offloads SCO to USB-audio). D2 raw
+      capture needs a CSR/SCO-over-HCI adapter on the host. Also fixed
+      `protocols/sco.py` CPython BTPROTO_SCO bytes-address bug.
+    - [x] **D3 — DONE.** mSBC / WBS (Transparent eSCO): `wbs_socket_capable`
+      detection, rate-aware daemon capture, raw libsbc decode/encode
+      (`ble_ops/audio/msbc.py`), `classic-sco record|play --codec msbc`. See
+      `bleep/docs/sco_audio.md`.
+    - [x] **D4 — DONE (capture + standalone inject).** HFP audio wiring: AG
+      `classic-spp register --hfp --audio`, HF `classic-hfp probe --audio`
+      (ROE-gated), standalone `classic-sco play` (CVSD + mSBC). Remaining
+      follow-up: AG-honeypot-initiated injection toward a connecting HF.
+
+---
+
+## Flock Safety BLE identification (`flock-id`) (2026-10-05)
+
+> Accepted by the user 2026-10-05 after a triple-pass review
+> (provenance in
+> `bleep/analysis/flock_id_ORIGIN.md`; operator guide
+> `bleep/docs/flock_identification.md`). Incorporates the BLE identification of
+> `colonelpanichacks/flock-you` as a pure post-collection classifier over the
+> existing survey census (no second discovery engine, no connection).
+
+### Delivered — [x] DONE (2026-10-05)
+- [x] `bleep/analysis/flock_id.py` — pure `identify()` matcher (name > mfg > GATT), Classic corroboration gated on a BLE match, Raven range via `adv_dissect._uuid16_of`.
+- [x] `bleep/modes/flock_id.py` + `bleep flock-id` CLI (survey-round wrapper; `_add_flock_id_arguments` in `cli/parsers/beacon.py`; dispatch + `capability_registry.py` cli-only row).
+- [x] `SurveyCensus.format_objects` attaches a `flock` object on a hit (objects/grouped), omitted otherwise.
+- [x] Reference layer: Flock accessory UUIDs → `bt_ref/constants.py::UUID_NAMES` + `observed_seed.py`; Nordic legacy DFU `00001530-…` **promoted** into `observed_seed.py`.
+- [x] Docs: `docs/flock_identification.md` (+ README index), `flock_id_ORIGIN.md`, changelog.
+- [x] `tests/test_flock_id.py` (truth table + reference-layer + no-regression) and parity guard green.
+
+### Open follow-ups
+- [x] **De-dup Nordic legacy DFU UUID.** **DONE 2026-10-15.** The whole OTA/DFU service
+  UUID→label map is single-sourced in new `bt_ref/dfu_uuids.py`
+  (`OTA_DFU_SERVICE_UUIDS` + `NORDIC_LEGACY_DFU` constant, with vendor provenance).
+  `analysis/aoi_analyser.py::_OTA_DFU_SERVICE_UUIDS` now *is* that canonical object;
+  `bt_ref/observed_seed.py` derives the Nordic Legacy DFU entry (UUID key + label) from it.
+  Both consumers import *down* into `bt_ref` (no layering inversion, no cycle — `dfu_uuids`
+  imports nothing from `bt_ref`). The label literal exists exactly once. No behavioral
+  change to AoI firmware-update detection. Tests: `test_dfu_uuid_dedup.py`.
+
+---
+
+## menura — mimicry reference package (2026-10-08)
+
+> Accepted by the operator 2026-10-08 (architecture review). `bleep/menura` is the
+> **mimicry** reference package (lyrebird genus): references/profiles to **present-as**
+> a Bluetooth creature, including custom ones. Counterpart of `menagerie`
+> (interact-with, wild) on the create/present-as side. Functional engines
+> (`at_server`, `hfp_*`, GATT/HID/OBEX servers, advertising) stay in place and
+> **consume** menura profiles. Subsystem doc: `bleep/docs/menura/`.
+
+- [x] **M-A — DONE.** Package + loader/registry (`menura/__init__.py`, pure reference);
+  personas moved to per-creature bundles `menura/profiles/<creature>/hfp.json`;
+  `at_server` delegates (API stable). Docs under `bleep/docs/menura/` (incl. relocated
+  Samsung AT-surface audit as provenance). `tests/test_menura.py`.
+- [x] **M-B — DONE.** Call-scenario default params → `menura/scenarios/<type>.json`
+  (runners stay in `hfp_scenarios.py`; `load_scenario` underlays defaults). Per-creature
+  `identity.json` facet + `menura.load_identity()` (grounded `samsung_sm_g891a`:
+  `SAMSUNG-SM-G891A`/`0x5A020C`).
+- [x] **M-C (core) — DONE.** `MimicryProfile` (`_base.py`) aggregates facets;
+  `menura.load_profile()`. Identity presentation wired: `classic-spp register
+  --mimic-identity` sets adapter Alias from the identity facet (restored on exit;
+  Class advisory). `tests/test_menura_profile.py`.
+  - [x] **gatt facet — DONE 2026-10-08.** `gatt.json` (services/characteristics) +
+    `menura.load_gatt()` + `MimicryProfile.gatt`; consumer `gatt-server start
+    --personality <creature>` (`_build_app_from_facet` + declarative `_FacetChar`).
+    Example `example_ble_peripheral`. `tests/test_menura_profile.py`.
+  - [x] **sdp facet (#3) — DONE 2026-10-08.** `sdp.json` (capture-driven SDP service
+    records) + `menura.load_sdp()` + `MimicryProfile.sdp`/`has_sdp()`. `oneplus_15r`
+    **completed from a live SDP re-probe (#1, 2026-10-08)**: 21 SDP records / 9 RFCOMM,
+    all channels + vendor UUIDs + Device-ID captured (every entry `captured:true`);
+    newly found OPP/PANU/GATT/GAP; the "null record" reclassified as a BlueZ
+    UUID-list artifact (no SDP record). Doc §6. **Consumer (future): honeypot
+    SDP-record presentation** — register these records on the adapter when
+    presenting-as the creature.
+  - [x] **transcript facet + closed-loop validation (#4) — DONE 2026-10-08.**
+    `transcript.json` + `menura.load_transcript()` + `MimicryProfile.transcript`;
+    `ble_ops/classic/hfp_transcript.py` (`replay_transcript`/`verify_persona`) replays
+    a captured AT probe transcript against the honeypot and asserts byte-level parity
+    (no radio). `samsung_sm_g891a` + `oneplus_15r` transcripts (13 steps, PII-safe
+    placeholders). `tests/test_hfp_transcript_replay.py`. **Future:** a user-facing
+    `classic-hfp selftest <creature>` command wrapping `verify_persona`.
+  - [x] **media facet (#3) — DONE 2026-10-08.** `media.json` (A2DP endpoints/codecs,
+    negotiated transport, AVRCP roles) + `menura.load_media()` + `MimicryProfile.media`
+    /`has_media()`. `oneplus_15r` captured live while streaming: 5 codecs (SBC/aptX/
+    aptX-HD/LDAC/LHDC, vendor IDs decoded), SBC negotiated; player field-names only (no
+    PII). `tests/test_menura_profile.py::TestMediaFacet`. **Consumer (future): honeypot
+    media-endpoint presentation.**
+  - [x] **Audio acquisition from a live A2DP source — RESOLVED 2026-10-08.** Both
+    capture paths validated live on the OnePlus 15R (real SBC audio, RMS ~500):
+    (1) GStreamer decode installed + working; (2) native capture works with a
+    BLEEP-owned endpoint (BlueALSA stopped); (3) **BlueALSA `--system` backend
+    enhanced** — D-Bus detection/enumeration without the CLI tool, correct routing,
+    device-string synthesis, EBUSY guidance (`tests/test_bluealsa_system_backend.py`).
+    Operational note: a BlueALSA PCM is single-consumer, so `--system` capture needs
+    `bluealsa-aplay` stopped (or use `--direct` with the endpoint free). See oneplus
+    enumeration doc §7a/§7b.
+  - [x] **aptX-HD A2DP capture (lift the SBC ceiling) — DONE 2026-10-08.** BLEEP
+    registers its own aptX-HD sink endpoint (vendor 0xFF / `0x000000D7`,`0x0024`),
+    negotiates + decodes via GStreamer `openaptxdec` (12-byte RTP strip).
+    `audio-record --codec aptx_hd`. Live-validated on the OnePlus (clean 24-bit/48 kHz).
+    Added a hard `--duration` timeout so an idle-transport capture can't hang.
+    `tests/test_aptx_hd_codec.py`; enumeration doc §7c. **Not possible here:** LDAC/LHDC
+    (no decoder lib); BlueALSA a2dp-sink is SBC-only in this build.
+  - [x] **aptX (classic) decode — DONE 2026-10-08.** `openaptxdec` with `audio/aptx`
+    caps, no RTP strip (raw frames). Shares the vendor-codec path with aptX-HD.
+  - [x] **Capture UX/robustness — DONE + live-validated 2026-10-08.** (1) `--duration`
+    counts from the first received buffer — confirmed live: `--duration 10` → 9.912 s of
+    real audio (was ~6.5 s). (2) post-capture quality report
+    (`summarize_capture_quality`/`format_capture_quality`) printed by `audio-record` in
+    all modes — confirmed live (GOOD/SILENT/EMPTY). `tests/test_capture_quality.py`.
+  - [x] **Device pause-on-cycle (OnePlus) — DONE 2026-10-08.** `audio-record` now sends
+    an AVRCP `Play` after acquire (`_resume_device_playback`, retrying until the AVRCP
+    player re-appears post-cycle; MediaPlayer1 → MediaControl1 fallback; `--no-autoplay`
+    to disable). **Live-validated:** one-shot `audio-record --codec aptx_hd` captures
+    real 24-bit aptX-HD audio with BlueALSA running — no manual resume / service juggling.
+    `tests/test_autoplay_on_acquire.py`; enumeration doc §7d/§7e.
+  - [ ] **Future codec reach (optional):** LDAC/LHDC capture would need a decoder
+    (`libldacdec`/LHDC decoder + GStreamer elements), independent of BLEEP.
+
+## Observation-DB gap closure (2026-10-09)
+
+> From the DB gap analysis: the framework collected but did not persist several
+> high-value signals for live-device tracking/comparison. Schema bumped 20 → 23.
+
+- [x] **v21 `hfp_observations` — DONE.** HFP-AG probe fingerprint (`+BRSF`, SLC
+  `+CIND`/`+CHLD`/codecs, identity, network/SIM, findings, raw transcript) persisted
+  per `probe_ag()`. `store_hfp_observation`/`get_hfp_observations`.
+- [x] **v22 `media_transports.codec_name` — DONE.** Resolved vendor codec
+  (aptX/aptX HD/LDAC/LHDC) stored alongside the raw byte.
+- [x] **v23 `audio_captures` — DONE.** Per-recording quality (codec/format/levels/
+  verdict/issues) persisted by `audio-record`. `store_audio_capture`/`get_audio_captures`.
+- [x] **Address-type-aware retention + RPA identity linkage (v24) — DONE 2026-10-09.**
+  `classify_ble_address` → `devices.addr_subtype`; `rebuild_identities()` persists the
+  collapse (`devices.identity_key` + `identities` table); `retention_plan()` dry-run
+  per-class planner. CLI `db identities` / `db retention`. Live dry-run: keep 9,311 /
+  prune 42,487 of 51,798. `tests/test_address_retention_identity.py`.
+- [ ] **Retention `--apply` (gated, future):** wire actual per-class deletion behind
+  `db retention --apply` after retention-window sign-off; roll ephemeral `adv_reports`
+  up to the identity before deleting.
+- [x] **IRK-based RPA resolution — DONE 2026-10-10.** `bleep/analysis/irk_resolve.py`:
+  Bluetooth `ah` hash (Core v5.3 Vol 3 Part H §2.2.2) over AES-128 (`cryptography`),
+  reading bonded peers' IRKs from the BlueZ bond store
+  (`/var/lib/bluetooth/<adapter>/<device>/info` `[IdentityResolvingKey]`). Wired as an
+  authoritative **pre-pass** in `rebuild_identities()` (RPAs resolving to a bonded peer
+  collapse onto its identity address with an `irk:` key + `strategy="irk"`; the rest
+  stay on the payload heuristic). `db identities` reports the split; `--no-irk` opts out.
+  Graceful: root-only store + soft crypto dep → silent no-op when unavailable (live use
+  needs `sudo`). `ah` validated vs the Core-spec D.7 vector; `tests/test_irk_resolve.py`
+  (15 tests, hardware-free). **Follow-up:** live validation against the bonded Samsung
+  under `sudo` to confirm the BlueZ IRK byte order on this host.
+- [ ] **Passive-tracking extras (optional, future):** BLE PHY/channel, advertising
+  interval (derivable from `adv_reports.ts`) to strengthen fingerprint clustering.
+- [x] **CLI/report surfacing — DONE 2026-10-09.** `db show` now displays address
+  sub-type, collapsed identity, `discoverable_mode`, `hfp_observations`, and
+  `audio_captures`.
+- [x] **BR/EDR discoverability (GIAC/LIAC) — DONE 2026-10-09.** `devices.discoverable_mode`
+  (v25); `classic-scan` → `general`, `classic-scan --limited` runs a raw-HCI LIAC
+  inquiry (`ble_ops/classic/limited_inquiry.py`) → `limited`. Live-validated (GIAC
+  tagging; LIAC inquiry runs). Needs CAP_NET_RAW for the LIAC half; degrades gracefully.
+  NAP/UAP/LAP intentionally not stored (derivable from BD_ADDR).
+  - [ ] **Remaining facet consumers (future):** advertising (`adv.json`), HID
+    (`hid.json`) — extend `MimicryProfile` + wire into the respective emulation engines.
+    Class-of-Device presentation via `btmgmt` (no D-Bus setter). `gatt.json` notify
+    chars currently advertise-only (no tick); add a notify behavior if needed.
+  - [ ] **Author identity facets for the other creatures** (iphone_se/nokia_6230/
+    samsung_galaxy) once ground truth is captured (currently only samsung_sm_g891a).
+  - [ ] **Author sdp/transcript facets for the other creatures** once captured
+    (currently sdp: oneplus_15r + plt_v8200; transcript: oneplus_15r + samsung_sm_g891a).
+  - [x] **PLT V8200 menura profile (HF accessory) — DONE 2026-10-09.** Plantronics
+    headset enumerated live: `identity.json` (modalias v0055; CoD null) + `sdp.json`
+    (`role: hf_accessory` — HFP-HF/HSP/A2DP-sink/AVRCP/PBAP-Client/Device-ID + vendor
+    services). The mirror of a phone/AG — the live target for the HFP-AG honeypot.
+    Provenance doc + `tests/test_menura_profile.py::TestPltV8200Profile`.
+  - [~] **HF-role emulation (`hf.json` facet + engine) — Increment 1 DONE 2026-10-09.**
+    Present-as a headset / drive a phone's AG; the companion to the HFP-AG honeypot.
+    - [x] **Increment 1 — persona-driven HF features.** `hf.json` facet (`load_hf` /
+      `MimicryProfile.hf` / `has_hf`) supplies the `+BRSF` HF mask + `AT+BAC` codecs;
+      `classic-hfp probe --personality <creature>` drives them through
+      `probe_ag(hf_features=, hf_codecs=)` / `_run_hfp_slc`; report records
+      `slc.hf_features_advertised`. First persona `plt_v8200/hf.json`.
+      - [x] **Live PLT->AG capture (G1) — DONE 2026-10-11.** The `captured:false`
+        guess is replaced by a fact: PLT V8200 (fw 5.52) sent `AT+BRSF=793`
+        (**0x319** = ecnr/VR/remote-volume/hf-indicators/eSCO-S4), **CVSD-only**
+        (no codec-neg bit, no `AT+BAC`). `hf.json` now `captured:true`,
+        `hf_features_mask:793`, `codecs:["cvsd"]`. Captured AG-initiated over the
+        PLT's live encrypted ACL (HF-initiate-only; passive honeypot never got the
+        SLC). See changelog 2026-10-11. **(was: profile-derived
+      from the HFP-HF v1.7 SDP; `captured:false` — exact PLT mask needs a live PLT→AG
+      capture.)** `tests/test_menura_profile.py::TestHfFacet`,
+      `test_hfp_client.py::...::test_persona_drives_hf_features_advertised`.
+      - [x] **BUG (surfaced by G1) — `discover_service_channel()` broken — FIXED 2026-10-14.**
+        It fed a raw hex UUID (e.g. `111E`) to `sdptool search`, which only accepts service
+        *keywords* (HF/HS/...), so it always returned `None`. **Fixed via the native SDP client**
+        (Phase C): `discover_service_channel()` now does a native UUID ServiceSearchAttributeRequest
+        first (`sdp_native.native_service_channel`), with sdptool as fallback. Proven live:
+        `discover_service_channel(PLT, 0x111E)` → 10, vs `sdptool search … 111E` → "Unknown
+        service 111E".
+      - [x] **BUG (surfaced by G1) — honeypot leaks state on signal kill — FIXED 2026-10-13.**
+        `classic-spp register --hfp` (and `classic-pan server-reg`) reverted the persona
+        CoD + unregistered the 0x111F/PAN profile only on a **clean** exit; a signal kill
+        left hci1 at a spoofed CoD and blocked the next register ("UUID already registered").
+        Fix: `_install_sigterm_teardown()` installs a SIGTERM handler that raises
+        KeyboardInterrupt so the existing `finally` teardown runs on `kill`/`systemd stop`/
+        `timeout`, not just Ctrl-C; the pan authorize path adds SIGTERM to its
+        `GLib.unix_signal_add` alongside SIGINT. SIGKILL stays inherently untrappable (the
+        G1 trap wrapper remains the belt-and-braces for `kill -9`). Mirrors the M-5
+        teardown-in-finally posture for the classic server modes that M-5 did not cover.
+        `tests/test_honeypot_teardown.py`.
+    - [x] **Increment 2 — sustained HF-client emulation engine — DONE 2026-10-10.**
+      `classic-hfp emulate <MAC>`: new `ble_ops/classic/hf_engine.py` (`HfSession` /
+      `emulate_hf`) — threaded reader loop + write-lock mirroring `HfpAgSession`;
+      `+CIEV`→indicator state machine (new `hfp_state.parse_ciev`/`ciev_indicator`
+      reverse mapper); `RING`/`+CLIP`/`+CCWA` events; `+BCS`→`AT+BCS=` codec ack;
+      ROE-gated auto-answer (`ATA` after `--answer-after`); call-edge-triggered
+      **half-duplex** audio (inject `--audio-in` precedence over capture `--audio-out`,
+      one (e)SCO/call) via role-neutral `hfp_audio.hf_capture_call`/`hf_inject_file`;
+      session bounds `--duration`/`--max-calls`/`--idle-timeout`/peer-close/Ctrl-C.
+      **ROE:** without `--authorized` → passive monitor (decode only, no `ATA`/SCO).
+      `tests/test_hf_engine.py` (socketpair round-trip vs the real `HfpAgState` `+CIEV`
+      emitter). Audio over (e)SCO is hardware-validated separately (see SCO playbook).
+    - [~] **Increment 2 follow-ups (future).** ~~Capture the PLT's real `+BRSF` HF
+      mask~~ — **DONE (G1, 2026-10-11)**, see above. Remaining: full-duplex
+      simultaneous capture+inject on one `ScoLink` (no duplex driver yet, gap #7);
+      live (e)SCO validation of `emulate` against the OnePlus/PLT on an SCO-capable
+      controller (Intel hci0 does not route SCO — needs the CSR adapter).
+
+### OBEX retrieval robustness (#2) — DONE (2026-10-08)
+- [x] **PBAP graceful errors.** `pbap.classify_pbap_error` / `pbap.pbap_error_guidance`
+  (OBEX category parity with MAP) wired into `classic-pbap`. (MAP `get` already used
+  `_map_err`.)
+- [x] **PII-safe structural summaries.** `pbap.summarize_vcards` (counts + property
+  histogram + presence flags, no values) and `map.summarize_bmessage` (envelope fields
+  + presence flags, never body/sender). Wired into `classic-pbap` and `classic-map get`.
+  `tests/test_obex_retrieval_robustness.py`.
+- [x] **DONE 2026-10-28:** opt-in `--no-content` global flag so an operator can request the
+  structural summary *instead of* dumping message/contact content. `classic-pbap` skips writing
+  the VCF; `classic-map get` downloads to a throwaway temp, summarises, then deletes it; `--json`
+  carries `path: null` and never `raw`. Mutually exclusive with `--raw`. Canonical spelling is
+  `--no-content` (not aliased to `--summary`, which already exists on the `db` subcommand). Wired
+  in `cli/parsers/__init__.py` (`dest=summary_only`) + `modes/classic_profiles.py`
+  (`run_pbap`/`run_map` get). Tests `tests/test_obex_summary_flag.py` (+7).
+
+---
+
+## Menagerie — vendor/product device incorporation (2026-10-01)
+
+> Accepted by the user 2026-10-01 after a three-revision plan review
+> (design/usage in
+> `bleep/docs/menagerie_mode.md`). Goal: add vendor/product-specific Bluetooth
+> device support ("Bluetooth Creatures") under **`bleep/menagerie/`** without
+> duplicating connect/enumerate/read/write/notify logic — every creature is a
+> self-contained **Menagerie Entry** (pure codec + declarative entry) that
+> drives the device through the **existing** `dbuslayer`/`ble_ops` stack.
+>
+> **Hard constraints (locked 2026-10-01):**
+> 1. `bleep/protocols/` stays reserved for communication methods / cross-vendor
+>    protocol boundaries (L2CAP/OBEX/PCAP/HCI, future Eddystone/FastPair/iBeacon).
+>    Vendor/product specifics live ONLY in `bleep/menagerie/`.
+> 2. A creature contributes a pure codec (no D-Bus) + a declarative
+>    `MenagerieEntry`. It MUST NOT re-implement BLE transport; the single shared
+>    `bleep.ble_ops.le.vendor_session.VendorGattSession` + `menagerie.driver`
+>    perform the work via `device.get_characteristic/write_characteristic/
+>    read_characteristic/enable_notifications`.
+> 3. Pure Python, no new language runtime. The only optional extra dep is
+>    `cryptography` and it is **deferred to Phase 5** (Govee encryption),
+>    import-gated so plaintext creatures never require it.
+> 4. Every new mode returns a JSON-serializable result via `OutputContext`
+>    (`--json`/`--quiet`) and is declared in `capability_registry.py` (parity
+>    guard). Repo rules apply: files < ~300 LOC, no duplicate logic, thorough
+>    tests, lint-clean.
+>
+> **Phasing (accepted):** **P1 scaffold+creatures** → **P2 CLI** → P3 scan
+> fingerprint → P4 Hue Sync (MTU/long-write, capture-gated) → P5 Govee crypto
+> (live-SKU-gated).
+
+### P1 — Scaffold + first creatures — [x] DONE (2026-10-01)
+- [x] `bleep/menagerie/_base.py` — `MenagerieEntry`, `GattMap`, `TransportProfile`, `Matcher`, `Command`, `CryptoHooks`.
+- [x] `bleep/menagerie/__init__.py` — registry: `discover()` / `register()` / `get()` / `all_entries()` / `match()`.
+- [x] `bleep/menagerie/driver.py` — `MenagerieDriver`.
+- [x] `bleep/ble_ops/le/vendor_session.py` — shared session over the existing device API (replaces the ZIP `*_bleep.py` sketches; fixes their non-existent `device.services` iteration). Adds `pump()` (bounded GLib loop for notify dispatch) and a best-effort `request_mtu()` seam.
+- [x] `bleep/menagerie/symphony_light/` — `codec.py` (BC..55), `entry.py`, `ORIGIN.md`. GATT FFF0/FFF3/FFF4, no pairing, 200 ms pacing, write-without-response.
+- [x] `bleep/menagerie/govee/` — `codec.py` (plaintext 20-byte XOR), `entry.py`, `ORIGIN.md`. GATT 1910/2b11/2b10, 100 ms pacing.
+- [x] `tests/menagerie/` — relocated codec KATs (SymphonyLight 14, Govee proto 14) + registry/driver/session tests.
+
+### P2 — Menagerie CLI + generic GATT R/W — [x] DONE (2026-10-01)
+- [x] `bleep/modes/menagerie.py` — `list` / `info` / `send` / `raw` (added to `_non_bt_modes`; `send`/`raw` self-guard `require_adapter`).
+- [x] `bleep/modes/gatt_rw.py` — `gatt-read` / `gatt-write` / `gatt-notify` (device-agnostic; delegates to `device.read_characteristic`/`write_characteristic`/`enable_notifications`). Closes the long-standing "no top-level GATT R/W CLI" gap.
+- [x] `bleep/cli/parsers/menagerie.py` + register in `parsers/__init__.py`, `cli/dispatch.py`, `cli/capability_registry.py` (`gatt-rw` + `menagerie` `cli-only` rows + rationale).
+- [x] Parity guard + API-surface guard stay green (687 passed across menagerie + parity + api_surface; `ruff --select F,E9` clean).
+
+### P3 — Scan fingerprint integration — [x] DONE (2026-10-01)
+- [x] Surface each entry's `Matcher` as a device-type tag in `bleep scan` output, reusing `menagerie.match()` + the existing scan display (no new scanner). Tag `[menagerie: <name>]` appended to the per-device scan line (best-effort, never blocks scanning).
+- [x] `MenagerieEntry.gatt_match()` + `menagerie.match_gatt()` — authoritative **post-connect** GATT check (service + write (+ notify) presence → `high`/`partial`/`None`), with `short_uuid()` 128-bit↔16-bit normalization.
+- [x] `VendorGattSession.inspect_gatt()` / `has_characteristic()` — creature-agnostic view of a connected device's actual services/characteristics/flags.
+- [x] `menagerie identify <MAC>` — connects, enumerates, and reports which creature(s) can drive the device (plus the device's real writable/notify chars) so a mismatch is caught **before** `send`, not as a late "characteristic not found". Motivated by the Step-1 live finding (target `AA:BB:CC:DE:00:03` exposes FFFF/FE00, not FFF0/FFF3/FFF4). Verified live.
+- [x] `tests/menagerie/test_identify.py`: `short_uuid`, `gatt_match` scoring, `match_gatt` sorting, session introspection, `identify` mode (symphony `high`; IOTBTD originally `no-match`, re-pointed to `pixie-light` `high` once the P6 scaffold landed), scan-tag matching. Parity+api_surface 640 passed; ruff F,E9 clean on changed files.
+
+### P4 — Hue Sync creature (capture-gated) — [~] PLUMBING DONE; entry capture-gated
+- [x] **ATT MTU-aware long-write plumbing — DONE 2026-10-08.**
+  `Characteristic.max_write_len()` (negotiated MTU − 3, default 20) +
+  `write_long_value(value, *, without_response=)` — GATT *Write Long*: single write
+  when it fits, else offset-based prepared-write chunks (with-response) or
+  AcquireWrite-fd streaming (WNR, with a chunked-command fallback). Device wrapper
+  `_LEDevice.write_characteristic_long()`. Handles the 256-byte RSA block regardless
+  of MTU. `tests/test_long_write.py`.
+- [ ] `bleep/menagerie/hue_sync/` entry; fill UNVERIFIED CommandType/opcodes from an
+  HCI capture before enabling commissioning verbs **(still capture-gated)**.
+  - **BLOCKED on pairing mode (on-air 2026-12-20).** The live Hue/Signify BLE device on the bench —
+    **`F0:98:7D:0A:05:07`** (random-static, advertises service-data `0xFE0F` Signify, named "Light Orb",
+    RSSI −53) — **drops the link before GATT discovery completes when unbonded** (`gatt-enum` exhausted
+    all reconnects, 0 services; central-initiated bond never established a connection for SMP → "device
+    not available"). Hue BLE requires the device in **pairing mode** before it accepts a new bond
+    (non-destructive: Hue app → Settings → Voice Assistants → Alexa/Google Home → **"Make Discoverable"**;
+    or factory reset → auto pairing mode). The operator can't currently force pairing mode, so live
+    enumeration is deferred. **When a Hue device is in pairing mode:** central-initiated LE Just-Works
+    bond works (nRF Connect / HA Hue-BLE integration do it), then enumerate over the encrypted link +
+    build the entry from the real GATT (expected: DIS 0x180A, config service `0xFE0F`/`97fe6561-…`, and a
+    Sync-Box-specific control service — the `932c32bd` light-control service is lights-only, per the gist,
+    so the Sync Box GATT must be captured, not assumed). Do **not** create a speculative entry from the
+    Hue-lights gist (no verified data for this device). Refs: HA `hue_ble` integration; shinyquagsire23 gist.
+
+### P5 — Govee encryption (live-SKU-gated) — [ ] OPEN
+- [ ] `bleep/menagerie/govee/crypto.py` + `keys.txt` (relocate proven offline codec, M1–M3) wired as `CryptoHooks`; implement M4–M8 handshake over `VendorGattSession`; confirm v1/v2 reply layout + tag length on live SKUs. Adds the import-gated `cryptography` dependency.
+
+### P6 — PixieLight creature (capture-gated scaffold) — [~] SCAFFOLD DONE (2026-10-02); commands OPEN
+> Reversed from reference device `IOTBTD9F` (MAC `AA:BB:CC:DE:00:03`) via BLEEP
+> live analysis. **Transport is verified; the command protocol is UNVERIFIED.**
+> Full evidence in `bleep/menagerie/pixie_light/ORIGIN.md`.
+- [x] `bleep/menagerie/pixie_light/` — `codec.py` (grammar-free `parse_raw_hex`), `entry.py` (`pixie-light`; aliases `pixie`/`pixielight`/`iotbtd`), `__init__.py`, `ORIGIN.md`.
+- [x] Verified transport: GATT `FFFF`/`FF01`/`FF02` primary (+ `FE00`/`FF11`/`FF22` alt in `gatt.extra`); adv signature company/service `0x5A00`, magic `0x65`; `Matcher` on name prefix `IOTBTD` + service `0x5A00`. `menagerie identify AA:BB:CC:DE:00:03` → `pixie-light` **high**; `bleep scan` tags `[menagerie: pixie-light]` (closes the earlier "no match").
+- [x] **Capture-gated:** only the device-agnostic `raw` verb ships — no guessed `power`/`rgb`/… builders (locked by `tests/menagerie/test_pixie_scaffold.py`).
+- [x] Live evidence recorded: candidate grammars **H1 SymphonyLight `BC..55`** and **H2 generic `7E..EF`** both **rejected** — confirmed (ACK'd) writes to `FF01`/`FF11` produced no effect/notification; adv static; no readback. Likely proprietary grammar and/or app handshake/auth gate.
+- [ ] **BLOCKED on capture:** decode a vendor-app HCI snoop (Wireshark `btatt` Write ops) → derive the real write channel + command builders. If the grammar turns out shared (e.g. `bc55`), relocate builders to `bleep/menagerie/fauna/` (see below). Then add verified verbs + codec KATs and flip P6 → DONE.
+
+### Fauna — shared menagerie codecs — [ ] PLANNED (design accepted 2026-10-02; create when ≥2 consumers)
+> **Concept (user-accepted):** creatures that share a wire grammar consume it as
+> shared "food/properties" from **`bleep/menagerie/fauna/`**, instead of each
+> creature carrying its own copy. Vendor/product specifics (UUIDs, adv
+> fingerprint, matcher, command wiring) stay in the creature; only the pure
+> protocol grammar lives in fauna.
+- [x] First module `bleep/menagerie/fauna/bc55.py` — **DONE 2026-10-15.** The `BC<cmd><len>…0x55`
+  grammar (`SOF`/`EOF`/`frame`/`parse_frame`/`_be16`/`hex_frame`/`parse_raw_hex`) now lives in
+  `bleep/menagerie/fauna/bc55.py`; `symphony_light/codec.py` re-exports it (single source) and
+  keeps the SymphonyLight UUIDs/fingerprint/hub/opcodes/builders. The 13 live KATs
+  (`tests/menagerie/test_symphony_codec.py`) pass unchanged; new direct KATs in
+  `tests/menagerie/test_fauna_bc55.py` cover the grammar + the shim-identity + the discover guard.
+- [x] `discover()` gains a one-line skip for the non-creature `fauna` package — **DONE 2026-10-15**
+  (`bleep/menagerie/__init__.py`, `if info.name == "fauna": continue`).
+- [x] **Prior deferral SUPERSEDED (operator-directed 2026-10-15):** the extraction was previously
+  held under the "Fauna = *shared*" principle until a genuine 2nd consumer existed (`bc55` had only
+  SymphonyLight; PixieLight empirically does not share it, §P6). The operator directed the extraction
+  now to establish `fauna/bc55` as the reusable home; the refactor is a pure, KAT-locked move with no
+  behavior change. (Original design note: `bleep/docs/menagerie_mode.md`.)
+
+### Tooling — `gatt-write` WNR dwell — [ ] FUTURE WORK (noted 2026-10-02)
+> **Gap found during PixieLight bring-up.** `bleep gatt-write --no-response`
+> sends an ATT *Write Command* (fire-and-forget) and the `finally: close()` tears
+> down the ACL with **no dwell**, so the PDU can be dropped before it transmits —
+> `[+] wrote N byte(s)` therefore does **not** prove the peer received anything.
+> (Worked around during bring-up by using confirmed/ACK'd writes.) Marked in-code
+> at `bleep/modes/gatt_rw.py` (gatt-write branch).
+- [x] **DONE 2026-10-08.** `VendorGattSession.write(..., dwell_s=)` /
+  `write_many(..., dwell_s=)` hold the link open after a write-**without**-response so
+  the PDU flushes before disconnect (no-op for with-response / dwell≤0; in `write_many`
+  the dwell applies only after the final frame). CLI `--dwell SEC` (default 0.2) on
+  `gatt-write`, `menagerie send`, and `menagerie raw`; threaded through
+  `MenagerieDriver.send`/`send_raw`. `tests/test_wnr_dwell.py`.
+
+---
+
+## External-tool parity — sniff/MITM/tracking + hardware augmentation (2026-09-30)
+
+> Accepted by the user 2026-09-30 after a three-revision plan review
+> after review. Goal: close the
+> capability gaps between BLEEP and four external tools — **BTLEJack**
+> (link-layer sniff/jam/hijack), **BTLEJuice** (GATT MITM proxy), **BLEShark**
+> (BLE spam, Bluetooth-HID/Bad-BT, device detection), and **Blue Hydra**
+> (always-on tracking daemon) — by (a) **reimplementing natively** in the
+> existing BlueZ/D-Bus + stdlib-socket stack where the host stack allows and
+> (b) **delegating to external radio hardware** where it is architecturally
+> impossible, through a **Hardware Abstraction Layer** with hardware
+> requirements surfaced in **config + preflight**.
+>
+> **Hard constraints (locked 2026-09-30):**
+> 1. **Pure Python, no new language runtime.** Dependencies stay as in
+>    `requirements.txt`; external hardware is integrated via `subprocess` or an
+>    **optional** pip client (e.g. `btlejack`, itself a Python client) — the
+>    same pattern as `adapter_config`'s `bluetoothctl` calls. Firmware is a
+>    **prebuilt binary** flashed to the device, never source we maintain.
+> 2. **LANGUAGE GATE (hard stop):** if any item is found to require Java/Node/
+>    Ruby/native code in-tree, **halt and escalate to the user** before
+>    proceeding. Current assessment: none does.
+> 3. **HARDWARE GATE:** Class B items (B-1..B-4: sniff/jam/hijack/non-
+>    discoverable-detect) are **impossible on a BlueZ adapter** and stay OPEN
+>    until the user has the radio(s) (Micro:Bit ×1–3 / nRF51822 / Ubertooth
+>    One). Hardware presence is declared in config and verified by preflight
+>    (`require_provider`).
+> 4. **CLI now; GUI later.** No GUI is built. Every new mode MUST return a
+>    JSON-serializable result via `OutputContext` and run without a TTY so a
+>    future Web/phone GUI binds to the same cores (`bleep/service/api.py`
+>    facade, design-only for now). Enforced by a parity-style contract test.
+> 5. **Deferred (NOT in scope; separate approval):** Wi-Fi subsystem, Infrared,
+>    Pwn Pulse telemetry, Shiver-style multi-node orchestration, the actual
+>    Web/phone GUI. Staged as future providers/consumers of the §9/§10 seams.
+> 6. Repo rules apply: iterate on existing modules (`survey` → tracker,
+>    `gatt_server`+central → MITM, `preflight` → hardware checks,
+>    `capability_registry` → provider registry, `ble_ops/hid.py` → Bad-BT), no
+>    duplicate logic, files < ~300 LOC, thorough tests, lint-clean.
+>
+> **Phasing / sequencing (accepted, minimal-first):** **F (foundations)** →
+> **P1 capture** → **P2 tracking** → **P3 MITM** → **P4 BLEShark-BT extras** →
+> **B (hardware-gated)**. Foundations lead because the HAL + service contract
+> de-risk every later item; they are additive and non-breaking.
+
+### F — Foundations (HAL + config + service contract)  — [x] DONE (2026-09-30)
+> **F-1 implementation spec:** `hardware_abstraction_design.md`.
+>
+> **F-1 implementation status (2026-09-30): [x] DONE.** Landed
+> `bleep/hardware/{__init__,providers.py}` (capability-provider registry +
+> non-hanging detection: `native-bluez` via instant `/sys/class/bluetooth/hci*`
+> glob — **no D-Bus**, to honour the never-hang mandate; `btlejack` via
+> `find_spec` + `/dev/ttyACM*` + micro:bit `0d28:0204`; `ubertooth` via
+> `ubertooth-util -v` using the `run_btmgmt` subprocess-safety idiom) and
+> extended `bleep/core/preflight.py` with `HardwareInventory`,
+> `check_external_hardware(declared=…)` (folds F-2 config ownership),
+> `require_provider()` (UX twin of `require_adapter`), a `report.hardware`
+> field, `run_preflight_checks` wiring, and the `[+] External Hardware`
+> summary block. **Validation:** new `tests/test_hardware_providers.py` +
+> `tests/test_preflight_hardware.py` = **41 passed**; existing
+> `tests/test_preflight.py` = **49 passed / 3 skipped** (GStreamer-gated; no
+> regressions); full-suite `pytest --co` collects **2523 tests, exit 0** (no
+> import breakage from the new `bleep.hardware` import in preflight). The only
+> red test in the guard run (`test_api_surface.py::…observation_symbols…`,
+> expects 40 vs actual 43 in `bleep.core.observations.__all__`) is a
+> **pre-existing** count drift **unrelated** to F-1 — `observations` is
+> untouched by this work.
+- [x] **F-1 Capability-provider registry + preflight ext** — new
+  `bleep/hardware/providers.py` (dataclass registry mirroring
+  `bleep/cli/capability_registry.py`, zero heavy imports); extend
+  `bleep/core/preflight.py` with a `HardwareInventory` dataclass +
+  `_check_external_hardware()` (Micro:Bit/nRF `/dev/ttyACM*`+VID:PID,
+  `ubertooth-util`, `btlejack` importability) following the existing
+  `_check_*`/summary pattern and the non-hanging `run_btmgmt` idiom; add a
+  `require_provider(capability)` gate analogous to `require_adapter()`; render a
+  new `[+] External Hardware` block in `print_preflight_summary()`. (§9.1/9.2)
+- [x] **F-2 Config-file loader** — **DONE (2026-09-30).** Extended
+  `bleep/core/config.py` with `CONFIG_FILE = CONFIG_DIR/bleep.yaml` and three
+  failure-safe helpers — `load_config()` (lazy `yaml.safe_load`; returns `{}` on
+  absent/empty/malformed/non-mapping/unreadable, module-level cache for the
+  default path, explicit paths never cached), `get_config_section()`, and
+  `get_declared_hardware()`. `run_preflight_checks` now folds
+  `get_declared_hardware()` into `check_external_hardware(declared=…)`, closing
+  the F-1↔F-2 seam (declared-but-absent radios flagged). PyYAML is already a hard
+  dep + used in `bt_ref/update_*.py`; = Blue Hydra `blue_hydra.yml` parity (H13).
+  Additive; absent/invalid file ⇒ unchanged behaviour. **Validation:** new
+  `tests/test_config_loader.py` (14 cases incl. end-to-end preflight folding) +
+  re-run `tests/test_preflight_hardware.py` = **27 passed**; real
+  `run_preflight_checks` caching/populate path = **3 passed** (config wiring does
+  not break preflight); imports clean; lint-clean. (§9.3)
+- [x] **F-3 Headless service contract** — **DONE (2026-09-30).** Codified the
+  §10 GUI-readiness contract as a machine-checkable guard rather than a
+  convention. New design doc `bleep/docs/service_api_contract.md` (DESIGN-ONLY)
+  specifies the four contract rules (structured result via `OutputContext`;
+  progress on a separate channel; headless/no-`input()` core path; single
+  `capability_registry` registration) and sketches the future
+  `bleep/service/api.py::invoke(capability, args) -> dict` facade — **not built**
+  (no `bleep/service/` module); A-10 RSSI socket is its first concrete instance.
+  New `tests/test_service_contract.py` (parity-style, cf.
+  `tests/test_cli_debug_parity.py`) enforces: OutputContext JSON seam (result vs.
+  progress channel separation, single round-tripping line, terminal no-op,
+  `default=str` safety), **all 62 `shared_impl` targets import headlessly**, no
+  `input()` on any `full`/`cli-only` core path (4 documented interactive surfaces
+  exempt: `ctf`/`debug-shell`/`interactive-repl`/`user-explorer`), plus a
+  forward guard for planned modes (`capture`/`track`/`mitm`/`sniff`). Reuses
+  existing `OutputContext` + `capability_registry` (no new abstraction).
+  **Validation:** `tests/test_service_contract.py` + `test_cli_debug_parity.py`
+  + F-1/F-2 suites = **375 passed / 5 skipped**; fresh-interpreter import-graph
+  probe shows no cycles/partial-init; F-2→F-1 seam probes all 3 providers with no
+  hang; lint-clean. (§10)
+
+### P1 — Capture / PCAP export (native)  — [x] DONE (2026-09-30)
+- [x] **A-1 PCAP writer** — **DONE (2026-09-30).** `bleep/protocols/pcap.py`,
+  pure-stdlib (`struct`/`time` only, no new dep). `PcapWriter(destination, dlt,
+  snaplen)` context manager writes classic libpcap (LE magic `0xa1b2c3d4`, 24-byte
+  global + 16-byte record headers); DLT constants
+  `BLUETOOTH_LE_LL_WITH_PHDR`(256)/`BLUETOOTH_LE_LL`(251)/`NORDIC_BLE`(272);
+  snaplen truncation keeps `orig_len`; microsecond ts with rounding-carry.
+  `destination` accepts a path **or** an open binary stream (not closed by the
+  writer) — the seam A-3's Wireshark FIFO reuses with no changes. Bonus
+  `build_le_ll_phdr()` builds the 10-byte WITH_PHDR pseudo-header (flag bits per
+  Wireshark `packet-btle.c`) for A-2/sniff callers. **Deviations (noted):** test
+  lives at flat `tests/test_pcap.py` (repo convention, not `tests/protocols/`);
+  `write_packet(data, timestamp=None)` makes the timestamp optional (ergonomic
+  vs. the plan's `(ts, data)`). **Validation:** `tests/test_pcap.py` = **32
+  passed, 3 skipped** (format checked by an *independent* in-test libpcap parser;
+  the 3 skips are the `tshark`-backed acceptance test, auto-run where `tshark`
+  exists — absent in this container); lint-clean. *Live `tshark -r` acceptance
+  pending an env with tshark/scapy (test already wired).* No capability_registry
+  change (library only; the CLI surface is A-2 `bleep capture`). (§A-1)
+- [x] **A-2 Host HCI → PCAP** — **DONE (2026-09-30).** `bleep capture` mode
+  captures all local host HCI traffic to a Wireshark-readable pcap with **no
+  sniffer radio**. **Backend determination (evidence-based):** native kernel
+  **`HCI_CHANNEL_MONITOR`** socket feeding the A-1 writer (DLT 254). The stdlib
+  `socket.bind` cannot set `hci_channel` (proven: `OSError: bind(): wrong
+  format`), so `bleep/protocols/hci_monitor.py` does a minimal **ctypes**
+  `bind()` with a real `sockaddr_hci` (ctypes = stdlib, **no new dep**); the raw
+  `AF_BLUETOOTH` socket mirrors `protocols/l2cap.py`. *Rejected:* **scapy** (no
+  `BluetoothMonitorSocket`; its user-channel seizes/downs the adapter —
+  intrusive) and **btmon -w** as primary (writes btsnoop, bypasses A-1). Native
+  reuses A-1 → one coherent pcap format. New `bleep/modes/capture.py`
+  (`run(args, output)`, F-3-compliant: JSON result, no `input()`, actionable
+  error if no `CAP_NET_RAW`) + `capture` parser in `cli/parsers/utility.py` +
+  dispatch + `_non_bt_modes` (no D-Bus adapter needed) + `capability_registry`
+  row (`capture`, cli-only) + `cli_usage.md` doc. `hci_monitor.py` adds
+  `open_monitor_socket`/`parse_mon_packet`/`mon_record_to_pcap` (hci_mon_hdr LE
+  → DLT-254 BE pseudo-header). **Validation:** `tests/test_hci_monitor.py` +
+  `tests/test_capture_mode.py` (fake monitor socket: valid pcap out, count limit,
+  malformed-skip, missing-`--out`, graceful open failure) + parity/contract green
+  = **377 passed, 4 skipped**; **tshark acceptance now PASSES** for A-1 (3 LE
+  DLTs) *and* A-2 (DLT-254) — real Wireshark parses the output; imports clean
+  (leaf modules, no cycles); lint-clean. *Live host-capture acceptance (sudo on a
+  box with an adapter) still pending hardware.* (§A-2)
+- [x] **A-3 Live Wireshark FIFO** — **DONE (2026-09-30).** Added `--wireshark
+  FIFO` to `bleep capture`: streams the *same* A-1-framed packets to a named pipe
+  (`os.mkfifo` if absent; errors if the path exists and is not a FIFO) for live
+  `wireshark -k -i FIFO`, optionally **alongside** `--out` (both sinks fed from
+  one monitor read). Reuses the A-1 `PcapWriter` stream/path destination — **no
+  second encoder**; per-packet `flush()` on the FIFO sink for live delivery, EPIPE
+  on reader-disconnect is tolerated (a file sink keeps running). `--out` relaxed
+  to optional (need `--out` and/or `--wireshark`, validated in `run`).
+  Refactored `capture.run` to a multi-sink model with graceful open-failure
+  handling (closes partial sinks, unlinks created FIFOs; fixes a latent
+  unwritable-`--out` traceback found in triple-pass review). **Validation:**
+  `tests/test_capture_mode.py` grew `_prepare_fifo` unit tests + a **threaded
+  live-FIFO integration test** (real pipe + reader thread → valid DLT-254 pcap on
+  both FIFO and file) + unwritable-`--out` graceful test; full capture/pcap/
+  monitor + parity/contract/foundations suites = **436 passed, 4 skipped**;
+  tshark acceptance green; imports clean (no cycles); lint-clean. *Live
+  `wireshark -k -i` on real hardware pending a box with an adapter.* (§A-3)
+
+### P2 — Tracking daemon + DB hygiene + API/filters (native)  — [x] DONE (A-8/A-9/A-10/A-11)
+- [x] **A-8 Tracking daemon** — **DONE (2026-09-30).** `bleep track` wraps the
+  existing `survey` engine in an unbounded cycle loop (no parallel scanner, no
+  parallel DB) via a thin orchestrator (`bleep/modes/track.py`,
+  `bleep/cli/parsers/track.py`). **Reuse:** each cycle calls `survey.run` with a
+  *scratch* output file + an inner `quiet` `OutputContext` so survey's per-cycle
+  census stays silent (survey only suppresses stdout/JSON when `args.output` is
+  set); the cycle `Namespace` is built from `survey._add_survey_arguments`
+  defaults (can never drift). DB is the running record; track emits its own
+  `track_started`/`track_cycle`/`track_complete` JSON (F-3). **Stats:** new
+  `observations.count_devices()` (one `COUNT(*)`) before/after each cycle →
+  total + new-this-cycle. **Stop:** track installs SIGINT/SIGTERM handlers *and*
+  checks `survey._stop` after each cycle, so a signal consumed by survey
+  mid-cycle still stops the daemon (the key correctness fix from re-review).
+  **H2 `--daemonize`:** double-fork + `setsid` + std-stream redirect, then
+  **re-exec** `bleep track` (minus `--daemonize`) so the detached worker runs in
+  a pristine interpreter with no D-Bus/threads inherited across the fork (guard
+  choice *keep_guard*: the pre-dispatch adapter guard validates the controller in
+  the foreground parent first); POSIX-only, graceful fallback to foreground.
+  **Config (F-2):** `track:` section supplies defaults under CLI overrides.
+  **A-9 hook:** `--maintain-every N`. Registry row `track` (cli-only), documented
+  in `cli_usage.md`. **Validation:** `tests/test_track_mode.py` (16 tests: loop
+  bounds, silent inner census, delta stats, resume-first-cycle-only, survey._stop
+  break, per-cycle exception isolation, maintenance hook, pid-file lifecycle,
+  scratch cleanup, signal-handler restore, config/CLI precedence, re-exec argv,
+  no-fork fallback) — all pass; full parity/contract/foundations/capture suites
+  **427 passed, 4 skipped** (the 2 failures are the pre-existing `obex-push-server`
+  /`l2cap-raw`/`events-log` doc gaps, unrelated); lint-clean; no import cycles.
+  *Live multi-hour daemon run pending a box with an adapter.* (§A-8)
+- [x] **A-9 DB auto-aging** — **DONE (2026-09-30).** `db maintain
+  --prune-older-than <dur>` deletes devices whose `last_seen` predates the
+  cutoff (Blue Hydra H4). **New:** `time_utils.parse_duration` (`7d`/`24h`/`30m`/
+  `90s`/`2w`; bare int = days; rejects zero/neg/malformed) and
+  `observations.prune_devices_older_than(cutoff_iso)` — a single
+  `DELETE FROM devices WHERE last_seen < ?`; **device-scoped child rows
+  (adv_reports, services→characteristics→descriptors, char_history,
+  classic_services, sdp_records, evidence, media, pairing_events, aoi_analysis)
+  cascade-delete** via the schema's `ON DELETE CASCADE` (verified FK enforcement
+  is active on the shared connection + re-asserted defensively; `audio_recon` is
+  host-level and untouched; `NULL last_seen` never pruned). Wired into `db
+  maintain` (prune → then VACUUM/ANALYZE; result carries a `prune` block;
+  bad duration → exit 2) and into the **A-8 track daemon** (`--prune-older-than`
+  / config `track.prune_older_than`, runs on the `--maintain-every` cadence —
+  auto-enables `maintain_every=1` if unset). **Validation:**
+  `tests/test_db_prune.py` (22: parser matrix, cascade delete, NULL-preserve,
+  nothing-to-delete, CLI maintain integration, bad-duration exit, no-prune
+  unaffected) + 2 track-prune tests; `test_api_surface` symbol count updated
+  (was stale at 40, actual now 45 incl. the 2 new symbols); full A-8/A-9/parity/
+  docs suites green; lint-clean; no import cycles. *(The only other failures in a
+  broad run are pre-existing environmental D-Bus/adapter smoke tests.)* (§A-9)
+- [x] **A-10 RSSI live log + polling socket** — **DONE (2026-09-30).** First
+  concrete instance of the F-3 §10 JSON service contract: new `bleep/service/`
+  package (`__init__.py`, `rssi_api.py`) seeds the GUI/daemon-facing API seam.
+  **`bleep rssi-api`** serves recent-device RSSI snapshots (sourced read-only
+  from `observations.get_devices(status="recent")` — no adapter, no radio, no
+  parallel data path) over a stdlib `ThreadingTCPServer` on `127.0.0.1:1124`
+  (Blue Hydra H6/H7 `--rssi-api` parity); each connection gets one JSON line
+  `{"event":"rssi_snapshot","devices":[…]}`. `--host`/`--port`/`--limit`/
+  `--min-rssi`, plus `--once` (single snapshot via the OutputContext JSON
+  contract, scriptable/testable). The shared `snapshot()` backs both the socket
+  and `--once`. **RSSI time-series:** `bleep/core/rssi_log.py::append_sightings`
+  writes `{ts,mac,rssi,adapter}` JSONL (Blue Hydra H6). **Track integration:**
+  `track --rssi-api [PORT]` runs the snapshot server in a background daemon
+  thread for the daemon's lifetime; `track --rssi-log PATH` appends a snapshot
+  line per recent device each cycle. Registry row `rssi-api` (cli-only,
+  `shared_impl=bleep.service.rssi_api.run`); `rssi-api` added to `_non_bt_modes`
+  (no adapter guard); documented in `cli_usage.md`. **Validation:**
+  `tests/test_rssi_api.py`; parity/docs/api-surface suites green; lint-clean; no
+  import cycles. (§A-10)
+- [x] **A-11 Inclusive/exclusive/ignore filters** — **DONE (2026-09-30).**
+  Central `bleep/core/filters.py` (pure leaf: `re`/`threading`/`dataclasses`/
+  `contextlib` only; config lazy) with a frozen `DeviceFilter` carrying
+  allow(inclusive)/block(exclusive)/ignore MAC lists + iBeacon proximity
+  UUID/major/minor, `from_args` / `from_config` / `from_args_and_config`
+  (config ∪ CLI, CLI wins scalars; bad config never breaks filtering), plus a
+  process-wide active filter with an `active()` context manager and `is_ignored()`
+  helper. **Shared `add_filter_arguments`** wires `--filter-mac`/`--exclude-mac`/
+  `--ignore-mac`/`--filter-uuid`/`--filter-major`/`--filter-minor` into scan,
+  survey, track, and db parsers. **Ignore is enforced at the DB write chokepoints**
+  — `upsert_device` and `_ensure_device_exists` drop ignored MACs before any row
+  (or FK stub) is created, so the suppression holds for *every* persistence
+  surface, not per-scanner. **Display filtering** (allow/block/ignore/proximity)
+  applies in `survey._format_survey_output` and the `db list` path via the active
+  filter. Dispatch wraps scan/survey/track in `filters.active(
+  DeviceFilter.from_args_and_config(args))`. **Validation:** `tests/test_filters.py`;
+  parity/docs suites green; lint-clean; no import cycles. (§A-11)
+
+### P3 — GATT MITM proxy suite (native, dual-adapter)  — [~] FUTURE WORK (deferred 2026-10-01; hardware-gated)
+
+> **Status: deferred to future work (planning retained).** Design accepted as a
+> plan but implementation is postponed. Rationale: a faithful MITM deployment
+> needs ≥2 controllers **and** peripheral-role fidelity that the host BlueZ
+> stack alone cannot fully deliver — notably BD_ADDR cloning (no supported BlueZ
+> API) and reliable advert/clone separation. Robust deployment is expected to
+> require dedicated radio hardware (e.g. **BBC micro:bit** nRF51/nRF52 antennas,
+> or similar second-controller/sniffer hardware) rather than two generic HCI
+> dongles. The detailed, source-verified plan of action — architecture, reused
+> building blocks (`connect_and_enumerate__…`, `gatt_server` skeletons,
+> `le_advertising`, `event_log`), data flow, phasing, CLI surface, known
+> limitations (no MAC spoof, BlueZ local-GATT visibility, CCCD/descriptor
+> fidelity, pairing/encryption), and open acceptance questions — is preserved in
+> the accepted project-level review
+> report. Revisit once suitable hardware is acquired (coordinate with the
+> hardware gate in section **B**).
+
+- [~] **A-4 MITM proxy** (FUTURE) — `bleep/modes/mitm.py` cloning target via
+  `gatt_server` + relaying over central; prototype on BLE-CTF first. Likely
+  needs micro:bit/second-radio hardware for a deployable clone (BD_ADDR spoof +
+  clean adapter separation).
+- [~] **A-5 Intercept hooks** (FUTURE) — global + per-UUID `pass|modify|drop`
+  (`bleep/ble_ops/le/mitm_hooks.py`); depends on A-4.
+- [~] **A-6 Record → replay** (FUTURE) — of captured GATT ops.
+- [~] **A-7 Transcript export** (FUTURE) — reuse `core/event_log.py` + `db`.
+
+### P4 — BLEShark Bluetooth extras (native)  — [x] CLASS A COMPLETE (A-10/A-11/A-12/A-13/A-16/A-17 DONE + triple-pass reviewed; A-14 DEFERRED hardware-gated, A-15 PLANNED; roll-up 2026-10-01)
+> Triple-pass review 2026-10-01 (A-13/A-17): no import cycles (recognition.py is a
+> stdlib-only leaf with lazy analysis/config/event_log imports; `import
+> bleep.cli.main` clean), no double-evaluation (scan uses the explicit dispatch
+> loop; survey/track evaluate once via `recognition.get_active()` in `survey.run`;
+> `is_noop` short-circuits so zero overhead with no `--alert-*` flags),
+> `DeviceSighting.rssi_avg` property resolves for `--alert-rssi-above`, spam
+> register/unregister via `call_async_await` (no mainloop deadlock), consent gate
+> returns rc 2 before any D-Bus. One documented limitation: `track` alerts are not
+> echoed to stdout (quiet per-cycle context) — they reach `--alert-log`/`--alert-cmd`/event log.
+- [x] **A-13 BLE spam/flood** (2026-10-01) — `bleep/ble_ops/le/adv_spam.py` pure
+  payload builders (Apple Continuity proximity-pairing TLV 0x07 + nearby-action
+  TLV 0x0F; Google Fast Pair FE2C 24-bit Model IDs — curated set merged with an
+  optional `$BLEEP_FAST_PAIR_MODELS`/`<DATA_DIR>/fast_pair_models.json` catalog;
+  Microsoft Swift Pair `03 00 80 <name>`). `advertise spam` subcommand
+  (`modes/advertise.py::_handle_spam`) rotates one config at a time via a GLib
+  loop (register→dwell `--interval-ms`→unregister), bounded by `--duration`
+  (≤300s), `--count`, Ctrl-C; `--target-os apple|google|microsoft|all`,
+  `--random`, and a **required `--i-understand` consent gate** (missing → rc 2,
+  no broadcast). Honest limitation: cadence gated by BlueZ RegisterAdvertisement
+  round-trips + SupportedInstances (slower than raw-HCI spammers). Tests in
+  `tests/test_adv_spam.py`.
+- [x] **A-16 Bad-BT** (2026-10-01) — Bluetooth HID keyboard emulation +
+  DuckyScript. Pure core `bleep/ble_ops/le/hid_keyboard.py` (US keymap, 8-byte
+  boot-keyboard Report Map, `compile_duckyscript` supporting REM/STRING/STRINGLN/
+  DELAY/DEFAULTDELAY/REPEAT/named-keys/modifier-combos). Two transports:
+  **BLE HID-over-GATT** (`bleep/dbuslayer/hid_gatt.py`, built on the existing
+  `gatt_server` skeletons + `le_advertising`, appearance=0x03C1) and **Classic
+  BR/EDR HID device role** (`bleep/ble_ops/le/hid_classic.py`, raw L2CAP PSM
+  0x11/0x13 + HIDP framing + SDP record + `l2cap_hid_preflight`). Orchestrated by
+  `bleep/modes/hid_attach.py` (`hid-attach` command; `--string`/`--script`,
+  `--transport auto|ble|classic`, `--default-delay`, `--name`, `--duration`,
+  `--adapter`). Tests: `tests/test_hid_keyboard.py`, `tests/test_hid_classic.py`,
+  `tests/test_hid_attach.py`. No consent gate (per acceptance — pure HID
+  emulation). Honest limitations: target must bond + subscribe (not silent);
+  Classic needs bluetoothd `--noplugin=input`/`--compat` + privileged PSM bind
+  (preflight-gated, auto-falls-back to BLE). Note: `ble_ops/hid.py` (HID
+  *classification* evidence) is unchanged — A-16 is the emulation sibling.
+- [x] **A-17 Device recognition/alerting** (2026-10-01) — `bleep/analysis/recognition.py`,
+  the inclusive sibling of A-11 filters (frozen `AlertRule` + process-wide active
+  `Recognizer` + `active()` context manager + `from_args_and_config`, mirroring
+  `core/filters.py`). Criteria AND-combined, values within a criterion OR-combined:
+  `--alert-name` (regex), `--alert-mac`, `--alert-type` (via `device_type_classifier`),
+  `--alert-company`, `--alert-uuid`, `--alert-protocol` (via `adv_dissect`),
+  `--alert-rssi-above`, `--alert-new-only`. Shared across `scan`/`survey`/`track`
+  (wired in `cli/dispatch.py` alongside `filters.active`; evaluated in
+  `survey.run` over final filtered sightings — covers survey + track cycles — and
+  best-effort over the scan discovery dict). Sinks: JSON `alert` record, `--alert-log`
+  JSONL via `core/event_log.py` (protocol="alert"), optional `--alert-cmd`
+  (`{mac}`/`{name}`/`{rssi}`/`{reason}`, `BLEEP_ALERT_*` env, no shell). Per-MAC
+  dedup once per session unless `--alert-cooldown`. Config under `recognition:`
+  (CLI wins; lists union; bad config degrades). Tests in `tests/test_recognition.py`.
+  NOTE (Q2 deferral): dedup is per-MAC for now; per-identity (via `identity.collapse_identities`)
+  is future work.
+- [x] **A-12 Live device-table TUI** (stdlib `curses`) (2026-10-01) — standalone
+  `tui` command (read-only). Pure render model `bleep/analysis/tui_model.py`
+  (`build_rows` sort/filter + None-last two-pass stable sort; `format_table`
+  width-truncation) + curses driver `bleep/modes/tui.py`. Sources selectable via
+  `--source db|rssi-api` (DB `get_devices` or the A-10 rssi-api socket); hotkeys
+  q/s/r///↑↓; `--scan` launches `bleep track` as a subprocess (full reuse).
+  Headless/non-TTY/`--json`/`--quiet` → clear notice + one-shot `tui_snapshot`
+  dump (preserves the headless contract); `tui` added to `_non_bt_modes` so it
+  runs as a pure viewer without an adapter. Tests: `tests/test_tui_model.py`.
+- [~] **A-14 LL-param cache/flush** (`-z`) — **DEFERRED (hardware-gated / Class B)**
+  decided 2026-10-01. BTLEJack's `-z` flushes a disk cache of sniffed link-layer
+  parameters (access address, CRCInit, channel map, hop interval, hop increment).
+  **None of these are observable on the BlueZ host stack** — the controller owns
+  the link layer and exposes none over D-Bus/mgmt, so there is no Class A
+  producer. Building a cache/flush surface now would be empty speculative
+  scaffolding. Lands with the Class B sniffer (B-1): the sniffer populates the
+  cache; `-z` flushes it. Tracked here; no code until B lands.
+- [x] **A-15 `--demo` MAC masking** + config-file option parity. **DONE 2026-10-15** (core +
+  scan/survey/track/tui/rssi-api). **`db` masking NOT required — operator decision 2026-10-15**
+  (db is historical inspection, not a live-demo surface); the `core/demo.mask` seam remains
+  available should it ever be wanted. New `bleep/core/demo.py` mirrors `core/filters.py`:
+  a frozen `DemoMasker` (`pseudonym` `dev-7f3a` default / `oui` / `redact`) + a process-wide
+  active engine (`active()`/`get_active()`/`set_active()`) + `from_args_and_config(…, "demo")`
+  (the `demo:` config section; CLI wins). `--demo`/`--demo-strategy` shared across **scan,
+  survey, track, tui, rssi-api**, activated via `demo.active(...)` in the dispatch (alongside the
+  existing `filters.active`), and consumed at the render surfaces: `ble_ops/le/scan.py` console,
+  `survey.format_simple`/`format_objects` (covers `format_grouped`+`track`),
+  `analysis/tui_model.build_rows`, `service/rssi_api.snapshot`. **Invariant held + tested:** the
+  mask is render-only — DB writes (`sighting.mac`) and filter/ignore matching keep real MACs; the
+  source is never mutated; stable pseudonyms preserve correlation. Tests:
+  `tests/test_demo_mask.py` (strategies, precedence, active engine, per-surface + no-mutation
+  invariant). Docs: `cli_usage.md`. **Follow-up:** `db` command output has ~20 heterogeneous MAC
+  render sites — masking it needs a *complete* pass (a partial mask would leak real MACs in the
+  unmasked subviews), tracked separately. Config sub-part 2's "audit of already-config-backed
+  sections" (filters/recognition/hardware/track) also remains.
+  Original spec (2026-10-01), two sub-parts:
+  1. *MAC masking (`--demo`)* — a **presentation-only** transform (never applied
+     before DB writes or filter/ignore matching, which keep real MACs, mirroring
+     `filters.is_ignored`). Implement with the A-11/A-17 active-engine pattern:
+     new      `bleep/core/demo.py` (frozen config + `active()`/`get_active()` context +
+     `mask(mac)`), consumed at the finite rendering surfaces (verified
+     2026-10-01): `ble_ops/le/scan.py` output, `survey._format_survey_output`
+     (line 928 — also covers `track`, which has no separate formatter and
+     delegates to `survey.run`), `modes/db.py` output, `service/rssi_api.snapshot`
+     (keyword-only `snapshot(*, limit, min_rssi)`), and `analysis/tui_model.build_rows`.
+     Candidate strategies (decide at implementation): stable per-session
+     pseudonym (`dev-7f3a`, preserves correlation — leading candidate); partial
+     keep-OUI (`AA:BB:CC:XX:XX:XX`); full redaction; or a selectable flag.
+  2. *Config-file parity* — wire `--demo`/strategy via the existing
+     `from_args_and_config(args, config_section="demo")` pattern (config ∪ CLI,
+     CLI wins, try/except so a bad config never breaks output). Scope of the
+     broader "config-file **option** parity" claim to be decided when tackled:
+     (a) `demo:` section + documented audit of already-config-backed sections
+     (`filters`, `recognition`, `hardware`, `track`) — recommended; vs
+     (b) `demo:` only; vs (c) full CLI-flag→config parity across all modes
+     (large, higher risk, likely speculative).
+
+### External-radio frontier (Class B) — [ ] OPEN (next avenue; PLAN-ONLY 2026-12-01)
+
+> **Plan:** `EXTERNAL_RADIO_FRONTIER_PLAN.md` (DRAFT/PLAN-ONLY; no `bleep/` code changed). Pursued
+> **native-first**: BLEEP exhausts the native BlueZ/D-Bus/HCI surface (Line N) before incorporating
+> external hardware (Line B). Line N is the VV&A gate for Line B. See
+> `bleep/docs/hardware_abstraction_design.md` §10 for the native-first principle + the architectural
+> boundary (why foreign-connection follow/jam/hijack need external hardware). HAL detection for both
+> external providers (`_detect_btlejack`/`_detect_ubertooth`, caps `CAP_SNIFF/JAM/HIJACK/
+> DETECT_HIDDEN`) is already built + unit-tested; PCAP output (`capture`/`pcap.py`) + post-hijack
+> GATT verbs reused. External tools under consideration may be **vendored** (BTLEJack/BTLEJuice repo
+> pull) under the untrusted-data handling in the plan.
+
+**Line N — native re-creation (no external radio):**
+- [x] **N-1 `sniff --native`** — ✅ **SHIPPED `[3.7.8]` 2026-12-01.** New read-only `sniff` verb:
+  passive discovery rollup (persisted) + optional concurrent own-controller HCI capture to PCAP
+  (reuses `capture` monitor path + `passive_scan`; `capture.py` untouched). External providers
+  (`--provider btlejack|ubertooth`) route through the HAL and report "needs hardware" (Line B).
+  HCI-level ceiling documented (`hardware_abstraction_design.md` §10). `modes/sniff.py` +
+  `tests/test_sniff_mode.py` (+5); registry/methodology/cli_usage updated; suite green.
+- [x] **N-2 vendor-HCI raw-sniffer-mode feasibility probe** (CSR + RTL8761) — ✅ **DONE (FINDING)
+  2026-12-01.** Read-only probe (`Read Local Supported Commands` on hci0/CSR BC417 + hci2/RTL8761;
+  both stayed `UP RUNNING`). **NEGATIVE:** neither chip exposes a vendor/debug HCI path to raw
+  link-layer capture — the `Sniff Mode` commands both advertise are **BR/EDR low-power sniff** (LMP
+  sniff, power-saving), **not** packet capture; `Write Simple Pairing Debug Mode` affects only the
+  *local* controller's own SSP link, not a foreign one. Native capture ceiling stays HCI-level
+  own-controller (N-1); foreign-link sniff = external radio (Line B). Reinforces N-3; closes D-N-2.
+  No code change (finding only).
+- [x] **N-3 boundary doc** — ✅ **DONE 2026-12-01.** `bleep/docs/native_radio_boundary.md`: the
+  spec-cited, command-by-command proof (BT Core **Vol 6 Part B** Link Layer + **Vol 4 Part E** HCI +
+  **Vol 6 Part F** DTM) that foreign-connection sniff/follow/jam/hijack is unreachable via BlueZ/HCI
+  on a managed controller — the host has no HCI command for arbitrary-AA / promiscuous data-channel
+  RX or arbitrary LL-PDU TX; the closest primitive (DTM `LE Receiver Test`) returns a packet *count*,
+  not payloads. Records the **exact conditions tested** (BlueZ 5.87, kernel 6.12.20, Py 3.14.10; CSR
+  BC417 hci0/1 + RTL8761 hci2/3/4; the N-2 read-only probe) and explicitly scopes the claim to the
+  managed-HCI surface — purpose-built radios (**Micro:Bit/nRF + BTLEJack**, **Ubertooth One**) cross
+  the boundary, which is *why* Line B exists. Cited (spec + BTLEJack/Ubertooth/nRF-Sniffer/InternalBlue
+  + live bench evidence). Linked from HAL §10 + docs README. **Formally gates Line B.**
+
+> **✅ LINE N COMPLETE (2026-12-01).** N-1 (own-controller observation, `[3.7.8]`) + N-2 (empirical
+> no-native-raw-LL finding) + N-3 (spec-cited boundary) + N-4 (native hidden-device surfacing,
+> `[3.7.9]`) exhaust the native BlueZ/D-Bus/HCI surface. **Line B is released only for the proven
+> residual** — foreign-link sniff/follow (B-1), jam (B-2), hijack (B-3), external hidden-detect (B-4)
+> — and only once the corresponding hardware is present/authorized (operator supplies Ubertooth
+> first, then Micro:Bit boards; jam/hijack are `--authorized`-gated, lab-only).
+- [x] **N-4 `detect-hidden --native`** — ✅ **SHIPPED `[3.7.9]` 2026-12-01.** New read-only
+  `detect-hidden` verb (Blue Hydra **H5** analogue, no Ubertooth): continuous passive observation
+  (reuses `passive_scan`) classified by visibility — **privacy-rotating** (random/nameless RPA/NRPA
+  churn), **unnamed-beacon** (nameless public advertiser w/ only mfr/svc data), **bare**. `--rounds`
+  tracks transient advertisers; `--include-named` lists all; RSSI band via the `presence` helper.
+  External provider (`--provider ubertooth` = Line B / B-4) routes through the HAL. Advertising-only
+  ceiling documented. Also fixed a latent N-1 `sniff` rollup bug (dict-shape `passive_scan` return
+  silently dropped devices). `modes/detect_hidden.py` + `tests/test_detect_hidden_mode.py` (+6, +1
+  sniff regression); registry/methodology/cli_usage updated; suite green. **VV-N4 passes.**
+
+**Line B — external-tool incorporation (proven-impossible residual; HARDWARE GATE):**
+- [ ] **B-1 Sniff** existing + new BLE connections — provider `btlejack`/`ubertooth`.
+- [ ] **B-2 Jam** — provider `btlejack` (active; `--authorized`).
+- [ ] **B-3 Hijack** (hand off to BLEEP GATT verbs post-hijack) — provider `btlejack` (active; `--authorized`).
+- [ ] **B-4 Detect non-discoverable** classic/LE — provider `ubertooth`, as a second discovery source into A-8.
+- [x] **N-pre-1** — ✅ **DONE 2026-12-01 — PASS.** `pip install btlejack` → **btlejack 2.1.1**
+  installs clean under **Python 3.14.10** (isolated scratchpad venv; main env verified unaffected).
+  Driver strategy settled: the client is 3.14-compatible, so B-1a can drive it — and per the
+  supply-chain rule (no untrusted import into BLEEP's runtime) the **pinned-venv subprocess** path is
+  preferred over in-tree import.
+
+---
+
+## BluePot capability port — deployable BlueZ listeners (2026-09-26)
+
+> Accepted by the user 2026-09-26 after a two-revision plan review. Goal: port the concrete **Bluetooth
+> protocol capabilities** of the Java honeypot [BluePot](https://github.com/andrewmichaelsmith/bluepot)
+> into BLEEP as **deployable Linux listeners**, using **only the existing Python
+> D-Bus / BlueZ stack + stdlib `AF_BLUETOOTH` sockets**. This finally *implements*
+> the design-only Phase 9 (`bc-50` OBEX codec, `bc-51` L2CAP raw) — see
+> `bleep/protocols/{obex_design.md,l2cap_design.md}`.
+>
+> **Hard constraints (locked 2026-09-26):**
+> 1. **Pure Python, no new language runtime.** Dependencies stay `dbus-python`,
+>    `PyGObject`, `PyYAML`, `pytest` (see `requirements.txt`). BlueZ *system tools*
+>    (`bluetoothd`, `hciconfig`, optionally deprecated `sdptool`) may be invoked via
+>    `subprocess` — same pattern as `adapter_config`'s `bluetoothctl mgmt` calls —
+>    which is **not** a language addition.
+> 2. **LANGUAGE GATE (hard stop):** if any item is found to require Java/native code,
+>    **halt and escalate to the user** before proceeding. Current assessment: none does.
+> 3. **Deferred (NOT in this scope; separate user approval required):** attacker/attack
+>    DB schema beyond the WP0 JSONL log (G5), multi-adapter sensor orchestration (G6),
+>    identity randomiser (G8), e-mail/webhook alerting (G10), GUI/dashboard (G11).
+> 4. Repo rules apply: iterate on existing modules, no duplicate logic, files < ~300
+>    LOC, reuse `core/log`/`core/config`/`bt_ref`, thorough tests, lint-clean.
+>
+> **Phasing / sequencing:** P0 (BP-0) → P1 (BP-1 RFCOMM AT) → P2 (BP-3 CoD) →
+> P3 (BP-5 L2CAP) → P4 (BP-2 OBEX receive) → P5 (BP-4 deployment). RFCOMM→OBEX is
+> the value spine.
+>
+> **Finding (scoping correction):** `bt_ref/cod.py` is **auto-generated** and already
+> holds full `COD_MAJOR/MINOR_DEVICE_CLASS` name tables — BP-3 is therefore **name↔value
+> lookup helpers over the existing tables** (new non-generated module), **not** a data
+> port, and must **not** edit the generated file. `OBEX_AGENT_INTERFACE` /
+> `OBEX_AGENT_MANAGER_INTERFACE` constants already exist for BP-2.
+
+> **Implementation status (2026-09-27):** BP-0…BP-5 landed; BP-4 landed; BP-2b
+> intentionally deferred behind the **D2** hardware spike. A triple-pass review
+> (correctness → wiring → doc fidelity) closed two doc/code drifts:
+> `l2cap-connect --security` now accepts **low|medium|high** (parser + mode mapped
+> to `BT_SECURITY_*`, was `medium`-only) and the docs now name the `obexpush`
+> event protocol and `garbage` AT fallback accurately. Validation: full-suite
+> `pytest --co` collects **2452 tests, exit 0** (no import regressions from these
+> edits); targeted run over every touched area = **295 passed / 11 skipped**;
+> `tests/test_bluepot_port.py` = **23/23 pass** (added CoD/OBEX/deploy/personality/
+> L2CAP-security-choice cases). The only red tests
+> (`test_cli_debug_subcommand.py` ×4) are pre-existing **environmental** failures —
+> `bleep.cli.main.main()`'s global `require_adapter()` guard hits
+> `org.freedesktop.DBus.Error.NoReply` in this headless container (no live
+> bluetoothd/system-bus) and returns 1 before the monkeypatched `debug.main` runs;
+> `cli/main.py` is untouched by this work. `tests/test_enum_helpers.py` is also a
+> pre-existing broken import (`bleep.ble_ops.enum_helpers` → real module is
+> `bleep.ble_ops.le.enum_helpers`), unrelated.
+
+### BP-0 — Shared foundation (OBEX codec + inbound-event log)  — [x] DONE
+- [x] **BP-0a OBEX packet codec** — `bleep/protocols/obex.py` implemented per `bc-50`:
+  `ObexHeader` (encode/decode unicode/bytes/u8/u32) + `ObexPacket` (`parse`/`serialize`,
+  opcode + `FINAL_BIT`, headers, CONNECT extra-field inference). SETPATH corrected to the
+  spec value `0x05` (design doc erroneously listed `0x04`). *Checkpoint met:* round-trip
+  unit tests (CONNECT/PUT/GET, all four header types) pass with no hardware.
+- [x] **BP-0b inbound-event log** — `bleep/core/event_log.py` JSONL sink:
+  `log_event(protocol, kind, *, peer_mac, adapter, detail, path, echo)` (best-effort,
+  never raises, UTC-ISO `ts` via `utc_now_iso`), `read_events`/`_iter_events`; default path
+  `BLEEP_EVENT_LOG` env or `DATA_DIR/events/inbound.jsonl`. **Not** the deferred G5 DB.
+  *Checkpoint met:* one-JSON-object-per-line serialization test passes.
+- [x] **BP-0c CLI scaffolding** — new verbs registered in `cli/capability_registry.py`
+  (`obex-push-server`, `l2cap-raw`) + parsers; `protocols/__init__.py` docstring updated
+  (no longer "design only"). *Checkpoint met:* `test_cli_debug_parity` green.
+
+### BP-1 — RFCOMM phone / AT communication  — [x] DONE  (P1, value spine)
+- [x] **BP-1a AT dialog engine** — `bleep/ble_ops/classic/at_server.py`: `ATPersonality`
+  (identity fields + configurable response map seeded with `AT+GMI/GMM/GMR/CGSN/GCAP/
+  CPBS=?/CMGF=1`, `from_dict`, exact-then-prefix `response_for`), `load_personality(json)`,
+  `DEFAULT_PERSONALITY`, `run_at_session()` reads `\r`-terminated lines and replies
+  `<response>\r\nOK\r\n`, logging connect/command/disconnect via BP-0b.
+- [x] **BP-1b wire into SPP server** — `modes/classic_profiles.py::run_spp` gained
+  `--at`/`--personality`/`--uuid`; `_on_connect` dispatches to `run_at_session`;
+  `ble_ops/classic/spp.py::register` forwards `uuid` to `SppManager` (reuses
+  `dbuslayer/spp_profile.py`).
+- *Checkpoint met:* `socketpair` test asserts `AT+GMI\r → <mfr>\r\nOK\r\n` + per-command
+  event-log entry; personality `from_dict`/file-load + override tests pass.
+- *Acceptance (hardware):* deferred to live-peer verification (`rfcomm connect` + `AT+GMI`).
+
+### BP-2 — OBEX Object Push receive server  — [x] DONE (2a/2c); 2b DEFERRED (D2)
+- [x] **BP-2a obexd Agent backend (default)** — `bleep/dbuslayer/obex_opp_server.py`:
+  `ObexPushServer(dbus.service.Object)` implements `org.bluez.obex.Agent1`
+  (Release/AuthorizePush/Cancel), registers via `AgentManager1.RegisterAgent`;
+  `AuthorizePush` sanitizes name (`_sanitize_name`, path-traversal safe) + enforces the
+  `MIN_FREE_BYTES = 50 MB` guard (parity `OBEXServer.onPut`); `_on_transfer_props` watches
+  `Transfer1` `Status==complete` → `_finalize` moves to `captures/<yyyymmdd>/` + sha256 +
+  `filercvd` log event.
+- [ ] **BP-2b raw fallback (spike-gated, D2)** — **DEFERRED.** Requires the D2 hardware
+  spike (obexd-Agent vs raw over RFCOMM/L2CAP) before implementation; not built. BP-0a
+  codec is already in place to support it once the spike decision is recorded here.
+- [x] **BP-2c mode + CLI** — `bleep/modes/obex_server.py` (`start` GLib-loop w/ signal
+  handlers + `--duration`; `status` = capture dir + free MB) + `classic-opp-server
+  start|status` parser (`--capture-dir`/`--duration`); dispatch wired in `cli/dispatch.py`.
+- *Checkpoint met:* `_sanitize_name` (traversal/empty) + `MIN_FREE_BYTES` parity unit tests
+  pass. **D2 spike:** NOT YET RUN — record obexd-Agent vs raw result here before BP-2b.
+- *Acceptance (hardware):* deferred to live `obexftp -p` capture verification.
+
+### BP-3 — Class-of-Device named minor-class helpers  — [x] DONE  (P2)
+- [x] **BP-3a lookup helpers** — new non-generated `bleep/bt_ref/cod_names.py` over the
+  existing `COD_*` tables: `major_short_name/minor_name/major_index/minor_index/
+  resolve_class/format_cod` (+ aliases e.g. `AV→audio/video`); generated `cod.py`
+  **untouched**.
+- [x] **BP-3b enrich + ergonomics** — `modes/adapter_config.py::_format_class` delegates to
+  `cod_names.format_cod`; `adapter-config set class <Major> <Minor>` accepts names via
+  `_resolve_class_args()`→`resolve_class()` (existing mgmt setter).
+- *Checkpoint met:* round-trip name→int→name unit tests pass.
+
+### BP-5 — L2CAP raw communication (listening)  — [x] DONE  (P3, implements bc-51)
+- [x] **BP-5a l2cap.py** — `bleep/protocols/l2cap.py` per `bc-51`: `l2cap_open`,
+  `l2cap_listen(psm=0→kernel-assigned)`, `l2cap_get_psm`, `set_security` (BT_SECURITY
+  sockopt), `L2capConnection` context manager (stdlib `AF_BLUETOOTH/BTPROTO_L2CAP`,
+  `SOCK_SEQPACKET`), `_require_bluetooth_socket()` non-Linux guard.
+- [x] **BP-5b listener mode + CLI** — `bleep/modes/l2cap_listen.py` (accept loop +
+  first-payload capture + BP-0b logging; connect w/ optional `hex:`/`text` send);
+  `l2cap-listen <PSM>` / `l2cap-connect <MAC> <PSM>` parsers + dispatch.
+- *Checkpoint met:* `socketpair`/helper unit tests pass; well-known-PSM root/`CAP_NET_RAW`
+  note honored in docs.
+- *Acceptance (hardware):* deferred to live inbound-L2CAP verification.
+
+### BP-4 — Visibility / deployment methods (incl. legacy compat)  — [x] DONE  (P5)
+- [x] **BP-4a deployment profiles** — `adapter-config deploy --profile modern|legacy-compat`
+  (`--adapter`/`--dry-run`) in `modes/adapter_config.py::_do_deploy`: applies D-Bus toggles
+  (Powered/Connectable/Pairable/Discoverable + SSP). **Legacy-compat is reported, never
+  auto-restarts `bluetoothd`** (destructive → guided-only per repo rules; **D3** SDP/
+  `sdptool` path likewise reported, not auto-run).
+- [x] **BP-4b preflight** — `core/preflight.py`: `DeploymentPrereqReport` +
+  `check_deployment_prereqs(adapter)` (obexd server capability via `AgentManager1`,
+  `_bluetoothd_in_compat_mode` via `/proc`, `sdptool_available`, `adapter_discoverable`) +
+  `print_deployment_prereq_summary` with actionable `instructions()`.
+- *Checkpoint met:* preflight reports each prerequisite; `instructions()` all-unmet/all-met
+  unit tests pass; deploy is idempotent (pure D-Bus toggles) + non-destructive.
+- *Acceptance (hardware):* deferred to two-device discover/connect verification.
+
+### Group A — hardware-free follow-ups  — [x] DONE (2026-09-27)
+> Post-review polish/coverage that needed no radio. Accepted + implemented after
+> the triple-pass review. Validation: full-suite `pytest --co` = **2476 tests,
+> exit 0, no collection errors** (the previously-aborting `test_enum_helpers`
+> import is fixed); `test_bluepot_port.py` = **34 pass**; `test_cli_debug_parity`
+> green (registry updated); `test_cli_debug_subcommand` = **13 pass** (was 4 red).
+- [x] **A1 OBEX capture core** — extracted `ObexCapture` (D-Bus-free) from
+  `ObexPushServer`; unit tests cover the 50 MB refuse, dated-folder move, sha256,
+  and `filercvd`/`refused` events with injected `disk_usage`/`clock` (closes the
+  BP-2 checkpoint that previously lacked a capture-path test).
+- [x] **A2 events viewer** — `bleep events list [--protocol|--kind|--limit|--path]`
+  (`modes/events.py`), adapter-independent (added to `cli/main._non_bt_modes`),
+  registered as capability `events-log`; filter+tail+JSON tests.
+- [x] **A3 richer AT set + bundled personalities** — default map extended
+  (`ATI/CGMI/CGMM/CGMR/CIMI/CNUM/CSCS?/CPBS?/CMGL=?/CLIP=1/CMEE=1`); shipped
+  `personalities/{nokia_6230,samsung_galaxy}.json` (added to `setup.py`
+  `package_data`); `--personality` accepts a bundled name or path.
+- [x] **A4 debug parity verbs** — `l2listen`/`l2open` debug-shell twins via
+  `parse_as_cli` → `modes.l2cap_listen.run`; `l2cap-raw` capability flipped to
+  `parity="full"`.
+- [x] **A5 event-log rotation** — `BLEEP_EVENT_LOG_MAX_BYTES` single-generation
+  size rotation (`<log>.1`); rotation test.
+- [x] **A6 test hygiene** — fixed stale `test_enum_helpers` import
+  (`ble_ops.le.enum_helpers`); added an autouse `require_adapter` bypass fixture to
+  `test_cli_debug_subcommand` so it is hermetic in headless/CI.
+
+### BP-6 — Docs + tests (cross-cutting)  — [x] DONE
+- [x] `bleep/docs/` updated for the new listeners; `protocols/` marked implemented
+  (supersedes the `G-3.3` design-only note). Suite validated (full collection green =
+  2476 tests exit 0; targeted areas green; `test_bluepot_port.py` 34 pass). The former
+  `test_cli_debug_subcommand` red set and broken `test_enum_helpers` import were fixed in
+  **Group A / A6** (hermetic bypass fixture + corrected import). Lint: `ReadLints` clean on
+  all new/changed files.
+
+### Future actions — deferred / hardware-gated / approval-gated  — [ ] OPEN
+> Consolidated so nothing is lost. None of these are started; each carries its own gate.
+>
+> **Hardware-gated (need a second Bluetooth device / live radio):**
+- [ ] **BP-2b raw OBEX server fallback (D2 spike first).** Decide obexd-Agent vs a raw
+  OBEX server state-machine over RFCOMM/L2CAP (reusing `protocols/obex.py`), then — only
+  if obexd cannot serve OPP — implement `onConnect→OK / onPut→store / onGet→canned`.
+  **Record the D2 spike result here before writing BP-2b.**
+- [ ] **Live acceptance tests** (currently only unit/CLI-surface coverage exists):
+  BP-1 real `rfcomm connect` + `AT+GMI`; BP-2 `obexftp -p` capture; BP-5 inbound L2CAP
+  connect + payload; BP-4 two-device discover/connect under each profile.
+>
+> **Approval-gated (out of the accepted scope — need explicit user go-ahead):**
+- [x] **G5 attacker/attack DB** — **Phases A+B DONE 2026-10-14** (part of the honeypot-ops arc:
+  A capture → B query via `db honeypot` → C capture-time alerting → D `db honeypot --summary`).
+  Phase A: the BLE `gatt-server` honeypot emits `log_event("gatt", read/write/subscribe,
+  peer_mac, …)` — all three honeypot surfaces capture uniformly (closed the silent-GATT gap).
+  Phase B: schema **v28** `honeypot_events` table + `core/observations/_honeypot.py`
+  (`ingest_honeypot_events` idempotent by `event_hash`, `query_honeypot_events`,
+  `honeypot_attacker_rollup`) + `db honeypot [<PEER>] [--since] [--limit]` CLI (terminal rollup
+  + recent events, or `--json {ingested,events,attackers}`). Tests: `test_honeypot_gatt_events.py`,
+  `test_db_honeypot.py`. **Remaining honeypot ops:** Phase C (G10 alerting), Phase D (G11 summary).
+- [x] **G10 alerting** — **DONE 2026-10-14 (Phase C)**. `core/honeypot_alert.py` installs a
+      process-wide `HoneypotAlerter` consulted by `event_log.log_event` on every capture event;
+      sinks are `--honeypot-alert-cmd` (no-shell subprocess, `{protocol}/{kind}/{peer}/{adapter}/
+      {detail}` + `BLEEP_HONEYPOT_*` env) and `--honeypot-alert-log` (filtered JSONL), with
+      `--honeypot-alert-cooldown` dedup (default first-contact) and `--honeypot-alert-protocols`
+      scoping. Wired into `gatt-server start` + `classic-spp register`. Never raises/blocks; no
+      feedback loop. Tests: `test_honeypot_alert.py`. Reused the `analysis/recognition.py`
+      `--alert-cmd` pattern as planned.
+- [x] **G11 dashboard/GUI** — **DONE 2026-10-14 (Phase D)**. `honeypot_summary(since, top)`
+      (`core/observations/_honeypot.py`) + `db honeypot --summary` (terminal tables or `--json`
+      `{ingested, summary}`): totals, overall span, per-protocol & per-protocol/kind breakdown,
+      top attackers, and most-hit targets (char UUID / AT command via `json_extract` on `detail`).
+      Web GUI stays out of scope — the JSON feed is the integration point. Tests: `test_db_honeypot.py`.
+- [x] **G5c GATT subscribe attribution** — **DONE 2026-10-15**. StartNotify no longer records
+      `peer_mac=None` unconditionally. New `_connected_centrals()`/`_subscribe_peer()`
+      (`modes/gatt_server.py`) query `org.freedesktop.DBus.ObjectManager` for `Device1` objects
+      under the honeypot adapter with `Connected == True` (same mechanism as
+      `dbuslayer/adapter.py::get_connected_devices`): exactly one connected central → attribute it
+      (`detail.peer_source="connected"`); zero/several → keep `peer_mac=None` with
+      `peer_source="none"|"ambiguous:<n>"` (honest — `peer_mac` is part of the event hash, so no
+      guessing). Both StartNotify sites wired. Tests: `test_honeypot_gatt_events.py`
+      (`_connected_centrals` adapter/Connected filter + best-effort D-Bus-error guard,
+      `_subscribe_peer` one/none/ambiguous). Surfaced by the 2026-10-14 honeypot re-assessment.
+- [x] **Myrmecocystus — honeypot subsystem front door (refactor R1)** — **DONE 2026-10-14**.
+  `bleep myrmecocystus` mode + `bleep/myrmecocystus/` package (surface registry + `discover()`),
+  matching the `menura`/`menagerie` style. Serving (`gatt`/`classic`) delegates to
+  `gatt_server.run`/`run_spp` via shared arg builders; analysis (`events`/`attackers`/`summary`/
+  `status`/`profiles`) delegates to the observations honeypot queries. **Additive — legacy
+  `gatt-server`/`classic-spp`/`db honeypot`/`events` unchanged.** Refactor
+  R1. **R2 DONE 2026-10-14:** debug twin (`myrmecocystus` verb, parity flipped to `full`) +
+  convergence signpost on `gatt-server`/`classic-spp`. **R3 DONE 2026-10-14:** pluggable surfaces
+  (built-in + entry-point + `$BLEEP_MYRMECOCYSTUS_PLUGINS` dirs, first-wins, origin-tagged) +
+  data-driven serving (surface descriptor supplies `serve_impl`/`serve_discriminator`). The
+  myrmecocystus growth roadmap (generic `serve <surface>` verb, surface capability flags, per-surface
+  persona binding, `swarm` multi-adapter orchestration, plugin-contract versioning) is deferred
+  future work; see `myrmecocystus_mode.md`.
+- [x] **Subsystem logs — DONE 2026-10-14 (Option B).** Per-subsystem focused channels
+  `LOG__MYRMECOCYSTUS`/`LOG__MENAGERIE`/`LOG__MENURA` → `myrmecocystus.log`/`menagerie.log`/
+  `menura.log` (`core/config.py` + `core/log.py`), with tee-aware helpers `myrmecocystus_log`/
+  `menagerie_log`/`menura_log`: channel-only by default; **major actions tee to `general.log`**
+  as unified-timeline sync anchors (S4). Routed honeypot captures (protocol-gated vs recognition
+  `alert`), serving lifecycle, mimicry identity apply/revert, menagerie drive/identify sessions.
+  Option C (filter/record-tagging) is deferred future work. Docs: `logging.md`,
+  `myrmecocystus_mode.md`, `menagerie_mode.md`, `menura/README.md`. Tests: `test_subsystem_logs.py`.
+- [x] **G8 identity randomiser** — **DONE 2026-10-15**. New `ble_ops/classic/identity_random.py`:
+  `IdentityRandomiser` streams randomised, internally-consistent `{bt_name, class_of_device}`
+  identities (pick a device *archetype* — earbuds/headphones/speaker/smartphone/smartwatch — then
+  a generic non-PII name + the archetype's matching CoD, so a headset name never carries a phone
+  CoD), and `rotate_identities(adapter, interval, stop, apply_fn=…)` drives the rotation with a
+  **dependency-injected** apply (defaults to `apply_mimic_identity`, name/CoD only — no BD_ADDR
+  power-cycle), reverting each identity before the next and the last on exit. Class values sourced
+  from `bt_ref.cod` (SIG Assigned Numbers, Baseband). Wired as `gatt-server --rotate-identity
+  SECONDS` (overrides static `--mimic-identity`; radio effect only, logic is radio-free).
+  Tests: `test_identity_randomiser.py` (CoD↔SIG decode, determinism, name/CoD consistency, no
+  back-to-back name repeat, archetype coverage, driver apply/revert + error resilience).
+- [x] **G6 multi-adapter sensor orchestration** — **DONE 2026-10-15**. New
+  `bleep/myrmecocystus/orchestrator.py`: `MultiAdapterOrchestrator` runs one honeypot *sensor*
+  per adapter with a unified start/stop lifecycle, per-adapter status, and failure isolation
+  (one adapter erroring doesn't sink the rest). The worker is injectable (worker-agnostic logic
+  → radio-free tests); production uses `ProcessSensor` — **one child process per adapter**,
+  because a single serve installs main-thread-only `signal` handlers + a GLib `MainLoop`, so
+  threads can't host several. Wired as `myrmecocystus orchestrate {gatt|classic} --adapters
+  hci0,hci1 …` (reuses the single-adapter flag set verbatim + the surface's serve callable /
+  discriminator; composes with G8 `--rotate-identity`). Tests: `test_orchestrator.py` (dedup,
+  start-per-adapter, stop-all, run-until-stop / run-until-all-dead, ProcessSensor args-copy +
+  adapter bind + terminate→kill + start-error isolation). Doc: `myrmecocystus_mode.md`.
+
 ---
 
 ## DB examination / analysis / reporting enhancements (2026-08-23)
@@ -246,14 +4257,14 @@ This page aggregates open tasks referenced across the project so contributors ha
 
 ## Beacon-discovery remediation (R1/R2) + adapter selection (F5a/b/c) — [x] IMPLEMENTED & VERIFIED (2026-08-13)
 
-> Two linked workstreams from `BEACON_DISCOVERY_R1_R2_PLAN.md` / `SCAN_ADAPTER_F5_PLAN.md`.
+> Two linked workstreams (R1/R2 beacon-discovery + F5a/b/c adapter selection).
 > **R1/R2** fixes BlueZ `STOP_CLEARS` (unpaired non-connectable `Device1` objects — classic
 > iBeacon/Eddystone — vanish on `StopDiscovery`, so post-stop `GetManagedObjects` never saw
 > them). **F5** wires the previously-parsed-but-ignored `--adapter` flag through the three
 > scan surfaces that dropped it. All changes additive/back-compat (new params default to
 > `None`/`hci0` → default controller); no schema change. Full details in `changelog.md`
 > ("R1/R2 …", "F5 …", "F5b/F5c …"). Live-confirmed against rotating classic beacon
-> `10:20:BA:46:AE:D5` (Apple iBeacon `0x004C` ↔ Eddystone-URL, ~90 s rotation).
+> `AA:BB:CC:DE:00:07` (Apple iBeacon `0x004C` ↔ Eddystone-URL, ~90 s rotation).
 
 - [x] **R1 — pre-stop harvest.** `DeviceManager._timeout` snapshots via `_compose_harvest()`
   **before** `StopDiscovery`; `_native_scan` / `create_and_return__*` consume
@@ -310,12 +4321,12 @@ This page aggregates open tasks referenced across the project so contributors ha
   `observation_db.md` (`adv_reports` coalesced change-log / not a timeline;
   `devices.sighting_count` cumulative + cached-reread gating).
 - [x] ✅ **Live re-verify F-1 (SDP XML)** (2026-07-30) — `discover_services_sdp(
-  "F4:B6:88:0B:90:22", source="all")` (PLT V8200) returned provenance
+  "AA:BB:CC:DD:EE:F3", source="all")` (PLT V8200) returned provenance
   `browse+xml+records` (was `browse+records`): the XML source now contributes,
   confirming the trailing-status clip parses real hardware output end-to-end.
 - [x] ✅ **PBAP-D1: obexd `Unable to find service record` diagnostic + error-type
   convention** (2026-07-30) — live preliminary scan on PhreakMe-Blue
-  (`14:89:FD:31:8A:7E`) proved the PBAP PSE record *is* advertised
+  (`AA:BB:CC:DE:00:09`) proved the PBAP PSE record *is* advertised
   (`--sdp-source merge --analyze` + `sdptool search 0x112F` both find it) but obexd's
   session-time SDP search fails **non-deterministically** (`Unable to find service
   record` vs `Timed out waiting for response` vs `Too short header in packet`). Added
@@ -336,7 +4347,7 @@ This page aggregates open tasks referenced across the project so contributors ha
   MAP's remaining `RuntimeError`s (obexd-not-running, notify-watch, monitor-active) to
   `BLEEPError`/`NotSupportedError`/`OperationInProgressError`. Added a non-fatal
   `list_mas_instances` pre-flight to CLI `run_map`. Target for live MAP validation:
-  **OnePlus 15R `78:ED:BC:23:67:96`** (advertises MAS `SMS/MMS` ch26, profile 0x1134
+  **OnePlus 15R `AA:BB:CC:DD:EE:F1`** (advertises MAS `SMS/MMS` ch26, profile 0x1134
   v1.4). (`bleep/dbuslayer/_obex_common.py`, `bleep/dbuslayer/obex_map.py`,
   `bleep/ble_ops/classic/pbap.py`, `bleep/ble_ops/classic/map.py`,
   `bleep/modes/classic_profiles.py`, `bleep/docs/bl_classic_mode.md` §4)
@@ -1049,7 +5060,7 @@ Debug `cmd_agent` (`bleep/modes/debug_pairing.py:167-178`) only has
 > confirmed: 23 `PytestUnknownMarkWarning` + 1 `sdp.py` `DeprecationWarning`
 > gone; `pytest-timeout` active). The 2 failures are the pre-existing
 > environmental hardware-CTF tests (`test_ble_ctf_full`/`test_ble_ctf_integration`,
-> BLE-CTF device `CC:50:E3:B6:BC:A6` not present) — not regressions.
+> BLE-CTF device `AA:BB:CC:DE:00:20` not present) — not regressions.
 
 > **Goal.** Every ported debug verb uses the single `parse_as_cli` seam; remove the
 > last hand-built parser.
@@ -1204,8 +5215,8 @@ Debug `cmd_agent` (`bleep/modes/debug_pairing.py:167-178`) only has
 ## Multi-antenna live-test fixes LT-1..LT-2 (2026-07-27)
 
 > **CONTEXT:** Findings from an extensive multi-antenna (hci0+hci1) live-test pass
-> against local targets (BLE-CTF `CC:50:E3:B6:BC:A6`, Light Orb
-> `F0:98:7D:0A:05:07`, Sphero robot `EC:04:28:42:18:4E`). Both items were accepted
+> against local targets (BLE-CTF `AA:BB:CC:DE:00:20`, Light Orb
+> `AA:BB:CC:DE:00:22`, Sphero robot `AA:BB:CC:DE:00:21`). Both items were accepted
 > by the user and fixed 2026-07-27; regression-gated (relevant suites green,
 > lint-clean) and re-verified live on hardware.
 
@@ -1314,9 +5325,8 @@ Debug `cmd_agent` (`bleep/modes/debug_pairing.py:167-178`) only has
 > **CONTEXT:** Findings from an agent-executed 4-hour `--transport both` survey
 > (`--resume-db --adaptive --exclude-cached --checkpoint-interval 120 --auto-recover`)
 > followed by `aoi scan --analyze` + `aoi report --all` against the observation DB.
-> Artifacts and source-cited verification in
-> `workDir/LongRun_20260725_070234/` (`FINDINGS_REPORT.md`,
-> `GAP_VERIFICATION_AND_PLANS.md`). **Accepted by the user 2026-07-25.** Each item
+> Artifacts and source-cited verification are preserved at project level.
+> **Accepted by the user 2026-07-25.** Each item
 > is regression-gated: full `tests/` suite must stay green and lint-clean before an
 > item is marked ✅.
 
@@ -1348,8 +5358,8 @@ advertising/connected). Both survey rounds consume this
 
 
 **Problem.** `--resume-db --exclude-cached` still emits bonded devices that were
-never actively seen this scan (observed: `43:25:00:6A:0E:CA`, `98:3B:8F:EF:FE:EC`,
-`6F:C9:74:D7:E9:22` with `sightings≈929`, `rssi_avg=None`).
+never actively seen this scan (observed: `AA:BB:CC:DE:00:14`, `AA:BB:CC:DE:00:1A`,
+`AA:BB:CC:DE:00:18` with `sightings≈929`, `rssi_avg=None`).
 
 **Root cause.** `SurveyCensus.filter` excludes only when `exclude_cached and
 s.is_cached` (`bleep/modes/survey.py:333-335`); `is_cached` is set only for a *new*
@@ -1371,7 +5381,7 @@ path clears it when the device is seen live with RSSI. Matches the documented
 
 
 **Problem.** 0/76 devices flagged `fingerprint_changed` despite a real rotation:
-Light Orb (`F0:98:7D:0A:05:07`) service-data `0210ffff00`→`0210ffff02` (same length,
+Light Orb (`AA:BB:CC:DE:00:22`) service-data `0210ffff00`→`0210ffff02` (same length,
 last byte 00→02).
 
 **Root cause.** `_merge_mfr_data`/`_merge_svc_data` set `changed=True` only when the
@@ -1435,7 +5445,7 @@ the summary into "Analyzed" vs "Not reachable (no GATT/SDP enumerated)". +test.
 **Problem.** `sighting_count += 1` is unconditional per round (`survey.py:255`), so
 `GetManagedObjects()` re-reads of bonded/paired devices that never advertised this
 round inflate the count (≈rounds, ×2 for dual). **Live-confirmed:** 4 paired devices
-(`98:3B:8F:EF:FE:EC`, `F4:B6:88:0B:90:22`, `9C:D3:5B:A0:C3:C4`, `43:25:00:6A:0E:CA`)
+(`AA:BB:CC:DE:00:1A`, `AA:BB:CC:DD:EE:F3`, `AA:BB:CC:DE:00:1B`, `AA:BB:CC:DE:00:14`)
 enumerated 6/6 rounds with RSSI **never** present.
 
 **RSSI-reliability finding (why the naive fix was rejected).** RSSI is *"volatile;
@@ -1516,7 +5526,7 @@ devices; bonded audio correctly `dual`). No code defect. Manual check: run
 > → `pairing_profile` (new `_pairing_event_to_profile()`); `_analyse_pairing_profile`
 > flags default/weak PINs (new `_is_weak_pin()`); `_assign_concern_risk` maps
 > weak-PIN reasons to medium; `_analyse_sdp_records` hardened for NULL names.
-> **Verified live:** `14:89:FD:31:8A:7E` now reports **6/10** with SDP Discovery +
+> **Verified live:** `AA:BB:CC:DE:00:09` now reports **6/10** with SDP Discovery +
 > Pairing Profile sections and 3 medium concerns (PBAP/OPP exposed + PIN 0000).
 > 9 new tests (`tests/test_aoi_sr_n1_db_hydration.py`); full suite **1320 passed,
 > 27 skipped**. Docs: `changelog.md`, `aoi_security_algorithms.md`.
@@ -1526,7 +5536,7 @@ Classic SDP records and pairing history never reach the analyzer, so every
 Classic/dual device analyzed from the DB scores `0/10` with empty Services and
 no SDP/Pairing report sections.
 
-**Proof.** `14:89:FD:31:8A:7E` (PhreakMe-Blue) has in the DB: OBEX Object Push
+**Proof.** `AA:BB:CC:DE:00:09` (PhreakMe-Blue) has in the DB: OBEX Object Push
 (RFCOMM ch17), HFP Voice Gateway (ch4), HSP (ch3), a "BT DIAG" **Serial Port**
 (ch16), plus a `pairing_events` row (`method=RequestConfirmation`, `pin=0000`,
 `result=success`, bonded). Its generated report is `0/10`, empty Services, no
@@ -2470,7 +6480,7 @@ a survey-seeded `classic` device that is idle at AoI time should retain `classic
 loop passes `entry.get("device_type")`). Unit tests: `TestSeededDeviceType` in
 `tests/test_aoi_augmentation.py` (helper matrix + a `_scan_target` seed-adoption
 path test). **Live proof on real `hci0`:** a 25s survey typed device
-`71:EF:AD:C9:C7:3B` as `le`; the subsequent `aoi scan` live-classified it
+`AA:BB:CC:DE:00:19` as `le`; the subsequent `aoi scan` live-classified it
 `unknown` yet **adopted the `le` seed** — console `type=le (live classification
 unknown; adopted seeded type)`, saved AoI record `device_type=le`,
 `device_type_source=seed`, DB `device_type=le` (no regression to `unknown`), and
@@ -2616,11 +6626,11 @@ side inquiry loss during transitions was only partially exercised.
 **Environment.** `bluetoothd` **5.64** (a genuinely different/older build than OS
 #1's 5.84 — satisfies the H3 second-OS requirement). OS `Linux ubuntu
 6.8.0-124-generic #124~22.04.1-Ubuntu x86_64`; adapter `hci0`
-`00:01:95:6F:D4:99` (Powered, `Discovering=false` idle, roles
+`00:11:22:33:44:55` (Powered, `Discovering=false` idle, roles
 `central`+`peripheral`). **A discoverable pure-Classic target was present this
-time** (addresses OS #1 Limitation 2): `F4:B6:88:0B:90:22` *PLT V8200 Series*
+time** (addresses OS #1 Limitation 2): `AA:BB:CC:DD:EE:F3` *PLT V8200 Series*
 (`Icon=audio-headset`, `Class=0x240404`, RSSI −43, in repeated pairing mode),
-plus `6F:C9:74:D7:E9:22` *Pro PSP1806* (audio-headset) and `00:01:95:4B:48:0F`
+plus `AA:BB:CC:DE:00:18` *Pro PSP1806* (audio-headset) and `00:11:22:33:44:66`
 *kali* (computer). No BLEEP source/docs changed — runtime monkeypatching + the
 documented procedure only; `git status -- bleep/` clean throughout.
 
@@ -2661,8 +6671,8 @@ sender (`S1`) cycled rounds.
   =8`, `le-Start-while-Disc=8`, `stale-after-stop=16` — i.e. **every** discovery
   op observed global `Discovering=true`.
 - **Device-loss under contention (F4):** clean `both`=9 vs contended `both`=10 —
-  contended was a **superset** (extra: `00:01:95:4B:48:0F`); **nothing lost**. The
-  headset `F4:B6:88:0B:90:22` appears in both `both` runs.
+  contended was a **superset** (extra: `00:11:22:33:44:66`); **nothing lost**. The
+  headset `AA:BB:CC:DD:EE:F3` appears in both `both` runs.
 
 **This explains the reverted guard (`bb4cde3`, `245c7bc`) mechanistically.** The
 reverted change waited on the adapter's **global** `Discovering` property to go
@@ -3145,7 +7155,7 @@ the first deliverable (the deferred settle/retry remains separately gated).
 #### Live re-verification packet — OS/BlueZ #2 (captured 2026-07-16)
 
 ```
-bluetoothd: 5.64   OS: Ubuntu 22.04 (kernel 6.8.0-124)   adapter: hci0 (00:01:95:6F:D4:99)
+bluetoothd: 5.64   OS: Ubuntu 22.04 (kernel 6.8.0-124)   adapter: hci0 (00:11:22:33:44:55)
 branch/commit: working tree of FIRST DELIVERABLE (uncommitted); _note_discovery_error present in adapter.py + manager.py
 L1 method matrix: 12/12 checks passed ; final Discovering = False
    adapter WARNINGs captured:
@@ -3205,9 +7215,9 @@ re-verification of the production code (`adapter.py`/`manager.py`
 > networking work.
 
 **Context**: The user requested full incorporation of the "Bluetooth Networking"
-aspect of BlueZ into `bleep/`. A source audit (`workDir/bluez/profiles/network/`,
-`workDir/bluez/lib/bnep.h`, `workDir/BlueZDocs/org.bluez.Network*.rst`,
-`workDir/BlueZScripts/test-network` + `test-nap`) established that BlueZ's
+aspect of BlueZ into `bleep/`. A source audit (`bluez/profiles/network/`,
+`bluez/lib/bnep.h`, `BlueZDocs/org.bluez.Network*.rst`,
+`BlueZScripts/test-network` + `test-nap`) established that BlueZ's
 *entire* networking subsystem is the **PAN profile over BNEP over L2CAP
 PSM `0x000F`** (`profiles/network/manager.c:196` registers the `network` plugin;
 roles PANU `0x1115` / NAP `0x1116` / GN `0x1117`, `lib/bnep.h:31-33`). There is
@@ -3246,7 +7256,7 @@ L2CAP on PSM 0x0F + kernel ioctls) — captured as **Future Work: Option B**.
 reuse existing structures over new subsystems; additive, independently-revertable
 commits; no destructive/privileged host mutation without an explicit opt-in flag;
 full `pytest` + (where hardware available) live-device verification per change;
-reference `workDir/bluez/`, `workDir/BlueZScripts/`, `workDir/BlueZDocs/` for
+reference `bluez/`, `BlueZScripts/`, `BlueZDocs/` for
 protocol ground-truth; keep behaviour identical for existing `classic-pan`
 success paths.
 
@@ -3305,7 +7315,7 @@ the existing PAN feature without touching the raw-BNEP boundary.
       (D-Bus reaches only `Network1`/`NetworkServer1`; BNEP filters, `bnepX`
       netdev, and `network.conf` are unreachable; no 6LoWPAN/IPSP). Captured a
       live baseline via `check_network_capabilities.py --json`: adapter `hci0`
-      exposes `NetworkServer1`; device `98:3B:8F:EF:FE:EC` (DESKTOP-1APRSIB)
+      exposes `NetworkServer1`; device `AA:BB:CC:DE:00:1A` (DESKTOP-EXAMPLE)
       exposes `Network1` and advertises the **PANU** UUID. (The old script
       reported empty `network_uuids` due to a case-sensitivity bug fixed in
       Phase 3.)
@@ -3410,7 +7420,7 @@ the existing PAN feature without touching the raw-BNEP boundary.
    `/sys`), enumeration over fixture `GetManagedObjects` with/without `Network1`.
 2. **Integration (hardware, `@pytest.mark.hardware`)** — PANU→NAP phone
    (Android tethering on): assert `bnep0` in `ip addr` and `Connected=True`;
-   `serve` + second host. Cross-check against `workDir/BlueZScripts/test-network`
+   `serve` + second host. Cross-check against `BlueZScripts/test-network`
    and `test-nap` to isolate BLEEP bugs from BlueZ/remote behaviour
    (`pan_connection_analysis.md:317-323`).
 3. **Negative** — non-PAN device→`NotSupported`; double `serve` same role→
@@ -3441,7 +7451,7 @@ respect dev/test/prod separation; never mutates host networking without the flag
 
 ### Citation index (for manual verification)
 
-- API surface: `workDir/bluez/doc/org.bluez.Network.rst`, `org.bluez.NetworkServer.rst`; `profiles/network/connection.c:481-498`; `server.c:642-650`
+- API surface: `bluez/doc/org.bluez.Network.rst`, `org.bluez.NetworkServer.rst`; `profiles/network/connection.c:481-498`; `server.c:642-650`
 - Roles / PSM / MTU: `lib/bnep.h:31-33,66-73`
 - Optimistic connect reply (async setup): `connection.c:136-232`
 - Client has no caller-disconnect watch; server does: `connection.c:53-99` vs `server.c:564-566` (analysis `pan_connection_analysis.md:37-99`)
@@ -3450,6 +7460,196 @@ respect dev/test/prod separation; never mutates host networking without the flag
 - BNEP filters/ioctls unreachable via D-Bus: `lib/bnep.h:43-63,111-116`
 - `Device1.ConnectProfile/DisconnectProfile`: `org.bluez.Device.rst:72,86`; wrapper `device_classic.py:695,739`
 - No 6LoWPAN/IPSP in tree: scoped `grep` → none
+
+### Continuation — Phase 5 + Future-Work tracks + mesh CLI (2026-10-24) — PLAN ACCEPTED, build pending
+
+> A deep-dive
+> re-audit of the whole networking surface (PAN **and** Bluetooth mesh), an on-bench test matrix for
+> the 5-antenna Kali bench, and the incorporation plan for everything not yet built/fully-implemented.
+> Decisions D-net-0/1/3/4/5 **accepted 2026-10-24**; increments below await a build go-ahead.
+
+Key findings from the re-audit: PAN D-Bus surface is 100% wrapped (Phases 0–4) but has **no live
+hardware validation** (all mock; `pan_peer.py` never run on-bench); the **NAP host is not functional
+end-to-end** (no bridge/forward/NAT/DHCP — B2); `classic-pan connect`/`server-reg` lack `--adapter`.
+**Mesh** has a complete client library (`Network1`/`Node1`/`Management1` + service skeletons) but the
+CLI exposes only `join/provision/reprovision`, **`mesh provision` is a stub**, and the rich node/mgmt
+ops are unsurfaced; meshd never brought up/validated.
+
+- [x] **N-A — PAN Phase 5: DONE + LIVE-VALIDATED (NP-1 CLOSED, 2026-10-24).** `scripts/pan_bench_probe.sh`
+  (connect/serve scenarios; `PEER=local` same-host or `PEER=ssh:<pi>`) + `scripts/pan_peer_bootstrap.sh`
+  (Raspberry-Pi bring-up) + `tests/test_network_pan_hw.py` (opt-in `BLEEP_PAN_HW=1`;
+  `hardware`/`integration` marks registered in `pytest.ini`).
+  - **NP-T2/NP-T3 PASS (live, non-root):** BLEEP PANU client → Pi NAP over the air —
+    `classic-pan connect <pi> --role nap` → `Connected – interface bnep0`; `status` →
+    `{"connected": true, "interface": "bnep0", "uuid": "00001116-…"}`. Zero root, non-root ssh;
+    Pi hosted NAP via `pan_peer.py serve` as a normal user. Confirms `pan_privilege_model.md`.
+  - **Same-host `PEER=local` (hci0↔hci1) is a CONFIRMED dead end** — one `bluetoothd` can't bond two
+    of its own controllers (D-net-1 closed with evidence); **a second host is mandatory** for NP-T2/T3.
+  - **Harness bug fixed from the live run:** connect used `--role panu`; `Network1.Connect(role)` asks
+    for the *remote* service, so a NAP needs `--role nap` (`0x1116`) — `panu` (`0x1115`) → `NotSupported`.
+    Both connect calls corrected + documented inline. Also hardened earlier: fail-fast on unreachable/
+    empty-MAC peer, peer-aware verdict, one BatchMode ssh helper, `PREP_ONLY` on the bootstrap.
+  - **Hardening DONE (2026-10-24):** `Paired: yes` bond gate + cause-aware verdict (unpaired /
+    NotSupported-while-paired / same-host / ssh); peer runs as the ssh user (no sudo, no NOPASSWD);
+    preferred non-root invocation documented (`sudo -v` then no outer sudo → ssh runs as you).
+    Verdict validated offline across PASS + all branches; PAN suite 160 passed.
+  - **Remaining (operator-attended):** re-run the *automated* probe end-to-end (non-root) to confirm it
+    reproduces the manual PASS — the capability itself is already proven live.
+- [x] **N-B — `--adapter` on `classic-pan connect`/`disconnect`/`status`/`server-reg`/`server-unreg`**
+  (parity with `monitor`; default hci0). Threaded through `run_pan` to the ops layer; +12 tests. DONE.
+- [x] **N-C — E4 completion: DONE (2026-10-24).** Read-only `describe_netdev()` snapshots
+  `/sys/class/net/<bnepX>` (exists/operstate/carrier/mtu/mac/master); surfaced in `classic-pan status`
+  (new `netdev` key + `Netdev:` line) and `network-enum` (sibling of `network_status`, contract kept).
+  +6 tests (`TestNetdevReporting`). Never mutates host networking.
+- [x] **N-D — full mesh CLI completion (D-net-5): DONE (2026-10-24).** `mesh provision` un-stubbed into a
+  real session (Application1+Provisioner1 on the app root, `--token` attach → unprovisioned scan →
+  AddNode → AddNodeComplete callback, mainloop + `--timeout`; closes MESH-1). Surfaced over the existing
+  library (closes MESH-2): `mesh attach/leave/scan/scan-cancel/send/publish/export-keys/create-subnet/
+  import-subnet/create-appkey/import-appkey` (one-shot wrappers, `--node-path`-based like `reprovision`).
+  +19 offline tests (`tests/test_mesh_cli.py`; stub bus + recording proxies) + 10 framing tests (N-E).
+  **MESH-3 (live meshd validation of `provision`) remains operator-pending** — needs a running
+  bluetooth-meshd + a prior `mesh join`/`create-network` for the token.
+- [x] **N-E — mesh offline framing tests: DONE (2026-10-24).** `tests/test_mesh_framing.py` (10 tests,
+  CI-safe, no bus/meshd — recording fake `_iface` via `__new__`): Node1 Send/DevKeySend/Publish
+  (ForceSegmented/Vendor opts), Management1 AddNode/ImportSubnet/ImportAppKey/ImportRemoteNode (Byte
+  count)/ExportKeys (result→native), Network1 Import (UInt32 IV index). Characterizes current framing;
+  no library change.
+- [x] **N-F — NAP host auto-setup (B2; D-net-3): DONE (2026-10-25).** `NapHostSetup`
+  (`bleep/ble_ops/classic/pan_autosetup.py`) + `classic-pan server-reg --auto-setup`
+  [`--bridge-addr`/`--wan`/`--dhcp`/`--dhcp-range`]: root-gated; creates+addresses the bridge, enables
+  `net.ipv4.ip_forward` (saving the prior value), adds NAT MASQUERADE + the FORWARD pair out the WAN
+  (autodetected from the default route, or `--wan`), optional dnsmasq DHCP. Every step records its
+  inverse; teardown replays them LIFO, best-effort, on exit (only resources it created are removed).
+  **Manual config stays the default** (flag off → register-only, as before). Mutable host-networking
+  logic is isolated + mockable; +14 offline tests (`tests/test_pan_autosetup.py`: apply sequence, LIFO
+  teardown, root-gate, WAN detect, idempotent pre-existing state, failure reversal, dnsmasq, run_pan
+  wiring). Live bench run (functional tether end-to-end) is operator-pending.
+- [x] **N-G — raw L2CAP/BNEP module (B1; D-net-4): DONE (2026-10-25; live run operator-pending).** `bleep/protocols/bnep.py`
+  — standalone userspace BNEP: full `encode`/`decode` for every packet type (general / compressed /
+  source-only / dest-only / control) + extension-header chain, control-message builders (setup
+  request/response, filter responses), and `BnepConnection` (a **client** over `protocols.l2cap` PSM
+  0x0F: Setup-Connection handshake + Ethernet send/recv, L2CAP opener injectable). +22 offline tests
+  (`tests/test_bnep.py`): round-trips, extensions, setup/control, decode errors, handshake success/reject.
+  **STAGE 2 DONE (2026-10-25):** `classic-pan raw-bnep <mac> [--src-role/--dst-role/--uuid-size/--adapter/
+  --send/--dst-mac/--proto]` drives `BnepConnection` (connect → Setup-Connection handshake → optional
+  Ethernet frame → close) via `run_pan`. +4 offline tests (`tests/test_pan_raw_cli.py`: connect args,
+  --send, failure→rc1, role/uuid-size passthrough). **Operator-pending:** the live raw-socket run (needs
+  root/`CAP_NET_RAW`; a raw *listener* on 0x0F needs bluetoothd's `network` plugin disabled, a raw
+  *client* out to a remote NAP does not).
+- [x] **N-H — rogue-NAP honeypot (D-net-4): DONE (2026-10-25).** `myrmecocystus pan` presents a PAN NAP
+  lure and captures inbound BNEP/PANU clients. New surface `surfaces/pan_nap.py` (cli_subcommand `pan`,
+  capture protocol `pan`, serve → `run_pan` action=server-reg); the `pan` subcommand reuses the extracted
+  `_add_pan_server_reg_arguments` builder with `--authorize` defaulted ON. Capture wired in
+  `run_pan`'s authorize path: each inbound client → `log_event("pan","authorize", peer_mac, adapter,
+  detail={service_uuid,service,accepted})` (same bus as the GATT/SPP/HFP honeypots; feeds
+  `myrmecocystus events/attackers/summary`). +7 offline tests (`tests/test_myrmecocystus_pan.py`;
+  registry-lock tests updated for the new surface). Pairs with N-F (`--auto-setup` for a live tether).
+  **Persona + orchestrate DONE (2026-10-25):** `--personality`/`--mimic-identity`/`--spoof-address`/
+  `--mimic-bdaddr` (shared `_add_present_as_arguments`) now wired into `server-reg`/`myrmecocystus pan`,
+  applied via the shared `apply_mimic_identity` (+ capture alerter), reverted on exit; and
+  `myrmecocystus orchestrate pan --adapters hciX,hciY` fans the NAP honeypot across adapters. +8 tests
+  (persona apply/restore, no-op without flags, orchestrate accept + parser). Live capture run is
+  operator-pending.
+- [x] **N-I — GN (Group Network) live-validation harness: BUILT (2026-10-26, user-requested); live run
+  operator-pending.** GN (`0x1117`, `PAN_GN_UUID`) was already fully wired in code — `PAN_SERVER_ROLES`
+  includes `gn`, `register_servers`/`connect(role="gn")` accept it — so **no `bleep/` library change was
+  needed**; this was harness + coverage only. `pan_peer.py` already accepted `--role gn` on serve/connect
+  (no change there either).
+  - **Topology:** unlike NAP, GN is a local group bridge with **no WAN/NAT/forward/DHCP uplink** — host A
+    does `NetworkServer1.Register("gn", <bridge>)`; host B does `Network1.Connect(gn)`; members share the
+    GN bridge's L2 segment only. GN auto-setup (if ever added) would need only *create + address the bridge*,
+    not the NAP MASQUERADE/FORWARD/dnsmasq stack (`NapHostSetup`'s bridge step, skip the WAN steps).
+  - **Built:** (1) `scripts/pan_bench_probe.sh` gained a `ROLE` env var (default `nap`, back-compatible;
+    `gn` accepted, `panu` rejected as client-only) threaded through both `connect`/`serve` scenarios, with
+    the VERDICT block made **role-aware** — it checks the `Network1` service UUID matches the role
+    (`…1116…`/`…1117…`) and reports a role-mismatch distinctly from `NotSupported`/bond failure; VERDICT
+    logic dry-run across nap/gn PASS + gn-wrong-UUID + gn-serve cases. (2) +2 offline tests
+    (`test_registers_gn_role`, `test_stale_clear_applies_to_gn_role`) in `tests/test_network_pan.py`.
+    (3) `tests/test_network_pan_hw.py` parametrizes its **read-only** preflight over `nap`/`gn` and asserts
+    `pan_role_uuid("gn")`→`0x1117` live (the mutating GN Connect/Register proof stays in the probe — pytest
+    hw tests remain read-only by design, per the file's contract).
+  - **Acceptance (operator-pending):** `ROLE=gn PEER=ssh:<pi> bash scripts/pan_bench_probe.sh connect hci2
+    hci0 60` → GN `connect` returns `Connected – interface bnepX`; `classic-pan status <peer>` (no `--role`
+    flag — status reports the live `Network1` snapshot) → `{"connected": true, "interface": "bnepX",
+    "uuid": "…1117…"}` with the `netdev` snapshot showing `master=<GN bridge>`; clean `disconnect`.
+    Root-free where provisioning allows (same `pan_privilege_model.md` model as NAP/PANU).
+  - **Second host mandatory** (same as N-A: one `bluetoothd` can't bond two of its own controllers,
+    D-net-1); use the Pi (`PEER=ssh:<pi>`) or a bonded phone.
+  - **Live-run finding (2026-10-26) — FIXED: probe now pairs on the CONNECT adapter.** GN register was
+    proven live on the peer (Pi `NetworkServer1.Register("gn", pan1)` succeeded), but the bench-side
+    connect stayed INCOMPLETE. Root cause was **not** GN: the `connect` scenario's pair/trust/bond-gate
+    ran plain `bluetoothctl` with no controller selected, so on this 5-radio bench they acted on the
+    *default* controller while `classic-pan connect` ran on `--adapter hci2`. Bonds are per-adapter
+    (`/org/bluez/hciX/dev_*`), so the Pi bonded to the ISCAN default radio while hci2 stayed unbonded —
+    the gate printed `Paired: yes` yet the hci2 connect produced no `bnepX` (`connected=False`). Fix:
+    `btctl_on`/`btctl_scan`/`pair_trust_on` pin discover + pair/trust + gate to `$BLEEP_MAC` (the connect
+    adapter); gate log now reads `Paired: yes (on $BLEEP_ADP)`. Back-compatible (empty BD-addr → default;
+    single-adapter hosts unaffected); applies to NAP too. Re-run the acceptance line so the bond lands on
+    hci2.
+  - **Live-run finding (2026-10-26, after the fix) — FIXED: discovery window + diagnostics.** With the
+    gate now honest it reported `Paired: no` on hci2 because bluetoothctl said the peer was `not
+    available` — hci2 had no device object: the 5 s adapter-scoped scan closed before a classic BR/EDR
+    inquiry (~10.24 s) could surface a BR/EDR-only PAN host. `btctl_scan` now scans 12 s and dumps
+    `devices` to `bleep_scan.txt`; the gate + VERDICT hint split **"never discovered on the connect
+    adapter"** (→ discoverability / one-time persistent bond) from **"discovered but bond dropped"** (→
+    CSR bond-drop). Verified offline across not-discovered/bond-drop/pass. **Surest path to a GN PASS:
+    one-time persistent bond hci2↔Pi, then re-run** (with the peer's `serve` discoverable).
+  - **Live-run finding (2026-10-26, after the pre-bond) — FIXED: stale SDP on the connect adapter.**
+    With hci2 bonded the gate passed but `Network1.Connect("gn")` → `NotSupported`. The persistent
+    pre-bond was made while the Pi was only discoverable (GN server not yet up), so hci2 cached an SDP
+    record with audio UUIDs only and no `0x1117`; BlueZ bails at `btd_device_get_service(uuid)==NULL`
+    (`profiles/network/connection.c`), and `pair_trust_on` skips re-pairing a bonded peer so it was
+    never refreshed. New `ensure_role_sdp` (runs before the connect) forces a **non-destructive** SDP
+    re-browse via a fresh `Device1.Connect` (`src/device.c` `device_connect_profiles`→`resolve_services`
+    when cached services carry no auto-connect profile and `!svc_refreshed`; + post-connect passive
+    browse `device.c:2487`, `RefreshDiscovery` on) → repopulates `0x1117` without dropping the bond.
+    VERDICT NotSupported hint now cites `bleep_sdp.txt`. Proven offline (skip/refresh/absent). **Re-run
+    the acceptance line — the probe now self-heals the stale record; GN connect should reach PASS.**
+- [x] **Live-run hardening from the A–G bench validation (2026-10-25).** Fixes surfaced by driving the
+  shipped verbs live:
+  - **`raw-bnep` fix:** `BnepConnection.connect` passed `adapter=` to `l2cap_open()` (no such param —
+    it binds a source BD-address via `src=`), so every live `classic-pan raw-bnep` errored. `connect(src=)`
+    now takes a BD-address; the handler resolves `hciX` via `resolve_adapter_address()` (rfcomm/sdp
+    pattern). Tests updated to the real signature.
+  - **G1 — idempotent `classic-pan connect` (D-net-6):** a repeat connect to an already-connected peer
+    returned `org.bluez.Error.Failed: Operation already in progress`. `connect()` now returns the live
+    `bnepX` when a session already exists for the role (UUID match) and resolves that transient error
+    after a lost race. +6 tests (`TestConnectIdempotent`).
+  - **G4/G5 — root-free, configurable harness (`pan_bench_probe.sh`):** `NO_SUDO=1` default (verify
+    provisioning, `bluetoothctl` power, optional `btmon`, no client-side bridge, remove only self-created
+    bridges, auto-disconnect opened session); ssh target purely `PEER=`/`SSH_OPTS=`-driven and
+    multiplexed over one `ControlMaster` (authenticate once) with classified preflight. `NO_SUDO=0` =
+    legacy sudo path. Documented in `pan_privilege_model.md` §7.1/§7.2.
+  - **G6:** corrected `pan_peer.py` docstring (`--role nap`, `server-reg`, `--role` semantics).
+  - **Orchestrate per-adapter bridge (D-net-7):** `orchestrate pan` shared one `--bridge` across adapters
+    → 2nd NAP `Register` = `org.bluez.Error.AlreadyExists`. `pan_bridge_for()`/`pan_worker_factory()` now
+    give each adapter its own `panX` bridge (base `pan0` → `pan0`,`pan1`,…; `IFNAMSIZ`-capped) and the
+    run logs the adapter→bridge map + create hint. +3 tests.
+  - **Best-effort stale-register clear on `AlreadyExists` (D-net-7 follow-up — DONE):** BlueZ keys a PAN
+    registration by `(adapter, role UUID)` — one `network_server` slot per role, shared across all D-Bus
+    clients (`server.c` `find_server_by_uuid`), with a disconnect watch on the registrant, so a *dead* prior
+    process's slot is auto-dropped. A slot still held (an in-process `NetworkServer` leak — they share
+    dbus-python's one cached system-bus connection — or another live process) makes a fresh `Register` fail
+    `AlreadyExists`. `register_server`/`register_servers` now route through `_register_clearing_stale()`: on
+    `AlreadyExists` → best-effort `Unregister(role)` + retry once. `unregister_server` is **unowned**
+    (server.c:571-596) so the clear frees the slot regardless of registrant and the retry normally succeeds;
+    the retry re-raises with an actionable hint only if the clear is refused or a re-registration race is
+    lost. +4 tests (`TestRegisterStaleClear`).
+    - **LIVE-CONFIRMED (operator, 2026-10-26):** two back-to-back `classic-pan server-reg --role nap
+      --bridge pan0 --adapter hci2` processes. The 2nd logged `Register(role=nap, bridge=pan0) returned
+      AlreadyExists; clearing the existing registration of this role and retrying once`, then
+      `Server registered` — the self-heal worked end-to-end, no error surfaced, and both processes
+      unregistered cleanly on Ctrl-C. This confirmed the BlueZ model against source
+      (`profiles/network/server.c`): `Register`/`Unregister` key the per-role slot by adapter+role and
+      `unregister_server` is **unowned** (server.c:571-596), so the cross-process `Unregister` succeeded and
+      the retry registered rather than hitting the fallback hint. (The initial code+changelog wording
+      described a narrower same-owner model and was corrected to match the source + live evidence in the
+      follow-up commit.) The code was correct throughout — it always attempts the clear + one retry and only
+      emits the hint if that retry *also* fails (clear refused, or a re-registration race lost).
+  - Full suite: 4988 passed, 42 skipped, 0 failures (re-confirmed single-process 2026-10-26).
+- **Git/ROE:** commit to `main`, no new branch, no Claude attribution, operator pushes; §3 bench runs
+  mutate host networking only **manually** (nothing auto-mutates pre-N-F); `--authorized`/root gating on
+  all transmit/host-mutation paths.
 
 ---
 
@@ -3464,18 +7664,18 @@ respect dev/test/prod separation; never mutates host networking without the flag
 > ("Multi-Target Enumeration Hardening" + "… Round 2").
 
 **Context**: A multi-target enumeration campaign (`python3 -m bleep …` only; no `bleep-mcp`,
-no DB-derived findings) against the `winbt-honeypot` (`98:3B:8F:EF:FE:EC` + LE RPA
-`47:23:78:E6:8A:16`), BLECTF (`CC:50:E3:B6:BC:A6`), and a Philips Hue bulb
-(`F0:98:7D:0A:05:07`) surfaced 17 gaps. Each proposed fix was reviewed for detrimental
-side-effects and **cross-validated against BlueZ source** (`workDir/bluez/`, v5.83; target
+no DB-derived findings) against the `winbt-honeypot` (`AA:BB:CC:DE:00:1A` + LE RPA
+`AA:BB:CC:DE:00:15`), BLECTF (`AA:BB:CC:DE:00:20`), and a Philips Hue bulb
+(`AA:BB:CC:DE:00:22`) surfaced 17 gaps. Each proposed fix was reviewed for detrimental
+side-effects and **cross-validated against BlueZ source** (`bluez/`, v5.83; target
 runs 5.79 — relevant paths identical). This validation **corrected 6 of the original
 assumptions** before any code change. This section is the authoritative, follow-along
 record. Severity: **P1** broken feature · **P2** wrong/misleading result · **P3** polish.
 
 **Governing rules for this work**: reuse existing structures over new subsystems; each
 issue is an isolated, independently-revertable commit; no destructive changes; full
-`pytest` + per-issue live-device verification per change; reference `workDir/bluez/`,
-`workDir/BlueZScripts/`, `workDir/BlueZDocs/` for protocol ground-truth.
+`pytest` + per-issue live-device verification per change; reference `bluez/`,
+`BlueZScripts/`, `BlueZDocs/` for protocol ground-truth.
 
 ### BlueZ cross-validation — corrected assumptions (read before implementing)
 
@@ -3559,14 +7759,14 @@ issue is an isolated, independently-revertable commit; no destructive changes; f
   - **File/edit:** `core/errors.py:map_dbus_error`, `org.bluez.Error.Failed` branch. Added a
     substring test mapping the **transient** connection-family strings
     (`connection-canceled`, `connection-timeout`, `connection-busy`, `connection-abort`,
-    `connection-unknown` — canonical strings verified against `workDir/bluez/src/error.h`
+    `connection-unknown` — canonical strings verified against `bluez/src/error.h`
     `ERR_{BREDR,LE}_CONN_*`) to `ConnectionError`. **Permanent** variants
     (`not-supported`, `key-missing`, `bad-socket`, `adapter-not-powered`, `invalid-arguments`)
     intentionally fall through to the base `BLEEPError` (fail fast — no wasted retries).
     `connection-refused` remains `ConnectionRefusedError` (unchanged). No `connect.py` control-flow change.
   - **Unit verify:** `tests/test_core_errors_transparency.py` — 10 transient params → `ConnectionError`,
     5 permanent params → base `BLEEPError`. All pass.
-  - **Live verify:** `explore 98:3B:8F:EF:FE:EC --conn-mode naggy --retries 4` — debug log now shows
+  - **Live verify:** `explore AA:BB:CC:DE:00:1A --conn-mode naggy --retries 4` — debug log now shows
     `le-connection-abort-by-local` on inner attempt 1/2, recovers on 2/2, enumerates 7 svc / 44 chr,
     **exit 0** (previously escaped the retry loop → exit 1). Passive path still bounded (max_attempts=1,
     no infinite loop) since ConnectionError increments `attempt` and respects the cap.
@@ -3594,7 +7794,7 @@ issue is an isolated, independently-revertable commit; no destructive changes; f
 
 A full functional re-test of the Round-1 fixes against all in-range targets surfaced five
 follow-ups (N5 excluded — a known BLECTF advertising artifact per user). Each was
-cross-validated against `workDir/bluez/`, `workDir/BlueZDocs/`, `workDir/BlueZScripts/`.
+cross-validated against `bluez/`, `BlueZDocs/`, `BlueZScripts/`.
 
 - [x] **N1/#7 (P1)** RFCOMM `ENOMEM` (`[Errno 12]`) on every channel during `classic-connect`.
   - **Root cause:** rapid successive `sock.connect()` opens exhaust host/controller memory.
@@ -3630,7 +7830,7 @@ cross-validated against `workDir/bluez/`, `workDir/BlueZDocs/`, `workDir/BlueZSc
 ### Gate 3 reproduction evidence (captured 2026-07-10, live devices — awaiting sign-off for Gate 4)
 
 **#9 — ROOT CAUSE CONFIRMED (was "reproduce first").** Repro:
-`python3 -m bleep explore 98:3B:8F:EF:FE:EC --conn-mode naggy --retries 4` → exits `1`
+`python3 -m bleep explore AA:BB:CC:DE:00:1A --conn-mode naggy --retries 4` → exits `1`
 immediately after the inner `device.connect(retry=2)` attempts, with **no** outer
 "Attempt X/max failed, retrying" line. Debug (`/tmp/bti__logging__debug.txt`) shows inner
 "Connect attempt 1/2" + "2/2", both `org.bluez.Error.Failed: br-connection-canceled`.
@@ -3651,13 +7851,13 @@ loop entirely and reaches the CLI. Naggy's persistent retries never engage.
 
 **#2 — correlator confirmed present but heuristic-only (design validated).** Live `Device1`
 props (read-only) for the two identities of the honeypot:
-- Public `98:3B:8F:EF:FE:EC`: `Name=DESKTOP-1APRSIB`, `Icon=computer`, `Class=3031308`,
+- Public `AA:BB:CC:DE:00:1A`: `Name=DESKTOP-EXAMPLE`, `Icon=computer`, `Class=3031308`,
   `Modalias=bluetooth:v0006p0001d0A00`, `AddressType=public`.
-- LE RPA `47:23:78:E6:8A:16`: `Name=DESKTOP-1APRSIB`, `Icon=computer`, `Class=3031308`,
+- LE RPA `AA:BB:CC:DE:00:15`: `Name=DESKTOP-EXAMPLE`, `Icon=computer`, `Class=3031308`,
   **no Modalias**, `AddressType=public` (BlueZ mislabels the RPA — see F7).
 - Findings: (a) `Name`/`Icon`/`Class` match → a correlator exists; (b) `Modalias` is present
   **only** on the public address → confirms it is unreliable for cross-address correlation;
-  (c) `DESKTOP-1APRSIB` is a **default Windows hostname** → Name/Icon/Class are heuristic and
+  (c) `DESKTOP-EXAMPLE` is a **default Windows hostname** → Name/Icon/Class are heuristic and
   would **false-merge** two distinct default-named Windows hosts. **Conclusion: keep #2
   strictly opt-in (`--correlate`, default off), presented as a derived hint, never auto-merge.**
 
@@ -3679,9 +7879,9 @@ Each Gate requires sign-off before the next.
 
 ---
 
-## Target `98:3B:8F:EF:FE:EC` Re-Enumeration Audit (2026-07-10) — Findings & Decisions
+## Target `AA:BB:CC:DE:00:1A` Re-Enumeration Audit (2026-07-10) — Findings & Decisions
 
-**Context**: Re-enumeration of the `winbt-honeypot` (`DESKTOP-1APRSIB`) with the
+**Context**: Re-enumeration of the `winbt-honeypot` (`DESKTOP-EXAMPLE`) with the
 post-2026-07-09 tooling. Prior fixes verified working live. New findings scrutinised
 against **today's** data only (older artifacts excluded per reviewer instruction).
 This entry records decisions; implementation of accepted items is tracked by their
@@ -3703,7 +7903,7 @@ checkboxes.
 
 **Rationale**: Without the peer's IRK (exchanged only during bonding), two RPAs
 cannot be soundly linked to one identity. Heuristic merging (e.g. by name +
-manufacturer-data) is unsafe — `DESKTOP-1APRSIB` is a *default Windows hostname*, so
+manufacturer-data) is unsafe — `DESKTOP-EXAMPLE` is a *default Windows hostname*, so
 two distinct laptops would be wrongly fused. A true RPA hash collision is
 astronomically rare; the practical hazard is heuristic false-merge. Therefore the
 near-term response is **strictly non-merging**.
@@ -3761,8 +7961,14 @@ the stable public BD_ADDR):
       table; genuine changes are versioned by `ts`.
 
 **Future Work (non-destructive, DEFERRED):**
-- [ ] `db timeline`-style SDP change view so the retained per-`ts` snapshot history is
-      directly examinable from the CLI (currently via `db export`).
+- [x] `db timeline`-style SDP change view so the retained per-`ts` snapshot history is
+      directly examinable from the CLI — **DONE** (core view existed via `db timeline <mac> --sdp`;
+      completed 2026-10-15). `timeline_sdp` now tags each line with the snapshot `source`
+      provenance (`src=…`); `--format json` emits a structured per-service diff
+      (`sdp_timeline_diff`: initial fields + `{field:{from,to}}` changes) instead of the raw
+      snapshot list; and `db timeline --sdp` **without a MAC** lists devices that have ≥1 SDP
+      change (new `observations.get_sdp_timeline_devices`, most-changed first). Tests:
+      `test_db_sdp_timeline.py` (source display, structured diff, no-MAC overview + render).
 
 ### Accepted Plan of Work (2026-07-10) — implementation status
 
@@ -3794,9 +8000,9 @@ now renders `AG Hands-Free`/`Hands-Free` (was bare `0x111F`/`0x111E`) [F3];
 and `db list --limit N` emits the truncation notice [F1].
 
 **Context**: A read-only examination of the documented `winbt-honeypot` test target
-(`DESKTOP-1APRSIB`, dual-mode BR/EDR + LE) surfaced a set of defects and display
+(`DESKTOP-EXAMPLE`, dual-mode BR/EDR + LE) surfaced a set of defects and display
 gaps across the Classic, LE, and observation-DB paths. Each finding was verified
-against source, the test-suite, and BlueZ reference docs (`workDir/bluez/`) before
+against source, the test-suite, and BlueZ reference docs (`bluez/`) before
 acceptance. Items are grouped by severity tier (T1 = real deterministic defects,
 T2 = presentation/robustness, T3 = verified by-design — no code change).
 
@@ -3870,7 +8076,7 @@ accepting LE connections (environmental, same contention as T3-1), not a code is
 - **Root cause**: dispatch reads only `args.target` (`bleep/cli/dispatch.py:20`), so
   `-d/--device` is dead; and the native scan explicitly ignores device filtering
   (`bleep/ble_ops/le/scan.py:59-61`). BlueZ `SetDiscoveryFilter` has **no address
-  key** (`workDir/bluez/doc/org.bluez.Adapter.rst:70-130`) and mandates client-side
+  key** (`bluez/doc/org.bluez.Adapter.rst:70-130`) and mandates client-side
   self-filtering (lines 163-164), so filtering must be applied to results.
 - **Design (accepted)**: `-d <MAC>` filters **display + return** by default while the
   DB still records all discovered devices (no information discarded). A new opt-in
@@ -3895,7 +8101,7 @@ accepting LE connections (environmental, same contention as T3-1), not a code is
 
 - **Root cause**: `bleep/modes/classic_enum.py:233` prints SDP
   `BluetoothProfileDescriptorList` versions (`SDP_ATTR_PFILE_DESC_LIST=0x0009`,
-  `workDir/bluez/lib/sdp.h:249`) as "~Bluetooth X.Y", conflating a *profile* version
+  `bluez/lib/sdp.h:249`) as "~Bluetooth X.Y", conflating a *profile* version
   with the *core-spec* version (authoritative source is HCI Read Remote Version, the
   "authoritative" block at `classic_enum.py:249`).
 - [x] Reword the label to "~profile vX.Y" (both the per-record and authoritative
@@ -3908,7 +8114,7 @@ accepting LE connections (environmental, same contention as T3-1), not a code is
   (`_services.py:297`); the honeypot rotates handles between queries, so
   `ON CONFLICT(mac, service_record_handle)` never fires and `db show` dumps every
   historical snapshot (`_devices.py:305`, `ORDER BY ts DESC`). Handle is a per-record
-  identifier expected to be stable (`workDir/bluez/lib/sdp.h:240`); rotation is
+  identifier expected to be stable (`bluez/lib/sdp.h:240`); rotation is
   adversarial. Write path is an intentional snapshot store — leave untouched.
 - [x] Display-only: in `db show`, present the most-recent snapshot set (dedup by
       `(uuid, channel)` keeping first seen under `ORDER BY ts DESC`). JSON/export paths
@@ -3917,7 +8123,7 @@ accepting LE connections (environmental, same contention as T3-1), not a code is
 ### T3 — Verified by-design (no code change; documented for auditability)
 
 - **T3-1 `br-connection-busy`**: a genuine BlueZ state
-  (`workDir/bluez/src/error.h:33`, `ERR_BREDR_CONN_BUSY`), handled non-fatally by
+  (`bluez/src/error.h:33`, `ERR_BREDR_CONN_BUSY`), handled non-fatally by
   design (`classic_enum.py:304-310`); triggered environmentally by a paired device's
   auto-connect racing the explicit connect. **No change.**
 - **T3-2 pairing-state drift** (`Paired: False → True`): by-design auto-pair inside
@@ -3941,12 +8147,12 @@ accepting LE connections (environmental, same contention as T3-1), not a code is
 | `bleep/dbuslayer/media_stream.py`, `bleep/bt_ref/constants.py`, `bleep/cli.py` | MediaTransport discovery & media-enum enrichment | _2026-03-21_ |
 | `bleep/ble_ops/audio/audio_system.py`, `bleep/cli.py` | System-tool audio play/record (`--system` flag) | _2026-03-21_ |
 | `bleep/modes/exploration.py`, `bleep/core/observations.py`, `bleep/cli.py`, `bleep/ble_ops/classic/connect.py` | Data fidelity remediation (schema v10) | _2026-03-25_ |
-| `workDir/BigMoves/README.v2.8.0` | BLEEP v2.8.0 full augmentation plan (pre-work, main work, bonus, final) | _2026-03-25_ |
+| project-level v2.8.0 augmentation plan | BLEEP v2.8.0 full augmentation plan (pre-work, main work, bonus, final) | _2026-03-25_ |
 | `bleep/modes/__init__.py`, `bleep/modes/debug_classic_obex.py` | Debug Mode lazy imports, MAP pagination & folder-context UX | _2026-03-30_ |
 | `bleep/docs/map_bmessage_format.md` | MAP bMessage format reference & test corpus (10 validated files) | _2026-03-30_ |
 | `bleep/ble_ops/classic/map.py`, `bleep/modes/debug_classic_obex.py` | MAP bulk download-all / push-all commands + operations-layer API | _2026-03-30_ |
-| `workDir/Pairing/README.pairing-expansion` | Pairing CLI expansion + pre-pair check + shared helpers refactor | _2026-03-31_ |
-| `workDir/bluez/doc/`, `workDir/BlueZDocs/`, `workDir/bluez-tools/`, `workDir/BlueZScripts/` | V2.8.1 BlueZ D-Bus interface gap analysis | _2026-04-02_ |
+| project-level pairing-expansion plan | Pairing CLI expansion + pre-pair check + shared helpers refactor | _2026-03-31_ |
+| `bluez/doc/`, `BlueZDocs/`, `bluez-tools/`, `BlueZScripts/` | V2.8.1 BlueZ D-Bus interface gap analysis | _2026-04-02_ |
 | `bleep/cli.py`, `bleep/ble_ops/classic/map.py` | MAP CLI folder enumeration fix + future auto-resolve | _2026-04-15_ |
 | `bleep/dbuslayer/media_stream.py`, `bleep/dbuslayer/media.py`, `bleep/core/preflight.py` | MediaEndpoint1 contention pre-flight (complete) | _2026-04-17_ |
 | `bleep/pairing/__init__.py`, `bleep/ble_ops/audio/audio_tools.py`, `bleep/modes/amusica.py`, `bleep/modes/pair.py`, `bleep/modes/classic_connect.py`, `bleep/cli.py` | Audio profile activation, recording reliability & profile identity fixes (complete) | _2026-04-21_ |
@@ -3957,18 +8163,18 @@ accepting LE connections (environmental, same contention as T3-1), not a code is
 | Comprehensive codebase audit (176 .py files, 61 .md docs, PRDs, field notes, BlueZDocs) | BLEEP v3.0 Expansion Plan — API-ready architecture, DB persistence gaps, CLI dispatch, BlueZ completion | _2026-05-18_ |
 | `bleep/analysis/aoi_analyser.py`, `bleep/core/observations/_devices.py`, `bleep/core/observations/_services.py`, `bleep/core/observations/_aoi.py`, `bleep/modes/db.py`, `bleep/modes/aoi.py`, `bleep/modes/survey.py` | Data Pipeline Audit — AoI report key mismatch, scoring bug, DB→analyser shape bugs, `db show` truncation, SDP MAP columns, export gaps | _2026-05-24_ |
 | `bleep/ble_ops/classic/version.py`, `bleep/ble_ops/le/scan.py`, `bleep/analysis/aoi_analyser.py`, `bleep/analysis/sdp_analyzer.py`, `bleep/core/observations/_connection.py`, `bleep/modes/classic_enum.py`, `bleep/dbuslayer/device_classic.py` | Remote Bluetooth Version Detection — HCI remote version query, DB schema v14+v15, AoI security flagging, SDP cross-validation, DIS extraction, LE features inference, reference data integration | _2026-05-26_ |
-| `workDir/BLEEP_3-0_verify_script.sh` | Augmented Verification Script — 23 sections / 100 checks covering risk ranking, scoring, report generation, AoI pipeline, survey structure, SDP, live DB analysis, E2E survey→report, E2E DB reporting | _2026-06-03_ |
+| project-level verification script | Augmented Verification Script — 23 sections / 100 checks covering risk ranking, scoring, report generation, AoI pipeline, survey structure, SDP, live DB analysis, E2E survey→report, E2E DB reporting | _2026-06-03_ |
 | `bleep/cli/parsers/*.py`, `bleep/cli/dispatch.py`, `bleep/modes/aoi.py`, `bleep/modes/db.py`, `bleep/modes/agent.py` | CLI Help Menu Audit — 8 help text fixes, 2 new features exposed (`db maintain`, schema in `--version`), error message improvements, `aoi db` dispatch bridging | _2026-06-03_ |
 | `bleep/docs/aoi_security_algorithms.md`, `bleep/docs/observation_db_schema.md`, `bleep/docs/observation_db.md`, `bleep/docs/api_specification.md`, `bleep/docs/device_type_classification.md` | Internal Documentation Audit — risk ranking/security score algorithm docs, schema v13–v15 migration docs, schema version reference corrections | _2026-06-03_ |
 | `bleep/ble_ops/classic/sdp.py`, `bleep/modes/classic_enum.py`, `bleep/modes/debug_classic.py`, `bleep/ble_ops/common/conversion.py` | BR/EDR SDP Enumeration Gap Remediation — missing services/channels, empty-record artifact, PSM/protocol-descriptor surfacing, UUID name resolution, BlueZ-vs-SDP reconciliation, CoD length check | _2026-07-09_ |
-| `bleep/modes/classic_rfcomm.py`, `bleep/modes/db.py`, `bleep/modes/connect.py`, `bleep/modes/classic_enum.py`, `bleep/ble_ops/le/scan.py`, `bleep/cli/dispatch.py`, `bleep/cli/parsers/scan.py`, `bleep/docs/api_specification.md` | Target `98:3B:8F:EF:FE:EC` Dual-Mode Audit Remediation — `classic-rfcomm --probe` crash, `db show` UUID-name/SDP-key display, `connect` GATT render, LE enumerate tuple-arity doc, `scan` client-side filtering (`--record-target-only`), profile-version relabel | _2026-07-09_ |
+| `bleep/modes/classic_rfcomm.py`, `bleep/modes/db.py`, `bleep/modes/connect.py`, `bleep/modes/classic_enum.py`, `bleep/ble_ops/le/scan.py`, `bleep/cli/dispatch.py`, `bleep/cli/parsers/scan.py`, `bleep/docs/api_specification.md` | Target `AA:BB:CC:DE:00:1A` Dual-Mode Audit Remediation — `classic-rfcomm --probe` crash, `db show` UUID-name/SDP-key display, `connect` GATT render, LE enumerate tuple-arity doc, `scan` client-side filtering (`--record-target-only`), profile-version relabel | _2026-07-09_ |
 
 ---
 
 ## BR/EDR SDP Enumeration Gap Remediation (2026-07-09) – CODE COMPLETE (pending live re-run)
 
 **Goal**: Close the gaps found when comparing BLEEP's Classic (BR/EDR) enumeration
-output against raw `sdptool browse` ground truth for target `98:3B:8F:EF:FE:EC`
+output against raw `sdptool browse` ground truth for target `AA:BB:CC:DE:00:1A`
 (winbt-honeypot). BLEEP reported only 8–9 SDP records with RFCOMM channels 1–2,
 whereas the device exposes 16 records with channels 1–5, including honeypot
 services `SPP`(ch4), `OPP`(ch5), `FTP`(ch5), `PBAP`(ch5), `MAP`(ch5) and
@@ -4074,7 +8280,7 @@ text grammar.
       14 skipped (hardware-gated).
 - [x] Fix F verified: `decode_class_of_device(0x2E410C)` no longer warns, decodes
       as Computer.
-- [ ] Live re-run: `python3 -m bleep classic-enum 98:3B:8F:EF:FE:EC` and debug
+- [ ] Live re-run: `python3 -m bleep classic-enum AA:BB:CC:DE:00:1A` and debug
       `csdp` return the 16-record / channels-1–5 ground truth from `sdptool browse`,
       with no blank record, names resolved for `0x110E`/`0x111F`/`0x111E`, PSMs
       shown, and the UUID-vs-SDP note present. (Requires the target device.)
@@ -4154,12 +8360,28 @@ device-type classification.
       final tier (opt-in `allow_observed=True`) returning a
       `"Unknown (seen as: <name>)"` hint instead of `"Unknown"`, without polluting
       authoritative sources.
-- [ ] **DEFERRED (future work):** Feed recurring non-SIG service UUIDs into
-      `device_type_classifier.py` as supplementary evidence (mirroring the existing
-      `_BEACON_SERVICE_DATA_UUIDS` and `a82efa21…` → Microsoft Nearby Sharing
-      pattern). Detailed plan drafted 2026-07-24 (pending acceptance).
-- [ ] Optionally seed the catalogue from curated community lists; keep SIG vs
-      custom vs observed tiers clearly separated for provenance.
+- [x] **DONE 2026-10-27 (Item E classifier feed):** Feed recurring non-SIG service
+      UUIDs into `device_type_classifier.py` as supplementary evidence (mirroring the
+      existing `_BEACON_SERVICE_DATA_UUIDS` / `_VENDOR_UART_UUIDS` / `a82efa21…` →
+      Microsoft Nearby Sharing pattern). Implemented as `_COMMUNITY_LE_SERVICE_UUIDS`,
+      derived **from the single catalogue** (`bt_ref.community_uuids.load_community_uuids`)
+      so the classifier feed and the UUID-name resolver cannot drift — adding a community
+      UUID in one place teaches both. `LEServiceDataCollector.collect()` emits STRONG
+      `LE_ADVERTISING_DATA` on an advertised/resolved match (these are vendor **LE-only**
+      GATT services — Nordic UART/DFU, Apple ANCS/AMS — that never appear on Classic), so a
+      scan-only device exposing ANCS/AMS/NUS/DFU classifies as LE without a GATT connection.
+      Curated+authoritative ⇒ STRONG and not promotion-gated (unlike the observed feed);
+      provenance-tagged (`evidence_source="community_catalogue"`). NUS (also in the vendor-UART
+      set) is skipped by the community loop to avoid a duplicate evidence item. Tests:
+      `tests/test_classifier_community_feed.py` (+9). See **VV&A plan (2026-10-27)** below.
+- [x] **DONE 2026-10-27** Seed the catalogue from curated community lists; keep SIG vs
+      custom vs observed tiers clearly separated for provenance. Implemented as
+      `bt_ref/community_uuids.py` (`COMMUNITY_UUID_NAMES` + `load_community_uuids`):
+      curated, publicly-documented vendor UUIDs (Nordic UART/DFU, Apple ANCS/AMS) with
+      per-entry provenance, merged into `constants.UUID_NAMES` with `setdefault` so
+      inline-curated and operator-promoted entries always win. SIG (`uuids.py`) and
+      observed (DB) tiers untouched. Tests in
+      `tests/test_uuid_translation.py::TestCommunityUuidSeed`.
 
 ---
 
@@ -4248,7 +8470,7 @@ only CONCLUSIVE/STRONG; WEAK contributes to confidence only).
       only the universal range is labelled without service-class context; profile-specific
       labels deferred. `sdp.py` `_parse_xml_record` gains a lossless `attribute_labels`
       annotation (labels seen attribute IDs; never drops/overwrites parsed fields or raw).
-      Wired into `refresh-refs`. Fixtures: `workDir/BlueZScripts/service-*.xml`.
+      Wired into `refresh-refs`. Fixtures: `BlueZScripts/service-*.xml`.
 - [x] **Item 3 — `core/core_version.yaml` emission into `uuids.py`.** Add a dedicated
       `core_version` branch in `_gen_dict_block` (same pattern as `appearance_values`/
       `coding_formats`/`psms`) emitting **2-digit** keys (`"0x0c"`) to match
@@ -4276,7 +8498,7 @@ only CONCLUSIVE/STRONG; WEAK contributes to confidence only).
 - [x] 10 `test_remote_version.py` assertions updated to authoritative SIG spec
       strings (deliberate, documented display change; see changelog).
 - [x] Self-contained: `bt_ref/bluez_cache/sdp.h` committed; tests use inline XML,
-      no `workDir/` runtime dependency.
+      no project-level dev-directory runtime dependency.
 - [x] Docs updated: `docs/uuid_translation.md`, `docs/observation_db.md`,
       `docs/changelog.md`.
 
@@ -4364,7 +8586,7 @@ fallback and non-destructive-on-failure; classifier verdict functions are not ed
 
 ### Deferred successors — COMPLETE (2026-07-24)
 Both future-work successors of the profile-SDP work are now implemented (user
-acceptance 2026-07-24; verified against BlueZ `workDir/bluez/lib/sdp.h`/`sdp.c`).
+acceptance 2026-07-24; verified against BlueZ `bluez/lib/sdp.h`/`sdp.c`).
 Additive/lossless, default-preserving. Full suite **1556 passed / 27 skipped** (+12).
 - [x] **Item 2 — unmapped WAP profile.** `interoperability_requirements` →
       `{0x1113, 0x1114}` (WAP/WAP_CLIENT) in `_PROFILE_SERVICE_CLASSES`; regenerated.
@@ -4388,7 +8610,7 @@ Additive/lossless, default-preserving. Full suite **1556 passed / 27 skipped** (
 
 ### Real-device validation + F-1/F-2 fixes — COMPLETE (2026-07-25)
 Exhaustive on-hardware validation of the deployment work (adapter ready, BlueZ
-5.79; PLT V8200 headset `F4:B6:88:0B:90:22`, Light Orb, live BLE/Classic scan).
+5.79; PLT V8200 headset `AA:BB:CC:DD:EE:F3`, Light Orb, live BLE/Classic scan).
 Confirmed on real devices: **B** profile-scoped labels (DID `0x0200–0x0205`),
 **A1** Eddystone→STRONG-LE, **A2** promotion gate (off/on/on/off), **C** seed
 (+3), **D** `db timeline --sdp` (9 snapshots). Full suite **1560 passed / 27
@@ -4498,10 +8720,10 @@ with the current BLEEP 3.0.0 codebase state.
 
 ## Augmented Verification Script — BLEEP 3.0.0 (2026-06-03) — COMPLETE
 
-Augmented `workDir/BLEEP_3-0_verify_script.sh` from 12 sections / ~30 checks to
+Augmented the project-level verification script from 12 sections / ~30 checks to
 23 sections / 100 checks for comprehensive BLEEP 3.0.0 verification.
 
-**File**: `workDir/BLEEP_3-0_verify_script.sh`
+**File**: the project-level verification script
 
 ### Part 1 — Fix Stale Assertions — COMPLETE
 
@@ -4758,8 +8980,8 @@ Phase 4c A+B+D + Phase 4d Flags-OR overlay ran on two controllers.
 - Collector census: 9 unique LE, RSSI on all, JSON `seen_by=["hci0"]`
 - Enumerator radio: DB `enumerated_by=hci1` for all 9 drained MACs (hci0
   collected, hci1 connected)
-- GATT ok: `EC:04:28:42:18:4E`, `F0:98:7D:0A:05:07`, `3C:0F:02:E4:F5:F9`,
-  `CC:50:E3:B6:BC:A6`, `10:20:BA:46:1A:0D`, `23:35:10:A7:40:2C`
+- GATT ok: `AA:BB:CC:DE:00:21`, `AA:BB:CC:DE:00:22`, `AA:BB:CC:DE:00:12`,
+  `AA:BB:CC:DE:00:20`, `AA:BB:CC:DE:00:06`, `AA:BB:CC:DE:00:0C`
 - Collectors stayed in discovery (no `Discovering=False` / StopDiscovery loop)
 
 **Failed / not a complete accept**
@@ -4768,15 +8990,15 @@ Phase 4c A+B+D + Phase 4d Flags-OR overlay ran on two controllers.
   **224s / 1 harvest round**. Drain is synchronous and unbounded; new
   advertisers after round 1 were never harvested.
 - **`enumerated=N` is attempts.** Live `enumerated=9` included 3 GATT
-  failures (`C4:AB:D1:DC:9F:A9` Buds, `2D:78:C9:54:45:1D`,
-  `24:AC:B4:14:2E:70`). `done.add` in `drain_enumerator` `finally`.
+  failures (`AA:BB:CC:DE:00:1F` Buds, `AA:BB:CC:DE:00:0F`,
+  `AA:BB:CC:DE:00:0D`). `done.add` in `drain_enumerator` `finally`.
 - **`enumerated_by` on failed GATT.** Same three failures still wrote
   `enumerated_by=hci1` (last-writer, no success gate).
 - **JSON `enumerated_by`.** `/tmp/survey_dual.json` has `seen_by` only;
   radio-of-enum is DB / AoI `Enumerated via:` only.
 - **Path-fidelity CLI example.** `enum-scan AA:BB:CC:DD:EE:FF --adapter
   hci1` is a placeholder; it `not_found`'d after 1 attempt. Use a live MAC
-  from the census (`python3 -m bleep enum-scan 10:20:BA:46:1A:0D --adapter
+  from the census (`python3 -m bleep enum-scan AA:BB:CC:DE:00:06 --adapter
   hci1 --variant passive`) and confirm Device1 under `/org/bluez/hci1/`.
 
 **Do not expand until the 60s live accept:** manufacturer extras on this dual
@@ -4806,14 +9028,14 @@ python3 -m bleep survey --collector hci0:le --listen-monitor \
     -o /tmp/survey_dual.json
 ```
 
-Observed: overlay 1×7; first worker target `10:20:BA:46:1A:0D` (regular);
+Observed: overlay 1×7; first worker target `AA:BB:CC:DE:00:06` (regular);
 `listen=60s` then unbounded enum tail; 22 LE; `enumerated_ok=6
 attempted=18–20`; `round` stuck at 6 (harvest stopped, expected); process
 **Aborted** at ~502s (`malloc(): unaligned tcache chunk detected`, exit
 134). JSON not written. Immediate:
 
 ```bash
-python3 -m bleep enum-scan CC:50:E3:B6:BC:A6 --adapter hci1 --variant passive
+python3 -m bleep enum-scan AA:BB:CC:DE:00:20 --adapter hci1 --variant passive
 ```
 
 path-logged `hci1` correctly but **skip-connected** a leftover ACL
@@ -4849,10 +9071,10 @@ site is not proof of the corrupting agent.
 Run metrics: 8 devices; rounds at listen 10/24/34/52/60s (nominal flat 10s);
 a **21s hole with no `--live` output** between listen 60s and enum 81s,
 coinciding exactly with the worker's 25s `ConnectDevice` on
-`10:20:BA:46:1A:0D`; `enumerated_ok=2 attempted=4`. **Both successes were
+`AA:BB:CC:DE:00:06`; `enumerated_ok=2 attempted=4`. **Both successes were
 `already connected` skip-connects** — leftover ACLs inherited from the
 previous crash. **0 of 3 fresh connects succeeded**, and all three
-(`35:54:F8:D0:FF:07`, `10:20:BA:46:1A:0D`, `15:14:15:01:46:E7`) returned
+(`AA:BB:CC:DE:00:10`, `AA:BB:CC:DE:00:06`, `AA:BB:CC:DE:00:0A`) returned
 `NoReply` on `ConnectDevice`. Device count 8 vs 22 at 14:11 is likely
 environmental, so the connect failures are not attributed to code alone.
 
@@ -4873,7 +9095,7 @@ environmental, so the connect failures are not attributed to code alone.
   payload text (`Write 0xC9to handle 58`). The `--live` 1 Hz throttle half
   of that item stands.
 - "Cooldown broken" is **unsupported**. DB shows one stamp per MAC,
-  `enum-scan` stamps correctly (`CC:50:E3:B6:BC:A6` @ `15:13:54Z`), 7 rows
+  `enum-scan` stamps correctly (`AA:BB:CC:DE:00:20` @ `15:13:54Z`), 7 rows
   with `enumerated_at`, 21 legacy rows with `enumerated_by` + NULL stamp
   that correctly do not skip. Residual nit only: `pick_next` treats
   `enum_cooldown=None` as 3600 (`survey_enum.py:161-163`) while
@@ -5031,6 +9253,13 @@ New `survey_enum.enumerate_br_one(sighting, session, args, persist_db, state)`:
 > `discover_services_sdp` / `classic_l2ping` accept and honour an adapter
 > argument; if they do not, add it. Verification: run the BR phase and
 > confirm via `btmon` / round cadence that hci0 discovery is undisturbed.
+> **Update 2026-10-14 (native l2ping):** `classic_l2ping` now **defaults** to a native
+> L2CAP connect-probe (the BlueZ `l2ping` binary stays selectable via `--backend l2ping`)
+> and accepts `src=` (source controller BD_ADDR), source-binding the probe — so adapter
+> pinning for the reachability gate is satisfied (native `src=` / binary `l2ping -i`). The
+> default path is also unprivileged now (no root). `discover_services_sdp_connectionless`
+> threads its `adapter` (and an `l2ping_backend` knob) through to the probe. The
+> adapter-pinning risk now reduces to the SDP leg.
 
 #### B.6 Schema v21 — separate per-transport stamps
 
@@ -5149,11 +9378,11 @@ Artifacts: `/tmp/dual_fh.txt` (320 lines, mtime 23:52:54 — postdates the
 O(census) to 2:
 
 ```
-[survey] ConnectDevice 3C:0F:02:E4:CF:55: org.bluez.Failed:
-[survey] no Device1 for 3C:0F:02:E4:CF:55 on hci1
-[*] connect_and_enumerate::target = 3C:0F:02:E4:CF:55
-[BLEEP] Device object created for 3C:0F:02:E4:CF:55   <- the target
-[BLEEP] Device object created for CC:50:E3:B6:BC:A6   <- leftover ACL, see below
+[survey] ConnectDevice AA:BB:CC:DE:00:11: org.bluez.Failed:
+[survey] no Device1 for AA:BB:CC:DE:00:11 on hci1
+[*] connect_and_enumerate::target = AA:BB:CC:DE:00:11
+[BLEEP] Device object created for AA:BB:CC:DE:00:11   <- the target
+[BLEEP] Device object created for AA:BB:CC:DE:00:20   <- leftover ACL, see below
 ```
 
 `debug.log` holds 102,760 `Device object created` lines cumulatively, but
@@ -5280,7 +9509,7 @@ private bus and still runs it on a shared bus.
 
 Suite after B-1/B-2/Option A: **2232 passed, 27 skipped, 7 failed** (was
 2219/9 before Option A). The two `test_ble_ctf_*` hardware tests now pass —
-clearing the stale `CC:50:E3:B6:BC:A6` ACL unblocked them. Remaining 7 are
+clearing the stale `AA:BB:CC:DE:00:20` ACL unblocked them. Remaining 7 are
 the same pre-existing failures (`test_api_surface` observation symbols, four
 `test_debug_enum_cmds`, two `test_preflight` GStreamer).
 
@@ -5297,9 +9526,9 @@ not simply be deleted — but its outcome is perfectly predictive:
 
 | pre-connect outcome | targets | enumeration result |
 |---|---|---|
-| `NO_ANSWER` (10s timeout) | `21:02:3F:32:25:B8`, `10:04:76:5B:D3:FC`, `3C:1C:BE:E9:43:0A`, `AC:27:6E:B0:4C:29`, `26:E5:33:96:1A:BB` | **5/5 gave up** after 2 attempts |
-| `NO_ANSWER` | `00:8B:42:C4:78:90` | aborted mid-attempt |
-| `org.bluez.Failed` (fast) | `3C:0F:02:E4:CF:55`, `10:20:BA:46:AE:D5`, … | several **succeeded** |
+| `NO_ANSWER` (10s timeout) | `AA:BB:CC:DE:00:0B`, `AA:BB:CC:DE:00:05`, `AA:BB:CC:DE:00:13`, `AA:BB:CC:DE:00:1E`, `AA:BB:CC:DE:00:0E` | **5/5 gave up** after 2 attempts |
+| `NO_ANSWER` | `AA:BB:CC:DE:00:01` | aborted mid-attempt |
+| `org.bluez.Failed` (fast) | `AA:BB:CC:DE:00:11`, `AA:BB:CC:DE:00:07`, … | several **succeeded** |
 
 So `NO_ANSWER` ⇒ skip the controller entirely and mark the target LE-failed;
 a fast `org.bluez.Failed` (BlueZ rejecting `ConnectDevice` for an
@@ -5310,7 +9539,7 @@ classification. Saves 2 redundant attempts × 6 targets on this run's tail.
 #### B.14 Still open after the re-run
 
 - **Leftover ACL — found live, now cleared, root cause still open.**
-  `hcitool -i hci1 con` reported `< LE CC:50:E3:B6:BC:A6 handle 75 state 1 lm
+  `hcitool -i hci1 con` reported `< LE AA:BB:CC:DE:00:20 handle 75 state 1 lm
   CENTRAL`. Not one of the 14 census devices — it survived an *earlier* abort,
   persisted through this whole run, and showed up as a spurious second
   `Device object created` in every enumeration plus `[*] Note: 1 other
@@ -5465,8 +9694,8 @@ starts.
 | collector-only | **off** | **16 devices / 7 rounds — identical** |
 | collector-only + `--listen-monitor` | on | 15 devices / 4 rounds |
 | collector-only + `--listen-monitor` | **off** | 14 devices / 4 rounds (within RF variance) |
-| `enum-scan CC:50:E3:B6:BC:A6` | on | success, full GATT tree |
-| `enum-scan CC:50:E3:B6:BC:A6` | **off** | success, **tree identical** (services, characteristics, descriptors *and* descriptor value reads) |
+| `enum-scan AA:BB:CC:DE:00:20` | on | success, full GATT tree |
+| `enum-scan AA:BB:CC:DE:00:20` | **off** | success, **tree identical** (services, characteristics, descriptors *and* descriptor value reads) |
 
 Collection fidelity is unaffected because the collector harvests by polling
 ``GetManagedObjects``/``update_devices()``, and GATT enumeration is unaffected
@@ -5808,7 +10037,7 @@ deep re-enumeration, enhanced analysis methods, v11 schema, and report generatio
 ## Audio profile activation, recording reliability & profile identity fixes (2026-04-21) – COMPLETE
 
 **Goal**: Close the behavioural gaps catalogued in
-`workDir/Audio/README.audio-troubleshooting-once-more` — divergent
+a project-level audio-troubleshooting note — divergent
 `audio-profiles` output between connect paths, `"Active Profile: off"`
 mis-reporting, `[-] Recording failed` false negatives, HSP capture
 nodes mis-classified as A2DP Source, and inconsistent BlueZ
@@ -5826,7 +10055,7 @@ nodes mis-classified as A2DP Source, and inconsistent BlueZ
 
 Resolution narrative and manual verification recipe are documented in
 the "Resolution Notes (2026-04-21)" section of
-`workDir/Audio/README.audio-troubleshooting-once-more`.
+the project-level audio-troubleshooting note.
 Changelog entry: `bleep/docs/changelog.md` → "Audio profile activation,
 recording reliability & profile identity fixes (2026-04-21)".
 
@@ -6040,7 +10269,7 @@ The MAP specification mandates CRLF (`\r\n`) line endings. Test bMessage files a
 - [x] **D2** `bleep/ble_ops/classic/map.py` — `_normalize_for_push(filepath)` temp-file wrapper integrated into `push_message()`, covering all push paths (single, batch, CLI)
 - [x] **D3** `bleep/modes/debug_classic_obex.py` — `_validate_bmsg_length()` updated to warn about LF-only line endings and inform user about auto-normalization
 - [x] **D4** `bleep/ble_ops/classic/map.py` — `push_all_messages()` dry-run path now reports whether each file will be normalized
-- [x] **D5** `workDir/MAP/map_test_messages/*.bmsg` — All 10 test files converted to CRLF with correct LENGTH values
+- [x] **D5** a project-level MAP test-message corpus (`*.bmsg`) — All 10 test files converted to CRLF with correct LENGTH values
 - [x] **D6** `bleep/docs/map_bmessage_format.md` §5 corrected: CRLF requirement documented, LF references removed, normalization chain documented
 - [x] **D7** `bleep/docs/changelog.md` updated with fix entries
 
@@ -6074,7 +10303,7 @@ Each `push_message()` call creates and tears down a `MapSession` (OBEX session).
 
 ## BLEEP v2.8.0 — Augmentation, Expansion, and Improvement Plan (2026-03-25) – IN PROGRESS
 
-**Goal**: Deliver the v2.8.0 feature set as specified in `workDir/BigMoves/README.v2.8.0`. Work is organised into Pre-Work (v2.7.x finalization), Main Work (ten feature areas), a Bonus objective (audio capture & transcription), and Final Work (documentation, review, changelog).
+**Goal**: Deliver the v2.8.0 feature set as specified in the project-level v2.8.0 augmentation plan. Work is organised into Pre-Work (v2.7.x finalization), Main Work (ten feature areas), a Bonus objective (audio capture & transcription), and Final Work (documentation, review, changelog).
 
 **Version**: `bleep/__init__.py` at `2.8.0` — all Pre-Work, Main Work (M1–M10), Bonus, and Final Work complete.
 
@@ -6105,9 +10334,9 @@ Final Work (F1–F3)
 ```
 
 **Known test devices for acceptance validation** (from README.v2.8.0):
-- `CC:50:E3:B6:BC:A6` — BLE CTF (no pairing, GATT services/characteristics)
-- `D8:3A:DD:0B:69:B9` — Classic BT (requires PIN "12345", SDP enumeration)
-- `53:4A:52:FE:01:38` — Audio device (media playback control, audio streaming)
+- `AA:BB:CC:DE:00:20` — BLE CTF (no pairing, GATT services/characteristics)
+- `AA:BB:CC:DD:EE:FF` — Classic BT (requires PIN "12345", SDP enumeration)
+- `AA:BB:CC:DE:00:16` — Audio device (media playback control, audio streaming)
 
 ---
 
@@ -6282,7 +10511,7 @@ bleep/ble_ops/
 **Migration strategy (completed)**:
 - [x] Moved 32 files into `le/`, `classic/`, `common/`, `audio/` subdirectories
 - [x] `bleep/ble_ops/__init__.py` re-exports core public symbols from new locations
-- [x] Updated ~181 import sites across 62 files (`cli.py`, `modes/*.py`, `dbuslayer/*.py`, `analysis/*.py`, `scripts/*.py`, `tests/*.py`, `workDir/Functions/*.py`) to canonical subpackage paths
+- [x] Updated ~181 import sites across 62 files (`cli.py`, `modes/*.py`, `dbuslayer/*.py`, `analysis/*.py`, `scripts/*.py`, `tests/*.py`, and project-level helper scripts) to canonical subpackage paths
 - [x] Backward-compat stub modules initially created, then **removed** — all imports now use canonical paths
 - [x] Verified with `python3 -c "from bleep.ble_ops import *"` and compile checks
 - [x] No functional changes — pure restructure
@@ -6397,7 +10626,7 @@ bleep/ble_ops/
 - `--adapter` flag on `adapter-config` and `amusica` subcommands, not globally
 - `bleep/core/errors.py`: `map_dbus_error()` — maps D-Bus exceptions to BLEEP exceptions; only handles a subset of BlueZ errors
 - `bleep/core/error_handling.py`: `_DBUS_ERROR_NAME_MAP` / `_DBUS_MESSAGE_MAP` — partial BlueZ error coverage
-- **BlueZ reference**: `workDir/BlueZDocs/errors.txt` defines 34 structured connection errors (17 BR/EDR, 17 LE); `workDir/BlueZDocs/org.bluez.Device.rst` documents `Connect()`, `Pair()`, `Disconnected` signal errors
+- **BlueZ reference**: `BlueZDocs/errors.txt` defines 34 structured connection errors (17 BR/EDR, 17 LE); `BlueZDocs/org.bluez.Device.rst` documents `Connect()`, `Pair()`, `Disconnected` signal errors
 
 **What's genuinely new**:
 - [x] **M4-1: `check_device_state(bus, mac)`** in `bleep/core/preflight.py` — `DeviceState` dataclass + `check_device_state()` function queries LE/Classic `get_device_info()`. Done.
@@ -6407,7 +10636,7 @@ bleep/ble_ops/
 - [x] **M4-5: Broader `--adapter` flag** on CLI subcommands — added to `scan`, `connect`, `gatt-enum`, `enum-scan`, `classic-scan`, `classic-enum`, `classic-ping`, `explore`, `signal`, `agent`. Done.
 - [x] **M4-6: Connection limit awareness** — `get_connected_devices()` on adapter returns list of connected MACs; `ConnectionLimitError` mapped from BlueZ `"concurrent connection limit"`. BlueZ does not expose a max connection count property — documented as platform limitation. Done.
 
-**Augmentations from roadmap review** (source: `workDir/BigMoves/README.bleep-bleep-mcp-augmentation-roadmap.md` items S2, S8, 3.4):
+**Augmentations from roadmap review** (source: the project-level MCP augmentation roadmap, items S2, S8, 3.4):
 
 - [x] **M4-new-a: `skip_pair_fallback` on LE connect** — `skip_pair_fallback: bool = False` parameter added to `connect_and_enumerate__bluetooth__low_energy()`. When `True`, auth exceptions re-raise instead of auto-pairing. Done.
 - [x] **M4-new-b: Comprehensive BlueZ error mapping** — 13 new `RESULT_ERR_*` constants (28–40), 7 new `_DBUS_ERROR_NAME_MAP` entries, 26 new `_DBUS_MESSAGE_MAP` entries (all `br-connection-*` / `le-connection-*`), 8 new exception classes, 10+ new branches in `map_dbus_error()`. Done.
@@ -6728,7 +10957,7 @@ The `bleep/bt_ref/update_ble_uuids.py` script currently fetches 12 YAML tables f
 - [x] Existing D-Bus direct (`--direct`) and endpoint-registration (default) modes maintained as alternatives
 
 ### Verification
-- [x] `audio-play --system <MAC> <file>`: resolves sink, plays via system tool — **live-validated 2026-07-22** against PLT V8200 (`F4:B6:88:0B:90:22`): `[+] Playback complete` via `bluez_output.F4_B6_88_0B_90_22.a2dp-sink`
+- [x] `audio-play --system <MAC> <file>`: resolves sink, plays via system tool — **live-validated 2026-07-22** against PLT V8200 (`AA:BB:CC:DD:EE:F3`): `[+] Playback complete` via `bluez_output.F4_B6_88_0B_90_22.a2dp-sink`
 - [x] `audio-record --system <MAC> <output>`: resolves source, records via system tool — **live-validated 2026-07-22**: produced non-empty 3.82s WAV (host exposed only A2DP-sink + monitor; no HFP mic source, so capture used the sink-monitor fallback)
 - [x] Works when PipeWire/PulseAudio is running without disruption — confirmed (PipeWire backend, no daemon stop required)
 - [x] Error message with guidance when no sink/source found for the MAC — confirmed (guidance printed before the fix below)
@@ -6858,7 +11087,7 @@ The `bleep/bt_ref/update_ble_uuids.py` script currently fetches 12 YAML tables f
 
 ### Verification
 - [x] All modified files pass linter checks with no errors introduced
-- [x] Changes verified against BlueZ source: `workDir/bluez/profiles/audio/transport.c`, `avdtp.c`, `a2dp.c`, `bap.c`
+- [x] Changes verified against BlueZ source: `bluez/profiles/audio/transport.c`, `avdtp.c`, `a2dp.c`, `bap.c`
 
 ---
 
@@ -6867,7 +11096,7 @@ The `bleep/bt_ref/update_ble_uuids.py` script currently fetches 12 YAML tables f
 **Goal**: Fix bugs preventing `audio-play` and `audio-record` commands from functioning. Root cause analysis showed that `audio-recon` works because it uses subprocess calls (`paplay`/`parecord`/`aplay`), while `audio-play`/`audio-record` use D-Bus `MediaTransport1.Acquire()` and GStreamer pipelines — both of which had bugs.
 
 ### Fix 1: `dbus.UnixFd` handling in `MediaTransport.acquire()`
-- [x] **F1** `bleep/dbuslayer/media.py` — BlueZ `Acquire()` returns `dbus.UnixFd` for the file descriptor; `int(fd)` fails. Changed to `fd.take()` with `isinstance` guard, following `workDir/BlueZScripts/simple-asha` line 163.
+- [x] **F1** `bleep/dbuslayer/media.py` — BlueZ `Acquire()` returns `dbus.UnixFd` for the file descriptor; `int(fd)` fails. Changed to `fd.take()` with `isinstance` guard, following `BlueZScripts/simple-asha` line 163.
 
 ### Fix 2: Missing D-Bus type conversions in `dbus_to_python()`
 - [x] **F2a** `bleep/bt_ref/utils.py` — Added `dbus.UInt64` → `int()` conversion
@@ -6875,7 +11104,7 @@ The `bleep/bt_ref/update_ble_uuids.py` script currently fetches 12 YAML tables f
 - [x] **F2c** `bleep/bt_ref/utils.py` — Added `dbus.types.UnixFd` → `.take()` conversion
 
 ### Fix 3: GStreamer import without version pin in `audio_codec.py`
-- [x] **F3a** `bleep/ble_ops/audio_codec.py` — Added `gi.require_version("Gst", "1.0")` and `gi.require_version("GLib", "2.0")` before import, following `workDir/BlueZScripts/simple-asha` lines 12-16
+- [x] **F3a** `bleep/ble_ops/audio_codec.py` — Added `gi.require_version("Gst", "1.0")` and `gi.require_version("GLib", "2.0")` before import, following `BlueZScripts/simple-asha` lines 12-16
 - [x] **F3b** `bleep/ble_ops/audio_codec.py` — Consolidated `GLib` import to module level alongside `Gst`
 - [x] **F3c** `bleep/ble_ops/audio_codec.py` — Removed two redundant inner `from gi.repository import GLib` statements (previously at lines 222 and 412)
 
@@ -6884,7 +11113,7 @@ The `bleep/bt_ref/update_ble_uuids.py` script currently fetches 12 YAML tables f
 
 ### Verification
 - [x] All four files pass linter checks with no errors introduced
-- [x] All changes verified against BlueZ reference: `workDir/BlueZScripts/simple-asha`, `workDir/BlueZDocs/org.bluez.MediaTransport.rst`
+- [x] All changes verified against BlueZ reference: `BlueZScripts/simple-asha`, `BlueZDocs/org.bluez.MediaTransport.rst`
 
 ---
 
@@ -6894,7 +11123,7 @@ The `bleep/bt_ref/update_ble_uuids.py` script currently fetches 12 YAML tables f
 
 - [x] **D1** `media_mode.md` — Fixed CLI command reference (`media list/control/monitor` → `media-enum`/`media-ctrl`)
 - [x] **D2** `observation_db_usage_scenarios.md` — Fixed wrong import path, parameter names, and return type for scan API
-- [x] **D3** `debug_mode.md` — Removed nonexistent `python -m bleep.cli debug` CLI access path
+- [x] **D3** `debug_mode.md` — Removed nonexistent `python -m bleep debug` CLI access path
 - [x] **D4** `network_capability_plan.md` / `network_capability_summary.md` — Updated `Network` class → `NetworkClient`/`NetworkServer`
 - [x] **D5** `ble_scan_modes.md` — Consolidated duplicate "Last updated" dates
 - [x] **D6** `README.md` — Added missing links for ~20 documentation files; reorganised into categorised sections
@@ -7019,7 +11248,7 @@ The `bleep/bt_ref/update_ble_uuids.py` script currently fetches 12 YAML tables f
 
 **Goal**: Eliminate the ``RuntimeWarning`` when launching Debug Mode via ``python -m bleep.modes.debug``, add user-controlled MAP message pagination to prevent BlueZ obexd timeouts on large folders, add a quick folder-probe command, and improve error guidance when ``cmap get`` targets a handle from a different folder context.
 
-**Status**: Complete.  All fixes verified via live device testing against SAMSUNG-SM-G891A (E4:FA:ED:83:D8:47).
+**Status**: Complete.  All fixes verified via live device testing against SAMSUNG-SM-G891A (AA:BB:CC:DD:EE:F2).
 
 - [x] **(A)** `bleep/modes/__init__.py` — Replaced eager ``import_module`` calls with PEP 562 ``__getattr__``-based lazy imports.  Submodules are now imported on first attribute access, preventing ``runpy`` from finding them pre-loaded in ``sys.modules`` and emitting the ``RuntimeWarning``.
 - [x] **(B)** `bleep/modes/debug_classic_obex.py` — Added ``cmap peek`` sub-command: enumerates all leaf folders via ``_collect_leaf_paths()``, then calls ``list_messages()`` with ``MaxCount=1`` for each.  Prints a one-line summary per folder and a final accessible/total tally.  Confirms folder reachability in seconds without triggering full-listing overhead.
@@ -7168,7 +11397,7 @@ The `bleep/bt_ref/update_ble_uuids.py` script currently fetches 12 YAML tables f
 - [x] **D3** `__init__.py`: version bumped to 2.7.25
 - [x] **D4** `learned-memories.mdc`: MAP technical decisions (updated with round 5)
 
-### Live-Device Testing Verification (Samsung SM-G891A, E4:FA:ED:83:D8:47)
+### Live-Device Testing Verification (Samsung SM-G891A, AA:BB:CC:DD:EE:F2)
 
 All `cmap` commands verified against a Samsung SM-G891A (Android) target device.
 
@@ -7243,7 +11472,7 @@ All `cmap` commands verified against a Samsung SM-G891A (Android) target device.
 
 ## OPP OBEX Polishing (2026-03-09) – COMPLETE
 
-**Goal**: Resolve remaining OPP failures observed against the SCH-U365 (`14:89:FD:31:8A:7E`), including a transfer-object race condition, empty SDP records preventing Channel hints, and a potential obexd file-write path restriction.  Add `ExchangeBusinessCards` support and improve OPP diagnostics.
+**Goal**: Resolve remaining OPP failures observed against the SCH-U365 (`AA:BB:CC:DE:00:09`), including a transfer-object race condition, empty SDP records preventing Channel hints, and a potential obexd file-write path restriction.  Add `ExchangeBusinessCards` support and improve OPP diagnostics.
 
 **Status**: Complete.  Superseded by "OPP Fast-Completion Race Fix" above which corrects false failure reporting for fast-completing transfers.
 
@@ -7295,7 +11524,7 @@ All `cmap` commands verified against a Samsung SM-G891A (Android) target device.
 
 ## OPP OBEX Timeout & Exception Handling Fix (2026-03-09) – COMPLETE
 
-**Goal**: Fix Object Push Profile (OPP) operations failing with `connect_cb: Timed out waiting for response` against paired Classic devices (observed on SCH-U365 / `14:89:FD:31:8A:7E`), an unhandled `DBusException` in `obex_opp.py`, and a `NameError` in `classic_pbap.py`'s watchdog callback.
+**Goal**: Fix Object Push Profile (OPP) operations failing with `connect_cb: Timed out waiting for response` against paired Classic devices (observed on SCH-U365 / `AA:BB:CC:DE:00:09`), an unhandled `DBusException` in `obex_opp.py`, and a `NameError` in `classic_pbap.py`'s watchdog callback.
 
 **Status**: Complete.  Superseded by "OPP OBEX Polishing" above which addresses remaining transfer-level failures.
 
@@ -7361,7 +11590,7 @@ All `cmap` commands verified against a Samsung SM-G891A (Android) target device.
 - **Files**: `bleep/ble_ops/audio_tools.py`, `bleep/ble_ops/audio_recon.py`
 
 ### Verification
-- [x] Tested against live device `D8:3A:DD:0B:69:B9` — `audio-profiles`, `audio-profiles --device`, and `audio-recon --device` all return complete results
+- [x] Tested against live device `AA:BB:CC:DD:EE:FF` — `audio-profiles`, `audio-profiles --device`, and `audio-recon --device` all return complete results
 - [x] Profile restore confirmed: active profile `handsfree_head_unit` preserved after `audio-recon` cycling
 
 ---
@@ -7390,7 +11619,7 @@ All `cmap` commands verified against a Samsung SM-G891A (Android) target device.
 
 ## Debug Mode Modular Refactor (2026-03-01) – IMPLEMENTED
 
-**Goal**: Refactor the monolithic `bleep/modes/debug.py` (3864 lines) into a modular architecture with focused submodules, centralised shared state via a `DebugState` dataclass, and a slim core shell. No behavioral changes. Guided by `workDir/Debugging/README.debug-mode-refactor`.
+**Goal**: Refactor the monolithic `bleep/modes/debug.py` (3864 lines) into a modular architecture with focused submodules, centralised shared state via a `DebugState` dataclass, and a slim core shell. No behavioral changes. Guided by a project-level debug-mode-refactor plan.
 
 ### Architecture
 - [x] **A1** `debug_state.py` – `DebugState` dataclass replacing 16 module-level globals + GLib MainLoop management
@@ -7463,7 +11692,14 @@ All `cmap` commands verified against a Samsung SM-G891A (Android) target device.
 - [x] **D5** Version bump to 2.7.1
 
 ### Future Work (from this effort)
-- [ ] **F1** Profile-level connect retry: attempt `ConnectProfile()` for individual UUIDs after `Connect()` fails
+- [x] **F1** Profile-level connect retry — **DONE 2026-10-15**. `device_classic.connect()` now
+  falls back to `ConnectProfile()` for each advertised profile UUID (`get_supported_profiles`)
+  when the blanket `Device1.Connect()` fails — both on the final-retry exception and on a
+  connect-timeout — returning success as soon as any profile brings the ACL up. New
+  `_try_profile_fallback()` is best-effort (a per-profile error is logged and the next UUID is
+  tried); the original `ConnectionError` is still raised when no profile connects. Tests:
+  `test_connect_profile_fallback.py` (fallback success/none/per-profile-error + connect()
+  integration raises-when-fallback-fails).
 - [ ] **F2** Keepalive socket auto-recovery: detect dropped sockets and re-open
 - [ ] **F3** MainLoop inversion (from v2.7.0 planning): eliminate stop/restart cycle for concurrent agent + shell
 
@@ -7498,7 +11734,7 @@ All `cmap` commands verified against a Samsung SM-G891A (Android) target device.
 - [ ] **F1** MainLoop inversion (Option A): move GLib MainLoop to main thread, `input()` to worker thread
 - [ ] **F2** Test `RequestPasskey` against real LE hardware
 - [x] **F3** Brute-force response analysis: classify D-Bus errors to detect device lockout patterns (implemented in v2.7.1)
-- [ ] **F4** PIN persistence: store discovered PINs in observations database
+- [x] **F4** PIN persistence: store discovered PINs in observations database — DONE 2026-10-14 (brute success -> upsert_device_pin_code source="brute"; see Automatic PIN Code Storage)
 
 ---
 
@@ -7506,7 +11742,7 @@ All `cmap` commands verified against a Samsung SM-G891A (Android) target device.
 
 **Goal**: Fix `RequestPinCode` (and all `org.bluez.Agent1` method) handlers never firing during debug-mode pairing despite D-Bus METHOD CALLs arriving at the BLEEP process.
 
-**Result**: BLEEP successfully pairs with target `D8:3A:DD:0B:69:B9` using PIN `12345`.  `RequestPinCode` handler fires, `AutoAcceptIOHandler` returns the configured PIN, BlueZ accepts the pairing, and the device is set as trusted.
+**Result**: BLEEP successfully pairs with target `AA:BB:CC:DD:EE:FF` using PIN `12345`.  `RequestPinCode` handler fires, `AutoAcceptIOHandler` returns the configured PIN, BlueZ accepts the pairing, and the device is set as trusted.
 
 ### Investigation & Diagnosis
 - [x] **D1** Confirmed D-Bus METHOD CALL routing: message filters see `RequestPinCode` arriving at BLEEP's bus unique name
@@ -7514,7 +11750,7 @@ All `cmap` commands verified against a Samsung SM-G891A (Android) target device.
 - [x] **D3** Confirmed agent methods are registered in `dbus-python`'s class table (decorated with `@dbus.service.method`)
 - [x] **D4** Confirmed message filters return `None` (`NOT_YET_HANDLED`), not consuming messages
 - [x] **D5** Identified architectural difference: working `simple-agent` runs mainloop on main thread; BLEEP debug runs on background thread
-- [x] **D6** Baseline test: `simple-agent` successfully pairs with target `D8:3A:DD:0B:69:B9` using PIN `12345`
+- [x] **D6** Baseline test: `simple-agent` successfully pairs with target `AA:BB:CC:DD:EE:FF` using PIN `12345`
 - [x] **D7** Diagnostic PoC (`poc_pair_diag.py`) proved `sudo` is NOT required for handler dispatch
 - [x] **D8** Diagnostic PoC proved `eavesdrop='true'` match rules fail with `AccessDenied` for non-root — never active in BLEEP
 - [x] **D9** Narrowed root cause to generic message filter installed by `enable_unified_dbus_monitoring()`
@@ -7562,15 +11798,24 @@ All `cmap` commands verified against a Samsung SM-G891A (Android) target device.
 - [x] **Files Modified**: `bleep/dbuslayer/pairing_state.py`, `bleep/dbuslayer/agent.py`
 
 ### Final Confirmation (2026-02-28)
-- [x] **V1** Full end-to-end pairing verified: `pair D8:3A:DD:0B:69:B9 --pin 12345` — `RequestPinCode` fires, PIN returned, `Pair()` succeeds, device trusted, bond stored, `pair_device()` returns `True`
+- [x] **V1** Full end-to-end pairing verified: `pair AA:BB:CC:DD:EE:FF --pin 12345` — `RequestPinCode` fires, PIN returned, `Pair()` succeeds, device trusted, bond stored, `pair_device()` returns `True`
 - [x] **V2** Stale bond removal + re-pair verified: `RemoveDevice()` + 15s re-scan + re-pair — works correctly
 - [x] **V3** Post-pair disconnect monitoring verified: detects target's auto-disconnect after 9s
 
 ### Pairing: Future Work
 - [ ] **FW1** Re-enable unified D-Bus monitoring after `pair_device()` returns (currently disabled for entire agent lifetime)
 - [ ] **FW2** Test remaining Agent1 methods (`RequestPasskey`, `RequestConfirmation`, `DisplayPasskey`, `RequestAuthorization`, `AuthorizeService`) against real devices
-- [ ] **FW3** PIN code persistence — store known PINs in observations database for automatic reuse
-- [ ] **FW4** Pairing retry logic with exponential backoff for transient failures
+- [x] **FW3** PIN code persistence — store known PINs in observations database for automatic reuse — DONE 2026-10-14 (pair --store-pin + db pin-code; see Automatic PIN Code Storage)
+- [x] **FW4** Pairing retry logic with exponential backoff for transient failures —
+  **DONE 2026-10-15**. `device_classic.pair(timeout, retry=3, backoff_cap=4.0)` retries a
+  **transient** failure (operation-in-progress / busy / page-timeout / connection-limit /
+  BR-EDR-before-LE connection-abort) with exponential back-off (0.5, 1.0, 2.0 … capped), and
+  **fails fast** on a permanent failure (authentication rejected/failed, already-paired,
+  not-supported) via new `_is_transient_pair_error()`. The last failure is still propagated once
+  retries are exhausted; callers are unchanged (new kwargs default-compatible). Mirrors the
+  existing LE connect back-off (`device_le.py`). Tests: `test_pair_backoff.py` (classification,
+  retry-then-succeed, fail-fast-permanent, exhaust, cap, success-no-sleep). *(The async
+  agent-driven `agent.pair_device()` path is a separate mechanism — unchanged here.)*
 - [ ] **FW5** Investigate `dbus-python` message filter interference — determine if bug or architectural limitation
 - [ ] **FW6** Multi-adapter support — support selecting adapter other than `hci0`
   *(partial, 2026-09-03: `--adapter` now reaches pair / classic-connect / aoi /
@@ -7715,11 +11960,11 @@ The following items are **not implemented** in the core release and are document
 - [x] **5.1** Create `bleep/docs/adapter_config.md` with CLI reference, property tables, CoD values, Python API, architecture notes
 
 ### BlueZ Source Analysis (Reference)
-- Examined `workDir/bluez/src/adapter.c` (adapter implementation, D-Bus property handlers)
-- Examined `workDir/bluez/src/main.conf` (all configuration options with defaults)
-- Examined `workDir/bluez/doc/org.bluez.Adapter.rst` (D-Bus API specification)
-- Examined `workDir/bluez/client/main.c` (`bluetoothctl` main menu: `system-alias`, `set-alias`, `show`, `power`, `pairable`, `discoverable`)
-- Examined `workDir/bluez/client/mgmt.c` (`bluetoothctl mgmt` submenu: `class`, `name`, `ssp`, `sc`, `le`, `bredr`, `privacy`)
+- Examined `bluez/src/adapter.c` (adapter implementation, D-Bus property handlers)
+- Examined `bluez/src/main.conf` (all configuration options with defaults)
+- Examined `bluez/doc/org.bluez.Adapter.rst` (D-Bus API specification)
+- Examined `bluez/client/main.c` (`bluetoothctl` main menu: `system-alias`, `set-alias`, `show`, `power`, `pairable`, `discoverable`)
+- Examined `bluez/client/mgmt.c` (`bluetoothctl mgmt` submenu: `class`, `name`, `ssp`, `sc`, `le`, `bredr`, `privacy`)
 - Confirmed: `bluetoothctl` main menu commands are D-Bus wrappers (no advantage over native D-Bus calls); mgmt submenu commands access the kernel management socket (not reachable via D-Bus)
 
 ---
@@ -7732,7 +11977,7 @@ The following items are **not implemented** in the core release and are document
 - [x] Per-profile enumeration: `get_bluez_cards()`, `get_profiles_for_card()`, `set_card_profile()`, `get_sources_and_sinks_for_card_profile()` with role mapping (microphone, headset_stream, speaker, interest)
 - [x] Play/record via backend: `play_to_sink()`, `record_from_source()` (paplay/parecord or aplay/arecord)
 - [x] Recon runner: `bleep/ble_ops/audio_recon.py` – `run_audio_recon()` with optional play, record, sox analysis, JSON out
-- [x] CLI: `bleep audio-recon` and `bleep audio recon` with `--device`, `--test-file`, `--no-play`, `--no-record`, `--out`, `--record-dir`, `--duration`
+- [x] CLI: `bleep audio-recon` (and the equivalent module run `python -m bleep.modes.audio recon`) with `--device`, `--test-file`, `--no-play`, `--no-record`, `--out`, `--record-dir`, `--duration`
 - [x] Preflight: added `sox`, `paplay`, `pacmd` to audio tools
 - [x] Documentation: `bleep/docs/audio_recon.md` with usage, result structure, and **detailed Future work** for Bonus Objectives
 
@@ -9086,7 +13331,7 @@ Address two issues identified after initial implementation:
         - [x] Fixed SyntaxWarning in `media.py` docstring
         - [x] Added defensive IntegrityError handling in `observations.py`
         - [x] Preserved backward compatibility (`_determine_device_type()` method retained)
-        - [x] Created comprehensive documentation (`CHANGES_APPLIED.md`)
+        - [x] Created comprehensive documentation (at project level)
     - [x] Enhance 'dual' device detection to require conclusive evidence from both protocols (addressed in framework) - COMPLETED
     - [x] Only set device_type='dual' when both BLE and Classic aspects are confirmed (addressed in framework) - COMPLETED
     - [x] Document specific detection criteria for each device type category (addressed in framework) - COMPLETED
@@ -9219,8 +13464,8 @@ Address two issues identified after initial implementation:
 
 Planned path forward for Classic OBEX profile and transport augmentations.
 All versions remain within the v2.7.x range.  BlueZ D-Bus API references
-are in `workDir/BlueZDocs/org.bluez.obex.*.rst` and reference scripts in
-`workDir/BlueZScripts/`.
+are in `BlueZDocs/org.bluez.obex.*.rst` and reference scripts in
+`BlueZScripts/`.
 
 | Phase | Version | Scope | BlueZ Interface / Bus | Reference Script(s) | bc-IDs |
 |-------|---------|-------|-----------------------|----------------------|--------|
@@ -9345,19 +13590,19 @@ are in `workDir/BlueZDocs/org.bluez.obex.*.rst` and reference scripts in
 
 ## Codebase Gap Analysis & Remediation Plan (2026-04-01) – SUBSTANTIALLY COMPLETE (reconciled 2026-07-22: Phases 1–5 done; only G-7.4 and G-7.5 remain deferred)
 
-**Origin**: Exhaustive review of the entire `bleep/` codebase (163 Python modules, 58 documentation files), cross-referenced against `bleep/docs/changelog.md`, this tracker, and `workDir/BigMoves/README.bleep-bleep-mcp-augmentation-roadmap.md`. This section captures all discovered gaps, shortcomings, incomplete work, and documentation errors with a phased remediation plan.
+**Origin**: Exhaustive review of the entire `bleep/` codebase (163 Python modules, 58 documentation files), cross-referenced against `bleep/docs/changelog.md`, this tracker, and the project-level MCP augmentation roadmap. This section captures all discovered gaps, shortcomings, incomplete work, and documentation errors with a phased remediation plan.
 
 **Methodology**: Static analysis of all `bleep/**/*.py` modules, grep for TODO/FIXME/HACK/PLACEHOLDER markers, comparison of `__all__` exports against actual imports, test coverage mapping (163 modules vs `tests/` import references), deprecated API usage audit, and documentation-to-code consistency checks.
 
 ---
 
-### Category 1: Active Bugs and Broken References
+### Category 1: Active Bugs and Broken References — RESOLVED (all G-1.1…G-1.5 fixed; G-1.1 verified in `modes/test.py`)
 
 #### G-1.1 `modes/test.py` calls non-existent adapter API
 
 **Finding**: `bleep/modes/test.py` lines 478, 499, 509 call `self.adapter.is_powered()` and `self.adapter.is_discovering()`. The adapter class (`dbuslayer/adapter.py`) only exposes `get_powered()` and `get_discovering()` — the `is_*` names were removed during the v2.7+ API cleanup.
 
-**Impact**: `bleep test` crashes with `AttributeError` whenever it reaches the adapter property check or discovery test.
+**Impact**: `python -m bleep.modes.test` crashes with `AttributeError` whenever it reaches the adapter property check or discovery test.
 
 **Reasoning**: This is a straightforward rename oversight. The rest of the codebase was migrated, but `modes/test.py` was missed. Grep confirms these are the **only** three occurrences of the old names across the entire `bleep/` tree.
 
@@ -9428,7 +13673,7 @@ are in `workDir/BlueZDocs/org.bluez.obex.*.rst` and reference scripts in
 
 **Status**: Deferred — documented here for tracking.
 
-**Live behaviour confirmed (2026-07-22)** against PLT V8200 (`F4:B6:88:0B:90:22`, PipeWire running): the endpoint-registration path detects contention, registers the BLEEP endpoint, cycles the connection, then reports that BlueZ did not invoke `SetConfiguration()` on the BLEEP endpoint (PipeWire won the AVDTP `a2dp_select_eps` race) — and emits actionable guidance (inspect backends, retry with `--direct`). i.e. the contention preflight + guidance work correctly and fail gracefully; full acquisition still requires `--direct` with the daemon stopped. No hang/crash.
+**Live behaviour confirmed (2026-07-22)** against PLT V8200 (`AA:BB:CC:DD:EE:F3`, PipeWire running): the endpoint-registration path detects contention, registers the BLEEP endpoint, cycles the connection, then reports that BlueZ did not invoke `SetConfiguration()` on the BLEEP endpoint (PipeWire won the AVDTP `a2dp_select_eps` race) — and emits actionable guidance (inspect backends, retry with `--direct`). i.e. the contention preflight + guidance work correctly and fail gracefully; full acquisition still requires `--direct` with the daemon stopped. No hang/crash.
 
 #### G-2.2 `audio_codec.py` GStreamer appsrc recording placeholder — ✅ IMPLEMENTED (2026-07-22)
 
@@ -9459,13 +13704,13 @@ are in `workDir/BlueZDocs/org.bluez.obex.*.rst` and reference scripts in
 
 **HFP/HSP microphone capture (NEW 2026-07-22)**: A2DP is output-only; the remote microphone is a SCO stream exposed only on an HFP/HSP card profile. `audio-record --hfp` (`ble_ops/audio/audio_system.py::system_record_hfp`) switches the device's card to `handsfree-head-unit`/`headset-head-unit`, records the SCO source via host audio tools, then restores the original profile (`--keep-profile` to skip). BlueALSA `sco` source PCMs are addressed directly. **Live E2E PASS** (PLT V8200): switched `a2dp-sink-sbc`→`headset-head-unit`, recorded `bluez_input.…headset-head-unit`, valid 5.93 s WAV with real mic audio, profile restored to `a2dp-sink-sbc`, `rc=0`. Tests: `tests/test_audio_hfp_capture.py` (18). This is the microphone-capture counterpart to the A2DP music path — the "next capability frontier" noted in the prior recommendation.
 
-**Hardware caveat (RESOLVED 2026-07-22 — live E2E acceptance complete)**: this decode/record path only applies when audio flows **into** BLEEP (peer is an **A2DP source**). The live target PLT V8200 is an A2DP **sink**, so it cannot exercise this path; live acceptance was instead performed against DESKTOP-1APRSIB (`Audio Source 0x110a`) streaming while BLEEP owned the sink transport (PipeWire paused). Requirements confirmed satisfied: (a) SBC codec plugin installed (`gstreamer1.0-plugins-bad`), (b) A2DP-source peer streaming, (c) RTP-encapsulation handled — the `rtpsbcdepay` element now precedes the SBC parser and `application/x-rtp` caps drive it. The MP3 loopback validated the feeder/EOS/duration stages; the deterministic SBC-over-RTP loopback validated the SBC + RTP-depay stages; and the live capture (see G-2.2 live E2E PASS below) validated the full transport-acquisition + decode chain against real BlueZ hardware.
+**Hardware caveat (RESOLVED 2026-07-22 — live E2E acceptance complete)**: this decode/record path only applies when audio flows **into** BLEEP (peer is an **A2DP source**). The live target PLT V8200 is an A2DP **sink**, so it cannot exercise this path; live acceptance was instead performed against DESKTOP-EXAMPLE (`Audio Source 0x110a`) streaming while BLEEP owned the sink transport (PipeWire paused). Requirements confirmed satisfied: (a) SBC codec plugin installed (`gstreamer1.0-plugins-bad`), (b) A2DP-source peer streaming, (c) RTP-encapsulation handled — the `rtpsbcdepay` element now precedes the SBC parser and `application/x-rtp` caps drive it. The MP3 loopback validated the feeder/EOS/duration stages; the deterministic SBC-over-RTP loopback validated the SBC + RTP-depay stages; and the live capture (see G-2.2 live E2E PASS below) validated the full transport-acquisition + decode chain against real BlueZ hardware.
 
-**Live E2E attempt (2026-07-22, DESKTOP-1APRSIB A2DP source, PipeWire paused)** — surfaced and fixed two further latent bugs that had never run against real BlueZ, plus a connection-orchestration gap that was subsequently fixed and validated live (see RESOLVED item below):
+**Live E2E attempt (2026-07-22, DESKTOP-EXAMPLE A2DP source, PipeWire paused)** — surfaced and fixed two further latent bugs that had never run against real BlueZ, plus a connection-orchestration gap that was subsequently fixed and validated live (see RESOLVED item below):
 - **`Media1.RegisterEndpoint` object-path marshalling (fixed)**: `BleepMediaEndpoint.register()`/`unregister()` passed the endpoint path as a bare `str`, so dbus-python sent signature `sa{sv}` and BlueZ rejected it with `UnknownMethod` (expects `oa{sv}`). Wrapped in `dbus.ObjectPath`. After the fix, endpoint registration **succeeds live** (`[+] Registered BLEEP endpoint … UUID=0000110B` A2DP Sink) — the first time this path has worked against real BlueZ. Regression test: `tests/test_media_helpers.py::test_register_endpoint_marshals_object_path`.
 - **`log.py` fatal legacy-path cleanup (fixed)**: a prior `sudo bleep` run left root-owned symlinks at `/tmp/bti__logging__*.txt` → `/root/.local/share/bleep/logs/`. In sticky `/tmp` the `user` account cannot `unlink()` them (EPERM), and the fallback `touch()` followed the symlink to an unwritable target and re-raised, crashing **every** `bleep` import (and the whole test suite). Hardened the legacy-symlink block so legacy-compat bookkeeping is fully non-fatal (real logging uses the per-user `_INTERNAL_PATHS` regardless).
 - **RESOLVED (2026-07-22) — A2DP source-role connection orchestration**: `_acquire_via_endpoint()` → `_cycle_device_connection()` does `Device1.Disconnect()` then `Device1.Connect()` to force `a2dp_discover` to re-select BLEEP's SEP. For a remote A2DP *source* (a Windows PC) the Linux-initiated `Connect()` is refused (`br-connection-create-socket` / `br-connection-unknown`) because the source must *originate* the link itself. **Fix**: `_cycle_device_connection()` now catches the connection-family DBus error (matched against `_REMOTE_INITIATE_ERROR_HINTS`), swallows it, and enters a "wait for remote-initiated reconnect" mode — blocking up to `_REMOTE_RECONNECT_TIMEOUT` (30 s) for the peer to re-establish the link on its own. Any non-connection DBus error still propagates. The sink path is unchanged (Connect() succeeds and the wait is the original 10 s). This is **additive** and preserves the working headphone/speaker sink flow. Unit tests: `tests/test_media_helpers.py::{test_cycle_reconnect_normal_sink_path, test_cycle_reconnect_source_waits_for_remote, test_cycle_reconnect_source_timeout_raises, test_cycle_reconnect_non_connection_error_propagates}`.
-  - **LIVE E2E PASS (2026-07-22, DESKTOP-1APRSIB A2DP source, PipeWire paused)**: after the fix, `bleep audio-record 98:3B:8F:EF:FE:EC … --force-endpoint` produced a valid recording end-to-end. Sequence observed: Linux `Connect()` refused → remote-reconnect wait engaged → source re-initiated → `SetConfiguration transport=/org/bluez/hci0/dev_98_3B_8F_EF_FE_EC/fd7` → transport acquired (`fd=18`, read_mtu=672) → SBC/RTP-depay decode → **2.6 MB WAV, RIFF 16-bit stereo 44100 Hz, 15.13 s, RMS 4984 / peak 31905 (real audio, not silence)**, exit `rc=0`. This is the first successful live capture from a remote A2DP source and closes the codec-record path (G-2.2) for both deterministic loopback and live hardware.
+  - **LIVE E2E PASS (2026-07-22, DESKTOP-EXAMPLE A2DP source, PipeWire paused)**: after the fix, `bleep audio-record AA:BB:CC:DE:00:1A … --force-endpoint` produced a valid recording end-to-end. Sequence observed: Linux `Connect()` refused → remote-reconnect wait engaged → source re-initiated → `SetConfiguration transport=/org/bluez/hci0/dev_98_3B_8F_EF_FE_EC/fd7` → transport acquired (`fd=18`, read_mtu=672) → SBC/RTP-depay decode → **2.6 MB WAV, RIFF 16-bit stereo 44100 Hz, 15.13 s, RMS 4984 / peak 31905 (real audio, not silence)**, exit `rc=0`. This is the first successful live capture from a remote A2DP source and closes the codec-record path (G-2.2) for both deterministic loopback and live hardware.
 
 **Reasoning**: The `--system` recording path via `arecord`/`parecord` remains available as an alternative (and was also fixed for PipeWire hosts — see the `--system` bug fix above).
 
@@ -9525,7 +13770,7 @@ are in `workDir/BlueZDocs/org.bluez.obex.*.rst` and reference scripts in
 
 **Reasoning**: Coordination item between `bleep/` and `bleep-mcp/`. Once `bleep.bt_ref.uuids` has full export parity, the MCP imports should migrate.
 
-**Cross-ref**: BC-003 in `workDir/BigMoves/README.bleep-bleep-mcp-augmentation-roadmap.md`.
+**Cross-ref**: BC-003 in the project-level MCP augmentation roadmap.
 
 - [x] **G-4.1** Verify `bleep.bt_ref.uuids` export parity then migrate bleep-mcp imports (BC-003) — imports migrated, `bluetooth_uuids.py` deleted
 
@@ -9618,7 +13863,7 @@ are in `workDir/BlueZDocs/org.bluez.obex.*.rst` and reference scripts in
 
 ### Category 7: Roadmap Items (from augmentation-roadmap.md, not tracked elsewhere)
 
-These items from `workDir/BigMoves/README.bleep-bleep-mcp-augmentation-roadmap.md` are **not yet tracked** in this file. Added here for completeness:
+These items from the project-level MCP augmentation roadmap are **not yet tracked** in this file. Added here for completeness:
 
 - [x] **G-7.1** (S4) `_classify_le()` and `_classify_dual()` now consume `LE_ADVERTISING_DATA` evidence at STRONG weight — scan-only devices with beacon/CDP/service-data heuristics classify as `le` instead of `unknown`
 - [x] **G-7.2** (S5) Vendor UART UUIDs (`FFE0`, `FFE1`, `FFF0`, `FFF1`, Nordic UART) elevated from WEAK to STRONG evidence; reasoning output updated
@@ -9635,7 +13880,7 @@ These items from `workDir/BigMoves/README.bleep-bleep-mcp-augmentation-roadmap.m
 
 **Goal**: Turn the raw `ManufacturerData` / `ServiceData` / `AdvertisingData` blobs (currently stored as hex only) into structured, attributed, human-readable fields — **without ever discarding captured bytes**. Advertisements sometimes carry clear text (e.g. some Bluetooth headsets embed a printable name/model), so every entry preserves both raw hex and a printable-ASCII rendering.
 
-**Self-containment constraint**: `bleep/` must own and maintain its reference material. Like the existing BT SIG updater (`bt_ref/update_ble_uuids.py` → committed `bt_ref/uuids.py`), a new vendor/community updater pulls from a public source and writes a committed in-package module. `workDir/` is a dev-only bootstrap convenience and is **never** a runtime dependency.
+**Self-containment constraint**: `bleep/` must own and maintain its reference material. Like the existing BT SIG updater (`bt_ref/update_ble_uuids.py` → committed `bt_ref/uuids.py`), a new vendor/community updater pulls from a public source and writes a committed in-package module. The project-level dev directory is a dev-only bootstrap convenience and is **never** a runtime dependency.
 
 **Components**:
 
@@ -9799,29 +14044,29 @@ All four items resolved: deprecated UUID file deleted, protocol descriptors popu
 
 ## V2.8.1 BlueZ D-Bus Interface Gap Analysis (2026-04-02) – COMPLETE (reconciled 2026-07-22: all gaps BZ-1..BZ-25 marked DONE in the summary table)
 
-**Origin**: Systematic comparison of every `org.bluez.*` D-Bus interface documented in `workDir/BlueZDocs/*.rst`, `workDir/bluez/doc/*.txt`, and `workDir/bluez-tools/contrib/bluez-api-5.20-fixed/*.txt` against the BLEEP v2.8.1 codebase (`bleep/**/*.py`). Goal: ensure BLEEP achieves **complete** enumeration, capture, and interaction coverage of all BlueZ-exposed Bluetooth capabilities.
+**Origin**: Systematic comparison of every `org.bluez.*` D-Bus interface documented in `BlueZDocs/*.rst`, `bluez/doc/*.txt`, and `bluez-tools/contrib/bluez-api-5.20-fixed/*.txt` against the BLEEP v2.8.1 codebase (`bleep/**/*.py`). Goal: ensure BLEEP achieves **complete** enumeration, capture, and interaction coverage of all BlueZ-exposed Bluetooth capabilities.
 
 **Methodology**: For each BlueZ D-Bus interface, every property, method, and signal was checked for presence in BLEEP code (not just constants, but actual read/write/call usage). Items marked PARTIAL have interface name constants defined in `bt_ref/constants.py` but no functional implementation.
 
 **Reference documents** (for manual verification):
-- Adapter: `workDir/BlueZDocs/org.bluez.Adapter.rst`
-- Device: `workDir/BlueZDocs/org.bluez.Device.rst`
-- GATT: `workDir/BlueZDocs/org.bluez.GattCharacteristic.rst`, `org.bluez.GattManager.rst`, `org.bluez.GattProfile.rst`
-- Agent: `workDir/BlueZDocs/org.bluez.Agent.rst`, `org.bluez.AgentManager.rst`
-- LE Advertising: `workDir/BlueZDocs/org.bluez.LEAdvertisement.rst`, `org.bluez.LEAdvertisingManager.rst`
-- Battery: `workDir/BlueZDocs/org.bluez.Battery.rst`, `org.bluez.BatteryProvider.rst`, `org.bluez.BatteryProviderManager.rst`
-- Media: `workDir/BlueZDocs/org.bluez.Media.rst`, `org.bluez.MediaPlayer.rst`, `org.bluez.MediaTransport.rst`, `org.bluez.MediaEndpoint.rst`, `org.bluez.MediaFolder.rst`, `org.bluez.MediaItem.rst`, `org.bluez.MediaAssistant.rst`
-- Network: `workDir/BlueZDocs/org.bluez.Network.rst`, `org.bluez.NetworkServer.rst`
-- Profile: `workDir/BlueZDocs/org.bluez.Profile.rst`, `org.bluez.ProfileManager.rst`
-- Input: `workDir/BlueZDocs/org.bluez.Input.rst`
-- Adv Monitor: `workDir/BlueZDocs/org.bluez.AdvertisementMonitor.rst`, `org.bluez.AdvertisementMonitorManager.rst`
-- Admin Policy: `workDir/BlueZDocs/org.bluez.AdminPolicySet.rst`, `org.bluez.AdminPolicyStatus.rst`
-- Device Sets: `workDir/BlueZDocs/org.bluez.DeviceSet.rst`
-- Bearer Split: `workDir/BlueZDocs/org.bluez.Bearer.LE.rst`, `org.bluez.Bearer.BREDR.rst`
-- Health: `workDir/bluez/doc/health-api.txt`
-- SAP: `workDir/bluez/doc/sap-api.txt`
-- Thermometer: `workDir/bluez/doc/thermometer-api.txt`
-- Mesh: `workDir/bluez/doc/mesh-api.txt`
+- Adapter: `BlueZDocs/org.bluez.Adapter.rst`
+- Device: `BlueZDocs/org.bluez.Device.rst`
+- GATT: `BlueZDocs/org.bluez.GattCharacteristic.rst`, `org.bluez.GattManager.rst`, `org.bluez.GattProfile.rst`
+- Agent: `BlueZDocs/org.bluez.Agent.rst`, `org.bluez.AgentManager.rst`
+- LE Advertising: `BlueZDocs/org.bluez.LEAdvertisement.rst`, `org.bluez.LEAdvertisingManager.rst`
+- Battery: `BlueZDocs/org.bluez.Battery.rst`, `org.bluez.BatteryProvider.rst`, `org.bluez.BatteryProviderManager.rst`
+- Media: `BlueZDocs/org.bluez.Media.rst`, `org.bluez.MediaPlayer.rst`, `org.bluez.MediaTransport.rst`, `org.bluez.MediaEndpoint.rst`, `org.bluez.MediaFolder.rst`, `org.bluez.MediaItem.rst`, `org.bluez.MediaAssistant.rst`
+- Network: `BlueZDocs/org.bluez.Network.rst`, `org.bluez.NetworkServer.rst`
+- Profile: `BlueZDocs/org.bluez.Profile.rst`, `org.bluez.ProfileManager.rst`
+- Input: `BlueZDocs/org.bluez.Input.rst`
+- Adv Monitor: `BlueZDocs/org.bluez.AdvertisementMonitor.rst`, `org.bluez.AdvertisementMonitorManager.rst`
+- Admin Policy: `BlueZDocs/org.bluez.AdminPolicySet.rst`, `org.bluez.AdminPolicyStatus.rst`
+- Device Sets: `BlueZDocs/org.bluez.DeviceSet.rst`
+- Bearer Split: `BlueZDocs/org.bluez.Bearer.LE.rst`, `org.bluez.Bearer.BREDR.rst`
+- Health: `bluez/doc/health-api.txt`
+- SAP: `bluez/doc/sap-api.txt`
+- Thermometer: `bluez/doc/thermometer-api.txt`
+- Mesh: `bluez/doc/mesh-api.txt`
 
 ---
 
@@ -9861,7 +14106,7 @@ All four items resolved: deprecated UUID file deleted, protocol descriptors popu
 
 #### BZ-1: GATT AcquireWrite / AcquireNotify (HIGH)
 
-**BlueZ API** (`workDir/BlueZDocs/org.bluez.GattCharacteristic.rst`):
+**BlueZ API** (`BlueZDocs/org.bluez.GattCharacteristic.rst`):
 - `AcquireWrite(dict options)` → `(fd, uint16 mtu)` — Returns a file descriptor for streaming writes, bypassing per-packet D-Bus overhead
 - `AcquireNotify(dict options)` → `(fd, uint16 mtu)` — Returns a file descriptor for streaming notification reception
 
@@ -9907,7 +14152,7 @@ All four items resolved: deprecated UUID file deleted, protocol descriptors popu
 
 #### BZ-4: GATT Server via GattManager1 (HIGH) — COMPLETE
 
-**BlueZ API** (`workDir/BlueZDocs/org.bluez.GattManager.rst`):
+**BlueZ API** (`BlueZDocs/org.bluez.GattManager.rst`):
 - `RegisterApplication(object application, dict options)` — Register a D-Bus GATT application exposing services/characteristics
 - `UnregisterApplication(object application)` — Unregister
 
@@ -9926,7 +14171,7 @@ All four items resolved: deprecated UUID file deleted, protocol descriptors popu
 
 #### BZ-5: GattProfile1 Interface (LOW) — COMPLETE (Sprint 5C)
 
-**BlueZ API** (`workDir/BlueZDocs/org.bluez.GattProfile.rst`): Allows registering interest in specific GATT services for auto-connect.
+**BlueZ API** (`BlueZDocs/org.bluez.GattProfile.rst`): Allows registering interest in specific GATT services for auto-connect.
 
 **BLEEP status**: COMPLETE. `GattProfileSkeleton` implemented in `dbuslayer/gatt_server.py` (Sprint 5C).
 
@@ -9934,7 +14179,7 @@ All four items resolved: deprecated UUID file deleted, protocol descriptors popu
 
 #### BZ-6 / BZ-7: LE Advertising Manager and Advertisement (HIGH)
 
-**BlueZ API** (`workDir/BlueZDocs/org.bluez.LEAdvertisingManager.rst`, `org.bluez.LEAdvertisement.rst`):
+**BlueZ API** (`BlueZDocs/org.bluez.LEAdvertisingManager.rst`, `org.bluez.LEAdvertisement.rst`):
 - `RegisterAdvertisement(object, dict)` / `UnregisterAdvertisement(object)` on `LEAdvertisingManager1`
 - `LEAdvertisement1` properties: `Type` (broadcast/peripheral), `ServiceUUIDs`, `ManufacturerData`, `SolicitUUIDs`, `ServiceData`, `Data`, `Discoverable`, `DiscoverableTimeout`, `Includes`, `LocalName`, `Appearance`, `Duration`, `Timeout`, `SecondaryChannel`, `MinInterval`, `MaxInterval`, `TxPower`
 - Manager properties: `ActiveInstances`, `SupportedInstances`, `SupportedIncludes`, `SupportedSecondaryChannels`, `SupportedCapabilities`, `SupportedFeatures`
@@ -9954,7 +14199,7 @@ All four items resolved: deprecated UUID file deleted, protocol descriptors popu
 
 #### BZ-8: Device1 Disconnected Signal (MEDIUM)
 
-**BlueZ API** (`workDir/BlueZDocs/org.bluez.Device.rst`): `Disconnected(string reason, string message)` signal with reason codes (`org.bluez.Reason.ConnectionTimeout`, `ConnectionTerminatedByLocalHost`, etc.).
+**BlueZ API** (`BlueZDocs/org.bluez.Device.rst`): `Disconnected(string reason, string message)` signal with reason codes (`org.bluez.Reason.ConnectionTimeout`, `ConnectionTerminatedByLocalHost`, etc.).
 
 **BLEEP status**: `core/error_handling.py` lines 139-147 define `DISCONNECT_REASON_MAP` for all reason codes but it is NOT wired to actual signal subscription. Connection drops are detected only via `PropertiesChanged` on `Connected` property, losing the structured reason/message payload.
 
@@ -9969,7 +14214,7 @@ All four items resolved: deprecated UUID file deleted, protocol descriptors popu
 
 #### BZ-9 / BZ-10: Battery Provider (LOW)
 
-**BlueZ API** (`workDir/BlueZDocs/org.bluez.BatteryProvider.rst`, `org.bluez.BatteryProviderManager.rst`): Allows external applications to provide battery level information to BlueZ for devices that report battery via non-standard mechanisms.
+**BlueZ API** (`BlueZDocs/org.bluez.BatteryProvider.rst`, `org.bluez.BatteryProviderManager.rst`): Allows external applications to provide battery level information to BlueZ for devices that report battery via non-standard mechanisms.
 
 **BLEEP status**: COMPLETE. `BatteryProviderObject`, `BatteryProviderApp`, `BatteryProviderManager` implemented in `dbuslayer/battery_provider.py` (Sprint 5D).
 
@@ -9980,7 +14225,7 @@ All four items resolved: deprecated UUID file deleted, protocol descriptors popu
 
 #### BZ-11 / BZ-12: Advertisement Monitor (HIGH)
 
-**BlueZ API** (`workDir/BlueZDocs/org.bluez.AdvertisementMonitor.rst`, `org.bluez.AdvertisementMonitorManager.rst`):
+**BlueZ API** (`BlueZDocs/org.bluez.AdvertisementMonitor.rst`, `org.bluez.AdvertisementMonitorManager.rst`):
 - `RegisterMonitor(object)` / `UnregisterMonitor(object)` on `AdvertisementMonitorManager1`
 - Monitor properties: `Type` (or_patterns), `RSSILowThreshold`, `RSSIHighThreshold`, `RSSILowTimeout`, `RSSIHighTimeout`, `RSSISamplingPeriod`, `Patterns`
 - Callbacks: `Activate()`, `Release()`, `DeviceFound(object)`, `DeviceLost(object)`
@@ -10001,7 +14246,7 @@ All four items resolved: deprecated UUID file deleted, protocol descriptors popu
 
 #### BZ-13 / BZ-14: Admin Policy (LOW) — COMPLETE (Sprint 5C)
 
-**BlueZ API** (`workDir/BlueZDocs/org.bluez.AdminPolicySet.rst`, `org.bluez.AdminPolicyStatus.rst`): Experimental interface for restricting which services are allowed on the adapter/device level.
+**BlueZ API** (`BlueZDocs/org.bluez.AdminPolicySet.rst`, `org.bluez.AdminPolicyStatus.rst`): Experimental interface for restricting which services are allowed on the adapter/device level.
 
 **BLEEP status**: COMPLETE. `set_service_allow_list()`/`get_service_allow_list()` in `adapter.py`; `is_affected_by_policy` in device info for LE + Classic (Sprint 5C).
 
@@ -10013,7 +14258,7 @@ All four items resolved: deprecated UUID file deleted, protocol descriptors popu
 
 #### BZ-15: DeviceSet1 Interface (MEDIUM)
 
-**BlueZ API** (`workDir/BlueZDocs/org.bluez.DeviceSet.rst`): Experimental. `Connect()`, `Disconnect()` on a set of coordinated devices (e.g., TWS earbuds). Properties: `Adapter`, `AutoConnect`, `Devices`, `Size`.
+**BlueZ API** (`BlueZDocs/org.bluez.DeviceSet.rst`): Experimental. `Connect()`, `Disconnect()` on a set of coordinated devices (e.g., TWS earbuds). Properties: `Adapter`, `AutoConnect`, `Devices`, `Size`.
 
 **BLEEP status**: COMPLETE. `dbuslayer/device_set.py` wraps `DeviceSet1` interface with `connect_set()`/`disconnect_set()`; `bleep device-sets` CLI command; enumeration in scan output (Sprint 5C).
 
@@ -10024,7 +14269,7 @@ All four items resolved: deprecated UUID file deleted, protocol descriptors popu
 
 #### BZ-16: Bearer Split Interfaces (LOW) — COMPLETE (Sprint 5D)
 
-**BlueZ API** (`workDir/BlueZDocs/org.bluez.Bearer.LE.rst`, `org.bluez.Bearer.BREDR.rst`): Experimental. Per-bearer `Connect()`/`Disconnect()` and `Disconnected` signal with independent `Paired`/`Bonded`/`Connected` properties.
+**BlueZ API** (`BlueZDocs/org.bluez.Bearer.LE.rst`, `org.bluez.Bearer.BREDR.rst`): Experimental. Per-bearer `Connect()`/`Disconnect()` and `Disconnected` signal with independent `Paired`/`Bonded`/`Connected` properties.
 
 **BLEEP status**: COMPLETE. `bearer_le` dict in `device_le.get_device_info()`, `bearer_bredr` dict in `device_classic.get_device_info()`, plus `bearer_le_connect()`/`bearer_le_disconnect()` and `bearer_bredr_connect()`/`bearer_bredr_disconnect()` methods (Sprint 5D).
 
@@ -10033,7 +14278,7 @@ All four items resolved: deprecated UUID file deleted, protocol descriptors popu
 
 #### BZ-17: Health Device Profile (LOW) — COMPLETE (Sprint 5D)
 
-**BlueZ API** (`workDir/bluez/doc/health-api.txt`): `HealthManager1`, `HealthDevice1`, `HealthChannel1` for IEEE 11073 health devices.
+**BlueZ API** (`bluez/doc/health-api.txt`): `HealthManager1`, `HealthDevice1`, `HealthChannel1` for IEEE 11073 health devices.
 
 **BLEEP status**: COMPLETE. `dbuslayer/health.py` documentation stub; `HDP_SUPPORTED = False`; legacy interface constants for reference; HDP removed from BlueZ 5.50+ (Sprint 5D).
 
@@ -10043,7 +14288,7 @@ All four items resolved: deprecated UUID file deleted, protocol descriptors popu
 
 #### BZ-18: SIM Access Profile (LOW)
 
-**BlueZ API** (`workDir/bluez/doc/sap-api.txt`): `SimAccess1.Disconnect()` + `Connected` property.
+**BlueZ API** (`bluez/doc/sap-api.txt`): `SimAccess1.Disconnect()` + `Connected` property.
 
 **BLEEP status**: Documented only — BlueZ's SAP is server-side (provides SIM to remote
 clients, not the other way around).  BLEEP cannot read a phone's SIM via SAP.  See
@@ -10056,7 +14301,7 @@ for client-side SIM reading.
 
 #### BZ-19: MediaAssistant1 — Broadcast Audio Assistant (LOW) — COMPLETE (Sprint 5D)
 
-**BlueZ API** (`workDir/BlueZDocs/org.bluez.MediaAssistant.rst`): Experimental. `Push(dict)` method + `State`/`Metadata`/`QoS` properties for LE Audio Broadcast Assistant role.
+**BlueZ API** (`BlueZDocs/org.bluez.MediaAssistant.rst`): Experimental. `Push(dict)` method + `State`/`Metadata`/`QoS` properties for LE Audio Broadcast Assistant role.
 
 **BLEEP status**: COMPLETE. `MediaAssistant` wrapper in `dbuslayer/media_assistant.py` with `push()`, `get_state()`, `get_metadata()`, `get_qos()`, `get_info()`; `enumerate_media_assistants()` discovery; lazy-loaded module (Sprint 5D).
 
@@ -10068,7 +14313,7 @@ for client-side SIM reading.
 
 **Interfaces**: `ThermometerManager1`/`Thermometer1`, `HeartRateManager1`/`HeartRate1`, `CyclingSpeedManager1`/`CyclingSpeed1`, `ProximityMonitor1`/`ProximityReporter1`
 
-**BlueZ docs**: `workDir/bluez/doc/thermometer-api.txt`, `workDir/bluez-tools/contrib/bluez-api-5.20-fixed/heartrate-api.txt`, `cyclingspeed-api.txt`, `proximity-api.txt`
+**BlueZ docs**: `bluez/doc/thermometer-api.txt`, `bluez-tools/contrib/bluez-api-5.20-fixed/heartrate-api.txt`, `cyclingspeed-api.txt`, `proximity-api.txt`
 
 **BLEEP status**: COMPLETE. GATT-level profile-aware recognition and structured value interpretation implemented in `ble_ops/common/gatt_profile_decode.py`. Decoders for all four profile families (Health Thermometer, Heart Rate, Cycling Speed and Cadence, Proximity). Documented as intentionally unsupported at the D-Bus level in `docs/bluez_interface_properties.md` (Sprint 5E).
 
@@ -10078,7 +14323,7 @@ for client-side SIM reading.
 
 #### BZ-24: Mesh ProvisionAgent1 OOB Hooks (MEDIUM)
 
-**BlueZ API** (`workDir/bluez/doc/mesh-api.txt`): `ProvisionAgent1` methods: `PrivateKey`, `PublicKey`, `DisplayString`, `DisplayNumeric`, `PromptNumeric`, `PromptStatic`, `Cancel`. Properties: `Capabilities`, `OutOfBandInfo`, `URI`.
+**BlueZ API** (`bluez/doc/mesh-api.txt`): `ProvisionAgent1` methods: `PrivateKey`, `PublicKey`, `DisplayString`, `DisplayNumeric`, `PromptNumeric`, `PromptStatic`, `Cancel`. Properties: `Capabilities`, `OutOfBandInfo`, `URI`.
 
 **BLEEP status**: COMPLETE. `InteractiveProvisionAgent` in `mesh/interactive_provision_agent.py` with `MeshIOHandler` pattern (CLI + auto-accept); `bleep mesh {join,provision,reprovision}` CLI in `modes/mesh_provision.py`; `Capabilities`/`OutOfBandInfo` configurable via constructor (Sprint 5C: BZ-24b, Sprint 5D: BZ-24a/c).
 
@@ -10143,9 +14388,9 @@ Works **without** an active `StartDiscovery` session once bluetoothd activates t
 **Detailed Sprint 4 Implementation Plan**
 
 Reference docs:
-- API: `workDir/BlueZDocs/org.bluez.AdvertisementMonitor.rst`
-- Manager API: `workDir/BlueZDocs/org.bluez.AdvertisementMonitorManager.rst`
-- Reference impl: `workDir/BlueZScripts/example-adv-monitor` (404 lines)
+- API: `BlueZDocs/org.bluez.AdvertisementMonitor.rst`
+- Manager API: `BlueZDocs/org.bluez.AdvertisementMonitorManager.rst`
+- Reference impl: `BlueZScripts/example-adv-monitor` (404 lines)
 
 Architecture overview:
 - The client (BLEEP) registers an **application root path** with `AdvertisementMonitorManager1.RegisterMonitor(app_root)` on the adapter.
@@ -10383,8 +14628,16 @@ For completeness, these BlueZ interfaces/features were verified as **fully imple
   - [x] Create database maintenance utilities
   - [x] Document database schema and optimization techniques
 
-- [ ] **Automatic PIN Code Storage and Retrieval**
-  - [ ] **Phase 1: Database Schema Extension** (2-4 hours)
+- [x] **Automatic PIN Code Storage and Retrieval — DONE 2026-10-14 (schema v29).**
+  `device_pin_codes` table + `core/observations/_pin_codes.py` (candidate ranking by net success);
+  `DatabaseIOHandler` (dbuslayer/agent_io.py, scenario-aware legacy vs ssp_passkey) wired into
+  `create_agent(use_database_pin=)` + `pair --use-database-pin`; **explicit** storage via
+  `pair --store-pin` / `db pin-code --set` and **auto-store on brute success** (closes F4+FW3);
+  management CLI `db pin-code(s)`; PINs masked by default (also fixed pre-existing cleartext leaks).
+  Plaintext at rest (single-user DB) with a `pin_enc` forward-compat column. Tests:
+  `test_pin_codes_db.py`, `test_pin_storage_integration.py`.
+  Original spec (as-built differs: v8→v29, dbuslayer paths, dedicated DatabaseIOHandler):
+  - [x] **Phase 1: Database Schema Extension** (2-4 hours)
     - [ ] Add `device_pin_codes` table to observation database schema
       - [ ] Columns: `mac` (TEXT, FK to devices), `pin_code` (TEXT, encrypted or plain based on security requirements), `pin_type` (TEXT: "legacy", "ssp_passkey"), `source` (TEXT: "user_entered", "auto_detected", "stored_from_pairing"), `last_used` (DATETIME), `success_count` (INT), `failure_count` (INT), `ts` (DATETIME)
       - [ ] Indexes: `idx_device_pin_codes_mac`, `idx_device_pin_codes_last_used`
@@ -10626,6 +14879,19 @@ For completeness, these BlueZ interfaces/features were verified as **fully imple
        - Service accepts RFCOMM connections when phone is awake/unlocked, but uses unknown proprietary protocol
        - Probe result: [SILENT] after ~5s — no initial banner or handshake from remote
        - `copen 5` + `craw` → `str:HELO send` → 9B sent, no response from device
+       - **Re-confirmed 2026-10-07** (source-bound via hci0; see
+         `bleep/docs/menura/profiles/samsung_sm_g891a.capability_acceptance_2026-10-07.md` §2.9): RFCOMM ch5 accepts
+         the connection; passive 4s silent; plaintext probes (`\r\n`/`AT\r`/`HELLO`/`0x02`)
+         → no response; a SAP-style framed probe (16-bit BE len + "nudge") → no response,
+         **no peer reset, still writable** ⇒ **no error oracle** for blind fuzzing.
+       - **Identity (research):** matches the **Samsung Accessory Protocol (SAP)** family —
+         RFCOMM-based, named **sessions**, **level-1 frame = 16-bit BE length + CRC16
+         (Linux-kernel poly) + payload**, services addressed by string name, handshake opens
+         a named session ("nudge") and the peer opens back ("data"); crypto/handshake vary by
+         lib version. Refs: XDA "Figuring out Samsung Accessory Protocol internals"; Samsung/
+         Tizen SAP docs. ⇒ **confirmed capture-driven RE candidate** (capture the Samsung
+         Flow/Smart-Switch client handshake; dissect len+CRC16 + service names; then
+         `protocols/sap.py` framer + `cicservice` suite).
        - Gap: No protocol dissector — only raw RFCOMM I/O via copen/csend/crecv/craw
        - Gap: No dedicated command suite (e.g. `cicservice`) for structured interaction
        - Gap: Phone screen must be awake for RFCOMM channel to accept connections
@@ -10640,7 +14906,7 @@ For completeness, these BlueZ interfaces/features were verified as **fully imple
            - Samsung Accessory SDK: https://developer.samsung.com/galaxy/accessory
            - BlueZ vendor UUID discussion: https://github.com/bluez/bluez/issues/963
    [ ] Catalog other vendor-specific SDP services observed during field testing
-       - BT DIAG (UUID 0x1101, Samsung/LG) — diagnostic serial channel, already observed on 14:89:FD:31:8A:7E
+       - BT DIAG (UUID 0x1101, Samsung/LG) — diagnostic serial channel, already observed on AA:BB:CC:DE:00:09
        - SPPSERVICE3 (`b4a9d6a0-b2e3-4e40-976d-a69f167ea895`) — Samsung, Bixby-related
        - SPPSERVICE4 / SMEP (`f8620674-a1ed-41ab-a8b9-de9ad655729d`) — Samsung proprietary protocol
        [ ] Add observed vendor UUIDs to `bleep/bt_ref/constants.py` as they are discovered
@@ -10661,7 +14927,7 @@ For completeness, these BlueZ interfaces/features were verified as **fully imple
     [ ] Add BT_SECURITY socket option support to RFCOMM connections
         - Currently `bleep/ble_ops/classic/connect.py:classic_rfccomm_open()` opens a raw
           RFCOMM socket with no security level set — the kernel applies its own defaults.
-        - BlueZ userspace demonstrates the correct pattern in `workDir/bluez/btio/btio.c`:
+        - BlueZ userspace demonstrates the correct pattern in `bluez/btio/btio.c`:
             - `set_sec_level()` (lines 453–494): sets `SOL_BLUETOOTH` / `BT_SECURITY` on the
               socket before `connect()`; falls back to `SOL_RFCOMM` / `RFCOMM_LM` when the
               kernel returns `ENOPROTOOPT`.
@@ -10669,13 +14935,13 @@ For completeness, these BlueZ interfaces/features were verified as **fully imple
               `BT_SECURITY_MEDIUM` → `AUTH | ENCRYPT`, `BT_SECURITY_HIGH` → `AUTH | ENCRYPT | SECURE`.
             - `rfcomm_set()` (lines 763–774): applies security + central role before use.
             - `rfcomm_connect()` (lines 746–761): plain `connect()` after security is configured.
-        - BlueZ profile defaults from `workDir/bluez/src/profile.c`:
+        - BlueZ profile defaults from `bluez/src/profile.c`:
             - `ext_set_defaults()` (line 2174–2180): defaults external profiles to `BT_IO_SEC_MEDIUM`.
             - OPP explicitly sets `BT_IO_SEC_LOW` (lines 2111–2118).
-            - OBEX client (`workDir/bluez/obexd/client/bluetooth.c`, lines 104–122) uses `BT_IO_SEC_LOW`.
-        - Security constants from `workDir/bluez/lib/bluetooth.h` (lines 52–61):
+            - OBEX client (`bluez/obexd/client/bluetooth.c`, lines 104–122) uses `BT_IO_SEC_LOW`.
+        - Security constants from `bluez/lib/bluetooth.h` (lines 52–61):
             - `BT_SECURITY` = 4, levels: SDP=0, LOW=1, MEDIUM=2, HIGH=3, FIPS=4.
-        - RFCOMM LM constants from `workDir/bluez/lib/rfcomm.h` (lines 40–46):
+        - RFCOMM LM constants from `bluez/lib/rfcomm.h` (lines 40–46):
             - `RFCOMM_LM` = 0x03, `RFCOMM_LM_AUTH` = 0x0002, `RFCOMM_LM_ENCRYPT` = 0x0004,
               `RFCOMM_LM_SECURE` = 0x0020.
         - Implementation approach:
@@ -10693,12 +14959,14 @@ For completeness, these BlueZ interfaces/features were verified as **fully imple
 
 **Context**: The MAP specification allows varied folder hierarchies across devices — some devices use a deep structure (`telecom/msg/{inbox,draft,sent,outbox,deleted}`) while others store messages directly in `telecom/`.  Currently, when a user requests `list_messages("telecom")` on a device with the deep structure, the remote MAS returns OBEX "Bad Request" because `telecom/` is a structural folder, not a message container.  The CLI now provides helpful recovery hints (see Fix 2 in MAP CLI Folder Enumeration Fix below), but does not auto-descend.
 
-**Proposed approach**:
-- [ ] In `list_messages()`, catch "Bad Request" from `ListMessages` on the first attempt
-- [ ] When caught, call `walk_folder_tree()` from the current position to discover leaf subfolders
-- [ ] Re-issue `ListMessages` against each discovered leaf folder, aggregating results
-- [ ] Tag each returned message with its actual source folder path for caller disambiguation
-- [ ] Preserve existing behavior for leaf folders (no extra round-trips)
+**Approach** — ✅ **code DONE 2026-10-27** (`ble_ops/classic/map.py`; unit-tested with a fake
+session in `tests/test_map_navigation.py::TestListMessagesBadRequestFallback`). **Live sign-off
+against a deep-hierarchy MAS remains operator-gated.**
+- [x] In `list_messages()`, catch "Bad Request" from `ListMessages` on the first attempt
+- [x] When caught, call `walk_folder_tree()` from the current position to discover leaf subfolders (via new `_iter_leaf_paths()`)
+- [x] Re-issue `ListMessages` against each discovered leaf folder, aggregating results
+- [x] Tag each returned message with its actual `source_folder` path for caller disambiguation
+- [x] Preserve existing behavior for leaf folders (no extra round-trips; fallback only on the Bad-Request path)
 
 **Dependencies**: Requires the recursive `walk_folder_tree()` and `collect_leaf_paths()` utilities already in the operations layer.
 
@@ -10708,7 +14976,7 @@ For completeness, these BlueZ interfaces/features were verified as **fully imple
 
 ## BLEEP v3.0 Expansion Plan — API-Ready Architecture (2026-05-18) – COMPLETE (Phases 1–7 complete)
 
-**Origin**: Comprehensive audit of the entire `bleep/` codebase (176 Python files, ~69k functional LOC), `workDir/BlueZDocs/`, `workDir/BlueZScripts/`, internal documentation (61 `.md` files in `bleep/docs/`), refactoring lessons (`BLEEP_REFACTOR_LESSONS.md` §1-22), field notes (`Observations/field-notes-lessons-learned.md` L-1 through L-16), and both PRDs in `.taskmaster/docs/`.
+**Origin**: Comprehensive audit of the entire `bleep/` codebase (176 Python files, ~69k functional LOC), the BlueZ reference material and scripts, internal documentation (the `.md` files in `bleep/docs/`), refactoring lessons, field notes, and the project PRDs — the R&D source material is maintained at project level.
 
 **Goal**: Prepare BLEEP for use as a robust CLI/API toolset where the observation database and survey-mode output serve as primary structured-data surfaces, while all other modes retain full CLI terminal output and are progressively augmented with structured output capability following the proven Survey Mode pattern.
 
@@ -10739,11 +15007,11 @@ For completeness, these BlueZ interfaces/features were verified as **fully imple
 **Scope**: No behavioral changes. Fix documentation drift, remove non-functional packages, update stale metadata.
 
 - [x] **P1-1** Update `observation_db_schema.md` to reflect schema v11: document `aoi_analysis.pairing_profile`, `aoi_analysis.sdp_summary`, `aoi_analysis.post_pair_delta` columns added in v2.8.4
-- [x] **P1-2** Update `mesh/__init__.py` docstring line 4: change `workDir/bluez/doc/mesh-api.txt` (does not exist) to `workDir/BlueZDocs/mesh-api.txt`
+- [x] **P1-2** Update `mesh/__init__.py` docstring line 4: change `bluez/doc/mesh-api.txt` (does not exist) to `BlueZDocs/mesh-api.txt`
 - [x] **P1-3** Verify `dbus_documentation_index.md` path references: confirmed `timeout_manager.py` and `connection_pool.py` correctly live in `bleep/dbus/`, other files in `bleep/dbuslayer/` — no changes needed (paths were already correct)
 - [ ] ~~**P1-4**~~ **OUT OF SCOPE** — `README.md` is a project-root file, not within `bleep/` codebase.  URL corrected to `https://github.com/Mauddib28/bleep-tool.git` but modification was outside declared scope.
 - [x] **P1-5** Update `setup.py` version from `2.7.25` to match `bleep/__init__.py` (`2.8.4`)
-- [x] **P1-6** Update `.taskmaster/docs/bleep-refactor-gap-analysis-prd.txt`: mark debug mode, BLE CTF mode, advanced scanning modes, pairing/bonding, media support, Bluetooth Classic support as **implemented** (gap analysis is stale — these were completed in v2.7-v2.8)
+- [x] **P1-6** Update the project-level refactor gap-analysis PRD: mark debug mode, BLE CTF mode, advanced scanning modes, pairing/bonding, media support, Bluetooth Classic support as **implemented** (gap analysis is stale — these were completed in v2.7-v2.8)
 - [x] **P1-7** Update `README.refactor`: mark completion percentages as accurate or archive the file
 - [x] **P1-8** Update BZ gap summary table (this file, line ~4081): correct BZ-6/7 status to `**DONE** (Sprint 2)`, BZ-8 to `**DONE** (Sprint 1)`, BZ-11/12 to `**DONE** (Sprint 4)`
 - [ ] ~~**P1-9**~~ **REVERTED** — `bleep/gatt/` is NOT dead code; it is an intentional refactoring target for breaking up large BLE GATT files into smaller modules (≤300 LOC goal).  Package restored with updated docstring clarifying its purpose.
@@ -11101,7 +15369,7 @@ The 19 modes with inline implementation (1,811 lines) have no external `run()` e
 - Adapter guard logic is shared (all modes except `db`)
 - Banner print must be suppressible via `--quiet`/`--json` (from Phase 3)
 - MAC normalization is shared (applied to multiple arg fields before dispatch)
-- External docs reference `python -m bleep.cli` — ~~old `cli.py` kept as thin shim~~ resolved via `bleep/cli/__main__.py` (see implementation deviation below)
+- External docs reference `python -m bleep` — ~~old `cli.py` kept as thin shim~~ resolved via `bleep/cli/__main__.py` (see implementation deviation below)
 
 **Target structure**:
 ```
@@ -11165,14 +15433,14 @@ bleep/cli/
 - [x] **P6-B2** Move `main()`, `_rebuild_debug_argv()`, MAC normalization, adapter guard, banner, and global flag handling to `cli/main.py`
 - [x] **P6-B3** Extract dispatch table to `cli/dispatch.py` — 48 explicit mode branches + interactive fallback (402 lines; exceeds NFR-1 300-line target but cannot be split further without fragmenting the routing table)
 - [x] **P6-B4** Extract parser groups to `cli/parsers/*.py` one domain at a time (scan → explore → connect → gatt → classic → media → audio → pairing → db → survey → aoi → debug → utility → other)
-- [x] **P6-B5** Old `bleep/cli.py` removed — `bleep/cli/` package takes precedence; `bleep/cli/__main__.py` added for `python -m bleep.cli` support
+- [x] **P6-B5** Old `bleep/cli.py` removed — `bleep/cli/` package takes precedence; `bleep/cli/__main__.py` added for `python -m bleep` support
 - [x] **P6-B6** Verify `setup.py` entry point `bleep=bleep.cli:main` works via re-export
 - [x] **P6-B7** Verify `python -m bleep` works via `__main__.py` → `bleep.cli` → `bleep.cli.main`
-- [x] **P6-B8** Verify `python -m bleep.cli` works via `bleep/cli/__main__.py`
+- [x] **P6-B8** Verify `python -m bleep` works via `bleep/cli/__main__.py`
 
 **Verification gate**: PASSED — 704 passed, 28 skipped, 0 regressions.  All entry points verified: `bleep.cli:main`, `python -m bleep`, `python -m bleep.cli`, parser tests for multiple modes confirmed.  Old monolithic `cli.py` (2,964 lines) fully decomposed into `bleep/cli/` package (1,326 lines across 19 files) + 7 new mode modules (1,373 lines).  NFR-1 deviations: `dispatch.py` (402 lines — single routing table, unsplittable), `modes/classic_profiles.py` (688 lines — 8 profile handlers grouped by domain).
 
-**Implementation deviation from plan**: Old `bleep/cli.py` was deleted rather than kept as a shim, because the `bleep/cli/` package directory takes precedence over the file in Python's import resolution.  A `bleep/cli/__main__.py` was added to support `python -m bleep.cli` invocation.  The `bleep/cli/__init__.py` re-exports `main`, `parse_args`, and `_rebuild_debug_argv` for backward compatibility with existing tests and external callers.
+**Implementation deviation from plan**: Old `bleep/cli.py` was deleted rather than kept as a shim, because the `bleep/cli/` package directory takes precedence over the file in Python's import resolution.  A `bleep/cli/__main__.py` was added to support `python -m bleep` invocation.  The `bleep/cli/__init__.py` re-exports `main`, `parse_args`, and `_rebuild_debug_argv` for backward compatibility with existing tests and external callers.
 
 ---
 
@@ -11416,7 +15684,7 @@ Order: PREP-7A → PREP-7B → PREP-7C (7C depends on 7B for stable file content
 `bleep/modes/db.py`, `bleep/modes/aoi.py`, `bleep/modes/survey.py`.
 
 **Audit evidence**: All bugs have file:line citations against the codebase as of 2026-05-24.
-Verified against actual dry-run output in `workDir/BigMoves/recon_20260523_194935/`.
+Verified against actual dry-run output captured at project level.
 
 #### Phase 1 — Critical: AoI Report Identity & Scoring (BUG-1, BUG-2) — COMPLETE (2026-05-24)
 
@@ -11620,18 +15888,43 @@ are purely additive or fix existing logic without schema changes.
 - Enable rapid assessment of attack surface and interaction possibilities
 - Consolidate currently-separate data paths (GATT services table, SDP records, classic_services) into a unified device capability map
 
-**Planned deliverables**:
-- [ ] **SVC-1** `bleep device-report <MAC>` CLI command: query DB for all known services (GATT + Classic/SDP), resolve UUIDs to human-readable names, output structured summary (terminal + JSON)
-- [ ] **SVC-2** Ensure all scan paths (BLE enum, Classic SDP, survey) persistently store every discovered service UUID — verify no data is lost between CLI display and DB insertion
-- [ ] **SVC-3** Unified service map data structure: combine GATT `services` table + `classic_services` + `sdp_records` into a single device capability view with protocol source annotations
-- [ ] **SVC-4** Profile-to-functionality mapping: translate discovered UUIDs into plain-language descriptions of what the device can do (e.g., "Heart Rate Monitor", "Audio Sink (A2DP)", "File Transfer (OBEX FTP)")
+**Deliverables** — ✅ **DONE 2026-10-27** (`modes/device_report.py`, `cli/parsers/device_report.py`,
+registry row `device-report` cli-only, `cli_usage.md` entry, `tests/test_device_report.py`):
+- [x] **SVC-1** `bleep device-report <MAC>` CLI command: query DB for all known services (GATT + Classic/SDP), resolve UUIDs to human-readable names, output structured summary (terminal + JSON). Built on `get_device_detail` + `bt_ref.utils.get_name_from_uuid`.
+- [x] **SVC-2** Consumes all three persisted service surfaces (`services`/`classic_services`/`sdp_records`) so the report reflects every stored UUID regardless of discovery path. (Verification note: the scan paths already persist each surface; the report is the single consumer that unifies them.)
+- [x] **SVC-3** Unified service map keyed by canonical 128-bit UUID (`_canon_uuid` expands 16/32-bit short forms) with per-UUID protocol-source annotations (GATT/Classic/SDP) + access detail (GATT handle range, RFCOMM channel).
+- [x] **SVC-4** Profile-to-functionality mapping: `_CAPABILITY_HINTS` overlay turns well-known profiles into plain-language capabilities (e.g. "Audio streaming sink (A2DP)", "Hands-free telephony (HFP Hands-Free)"), falling back to the resolved UUID name.
+- [x] **SVC-5 (Gap 1, DONE 2026-10-28)** Version / Identity surface: `_build_version_identity` (pure) curates the persisted output of the whole version-detection stack (RV-4a DIS, RV-4b/RV-FUTURE-2 inference, RV-FUTURE-1/RV-4c Read-Remote-Version, PnP) into the report's new `version` block, rendered as a terminal "Version / Identity" section. Core spec version carries **explicit provenance** (`authoritative` iff `version_queried_at` set and not the inferred marker, else `inferred`) so a measured version is never confused with the `≥` lower bound; also controller manufacturer (`resolve_manufacturer_name`), decoded PnP vendor/product (`decode_pnp_id_vendor`, BT-SIG + USB-IF), and GATT DIS strings. Read-only, no new persistence/schema, no new exports. Tests `tests/test_device_report.py` (+7). Closes the presentation gap identified in the 2026-10-27 next-step findings.
 
 **Future dependency — SDP Tool Replacement**:
-- [ ] **SDP-1** Design and implement a native Python SDP inquiry capability to replicate and extend `sdptool` functionality at the low-level protocol layer
-- [ ] **SDP-2** Direct L2CAP SDP channel interaction (PSM 0x0001) for raw Service Discovery Protocol PDU exchange, independent of BlueZ `sdptool` binary
-- [ ] **SDP-3** Full SDP attribute parsing: Service Record Handle, Service Class ID List, Protocol Descriptor List, Browse Group List, Language Base Attribute ID List, Profile Descriptor List, all vendor-specific attributes
-- [ ] **SDP-4** SDP service browsing: hierarchical browse group traversal (Public Browse Root → subgroups → individual records)
-- [ ] **SDP-5** Integration with existing `bleep/ble_ops/classic/sdp.py` — extend or replace current `discover_services_sdp()` which currently shells out to `sdptool`
+> **Native SDP — Phase A DONE 2026-10-14** (`ble_ops/classic/sdp_native.py`: L2CAP PSM 0x0001
+> SDP client, data-element codec, ServiceSearchAttributeRequest + continuation, extractors,
+> graceful failure; `native_service_channel` is the `discover_service_channel` bug fix).
+> Live-validated across OnePlus/Samsung/PLT. Retiring `sdptool` from the default chain is deferred
+> pending native-lossless confidence across many devices.
+> Decisions accepted: S1 (A→B→C first), S2 (dbus→native→sdptool in `auto`), S3 (retire
+> sdptool once validated), S4 (re-implement from spec, cite BlueZ/pybluez). Phases B–F below.
+- [x] **SDP-1/SDP-2** native SDP inquiry + direct L2CAP PSM 0x0001 PDU exchange — **DONE**
+  (Phase A: client/codec/continuation, union default; multi-device live-validated, exceeds
+  sdptool on accessories).
+- [x] **SDP-3 — DONE 2026-10-14 (Phase E).** Native records carry `attributes` (every decoded
+  attribute id → lossless value) + `attribute_labels` (incl. Language Base, profile IDs via the
+  service class) — no information dropped vs sdptool. Live-verified.
+- [x] **SDP-4 — DONE 2026-10-14 (Phase E).** `_discover_raw` follows sub-browse-groups
+  (BrowseGroupDescriptor 0x1001 → GroupID) beyond PublicBrowseRoot on the same connection; the
+  union default already covers accessories that skip the public root. (Unit-tested; no lab device
+  uses sub-browse-groups, so the traversal path is not live-exercised.)
+- [x] **Phase D (adapter source-bind) — DONE 2026-10-14.** `l2cap_open(src=)` +
+  `SdpClient` resolves `--adapter`; live-validated hci0/hci1.
+- [ ] **Phase F — parity harness DONE; sdptool retirement DEFERRED (operator-gated).**
+  `sdp_native_parity(mac)` / `classic-enum --sdp-parity` compares native vs sdptool
+  (`native_lossless` verdict). **Retiring sdptool from the default path requires the operator to
+  confirm `native_lossless=True` across dozens of devices** (not doable with the 3 lab targets).
+  Validated so far: Samsung 11=11, PLT 8 vs 1 (native loses nothing) — both lossless.
+- [x] **SDP-5 — DONE 2026-10-14 (Phases B–C).** `native_discover_legacy` emits the legacy
+  record dict; `"native"` wired into the `discover_services_sdp` source chain (dbus→native→
+  sdptool in `auto`; single + `merge`); `discover_service_channel()` reimplemented native-first
+  (closes the G1 bug). Live-validated. **Phase F (retire sdptool from the default) remains.**
 
 **Notes**:
 - This work is related to but distinct from Phase 2 (DB persistence gaps) — Phase 2 ensures data reaches the DB; this work ensures the data is queryable as a coherent capability summary
@@ -11819,22 +16112,229 @@ no new system-level requirements.
 
 #### Future Work (Stretch Goals)
 
-- [ ] **RV-4c** LL_VERSION_IND capture via btmon passive monitoring:
+- [x] **RV-4c** LL_VERSION_IND capture via btmon passive monitoring (**DONE 2026-10-27**):
   - During LE connection, the link layer exchanges `LL_VERSION_IND` PDUs containing
-    the remote controller's Core Spec version — this is the BLE equivalent of Classic's
-    HCI Read Remote Version
-  - Implementation requires: background `btmon` subprocess, real-time event parsing,
-    MAC correlation (btmon shows handles, not MACs directly)
-  - Deferred: complex integration with low incremental value given GATT DIS + LE
-    features inference already cover the BLE version detection use case
-  - Potential approach: `subprocess.Popen(["btmon", "--write", tmpfile])` during connect,
-    parse `LL_VERSION_IND` from tmpfile post-connect
-- [ ] **RV-FUTURE-1** `btmgmt` fallback for `query_remote_version()`:
-  - `hcitool` is deprecated in BlueZ >5.50; `btmgmt` provides equivalent functionality
-  - Add `_query_remote_version_btmgmt()` as secondary code path when hcitool unavailable
-- [ ] **RV-FUTURE-2** Integrate `infer_min_bt_version_from_le_features()` into passive scan enrichment:
+    the remote controller's Core Spec version — the BLE equivalent of Classic's HCI
+    Read Remote Version.
+  - ✅ **Premise refined:** `btmon` is a passive observer of the HCI *monitor* channel,
+    so it surfaces the remote version two ways: **(1)** the HCI *Read Remote Version
+    Information Complete* event (reliably visible whenever the host issues
+    Read_Remote_Version — BR/EDR **and** LE), and **(2)** the `LL_VERSION_IND` LL control
+    PDU (visible on controllers/drivers that forward LE LL PDUs to the monitor). The
+    implementation parses **both** so capture works regardless of which the platform
+    exposes.
+  - ✅ Implemented in `ble_ops/classic/version.py`:
+    - **Pure parser** `parse_btmon_remote_versions(text)` (exported): correlates the
+      connection **handle → MAC** via Connection-Complete events, extracts version from
+      either carrier, ignores a non-success HCI status, first-record-wins on duplicates.
+      Fully offline unit-tested (`tests/test_remote_version.py::TestParseBtmonRemoteVersions`).
+    - **Capture method** `_query_remote_version_btmon(address, adapter)`: runs
+      `btmon -i <adapter>` for a bounded window (`BLEEP_REMOTE_VERSION_BTMON_SECS`,
+      default 8, clamp 1–60), parses, returns the target's record. Passive (the exchange
+      must occur in the window), **privileged** (btmon needs `CAP_NET_RAW`), **opt-in** via
+      `BLEEP_REMOTE_VERSION_BTMON=1`. All failures degrade to `None` with a debug log.
+  - ✅ **Integrated into the RV-FUTURE-1 configurable chain** as the `btmon` method — a
+    version source (authoritative when it captures), **excluded from the default order**
+    (passive+privileged), selectable via `methods=["btmon"]` or
+    `BLEEP_REMOTE_VERSION_METHODS=…,btmon`. So an operator can obtain an authoritative LE
+    Core version with `query_remote_version(mac, adapter, methods=["btmon"])` run across an
+    LE connection — "configurable use as appropriate". Persistence rides the existing
+    `classic_enum` upsert path (authoritative version ⇒ sets `version_queried_at`).
+  - ✅ **LE enum wiring DONE 2026-10-28 (Gap 2):** `ble_ops/le/scan.py::_capture_le_remote_version`
+    is an **opt-in** hook in the connected enum path (`_base_enum` STEP 2c) that reuses this chain
+    while the ACL link is up — `hci_socket` actively triggers Read_Remote_Version on the live LE
+    handle, `btmon`/`bluetoothctl` supplement — persisting an authoritative `bt_spec_version`
+    (overwrites the RV-FUTURE-2 inferred marker). Off by default (`BLEEP_LE_REMOTE_VERSION=1`),
+    LE-appropriate method defaults (excludes `hcitool`), fully guarded. Tests
+    `tests/test_le_remote_version_capture.py` (+9). Live validation still operator-gated (privilege +
+    hardware) — see **VV&A plan (2026-10-27)** below (AC-G2-*).
+- [x] **RV-FUTURE-1** Modern fallbacks for `query_remote_version()` (DONE 2026-10-27):
+  - ⚠️ **Premise corrected:** the original note assumed `btmgmt` could replace `hcitool info`.
+    It cannot — the BlueZ management API exposes **no** Read-Remote-Version command (`btmgmt`
+    only manages the local controller/connections: `info`/`extinfo`/`conn-info`/`con`/`pair`/…).
+    Verified against `btmgmt` 5.87.
+  - ✅ Implemented a **configurable method chain** in `ble_ops/classic/version.py`
+    (`query_remote_version(address, adapter, methods=...)`), merging partial results:
+    - **(A) graceful hcitool-absence** — clear actionable diagnostic; callers fall back to the
+      passive LE-features inference (RV-FUTURE-2) + GATT DIS. `classic_enum` now consumes the
+      merged result safely (version fields + `version_queried_at` only on an authoritative read;
+      PnP persisted when parsed).
+    - **(C) `bluetoothctl info`** — unprivileged PnP/identity capture (Name/Class/Modalias →
+      `pnp_vendor_source`/`pnp_vendor_id`/`pnp_product_id`/`pnp_product_version`). No LMP version.
+    - **(B) raw-HCI `Read_Remote_Version`** — authoritative but **privileged + active**, opt-in via
+      `BLEEP_REMOTE_VERSION_HCI_SOCKET=1`; the pure event parser is unit-tested, socket I/O is
+      best-effort/guarded (live sign-off operator-gated).
+  - Order configurable via `methods=` or `BLEEP_REMOTE_VERSION_METHODS` (default
+    `hcitool,bluetoothctl,hci_socket`); once a version source yields `lmp_version`, no second
+    active probe is issued. Offline tests in `tests/test_remote_version.py` (bluetoothctl parse,
+    HCI event parser, method resolution, orchestrator merge/graceful).
+- [x] **RV-FUTURE-2** Integrate `infer_min_bt_version_from_le_features()` into passive scan enrichment:
   - During BLE scanning, if AD type 0x27 (LE Supported Features) is present in
     advertising data, infer minimum BT version and persist `bt_spec_version` on device record
+  - ✅ **Dissection half DONE 2026-10-27**: `analysis/adv_dissect.py::dissect_advertisement`
+    surfaces `summary.min_bt_version` when AD 0x27 is present (`tests/test_adv_dissect.py`).
+  - ✅ **Persistence half DONE 2026-10-27**: `core/observations/_devices.py::promote_inferred_bt_version`
+    gap-fills `bt_spec_version` (marked `≥ … (inferred from LE features)`, never clobbers an
+    authoritative LMP-queried value, never sets `version_queried_at`), hooked into the scan persist
+    path (`ble_ops/le/scan.py`). Offline round-trip tests in
+    `tests/test_remote_version.py::TestPromoteInferredBtVersion`.
+  - ⏳ **Live end-to-end validation operator-pending**: a BT-5 advertiser emitting AD 0x27 →
+    `scan` → verify `bt_spec_version` gap-filled. Software path fully tested offline.
+
+---
+
+## VV&A plan — Item E classifier feed + RV-4c btmon capture (2026-10-27)
+
+> **Scope.** Manual **V**erification, **V**alidation & **A**cceptance for the two items
+> shipped 2026-10-27: the community-UUID **classifier feed** (Item E) and the **RV-4c**
+> passive btmon remote-version capture. Software paths are fully covered by offline
+> automated tests (below); the **live** steps are **operator-gated** (hardware + privilege)
+> and are flagged with forewarning per the project ROE. No step fabricates data — every
+> expected value is read back from the tool/DB, not asserted blind.
+
+### Part 0 — Triple-pass review of the *completed* work (done 2026-10-27, re-confirmed)
+
+- **Pass 1 (surface/compile):** full targeted suite green under the private D-Bus
+  (`test_remote_version` + `test_device_report` + `test_uuid_translation` + `test_adv_dissect`
+  + all parity gates = 1063 passed/4 skipped); import of `bleep` clean. Census regenerated
+  (383 modules / **1309** exports, +1 = `parse_btmon_remote_versions`).
+- **Pass 2 (logic/invariants):** RV-FUTURE-1 chain — first-wins merge, single active version
+  read (`have_version` short-circuit), per-method exception isolation, graceful empty-result
+  diagnostic; RV-FUTURE-2 — gap-fill only (never clobbers authoritative, no `version_queried_at`);
+  device-report UUID hardening keyed off `bt_ref.constants` (MAP 0x1132/0x1133/0x1134 corrected);
+  community seed merged with `setdefault` (inline/operator always win).
+- **Pass 3 (provenance/ROE):** inferred vs authoritative `bt_spec_version` distinguishable
+  (`version_queried_at IS NULL` + `≥ … (inferred…)` marker); no PII in reports; no AI-attribution
+  footer (commits made via `git commit-tree`/`update-ref`); origin/main = `39528f1` (clean),
+  local ahead by `15c8eff` (RV-FUTURE-1, footer-free).
+
+### Part 1 — Item E classifier feed
+
+**Automated (CI, no hardware) — DONE/green:**
+- `tests/test_classifier_community_feed.py` (+9): ANCS/AMS/Nordic-DFU advertised ⇒ STRONG
+  `LE_ADVERTISING_DATA`; community-only device ⇒ `_classify_le` True / `_classify_classic`
+  False; lower-case UUID still matches; NUS not double-counted (vendor-UART owns it);
+  provenance tag `community_catalogue`; unknown UUID ⇒ no community evidence; feed identical
+  to `load_community_uuids()` (no drift).
+
+**Operator live validation (optional, no special privilege):**
+1. *Forewarning:* this performs a **passive LE scan** of ambient devices — no connection,
+   no pairing, no writes.
+2. Place a Nordic dev-kit running `ble_nus` (NUS) **or** any iOS device advertising ANCS
+   in range. Run `bleep scan --transport le --analyze` (or `survey`).
+3. **Acceptance AC-E1:** the device's classification shows `le` with reasoning containing
+   *"LE advertising/service-data heuristic matched"*; `--json` evidence includes a
+   `community_le_service` item with `evidence_source="community_catalogue"` and the matched UUID.
+4. **Acceptance AC-E2 (no regression):** a known Classic-only device in the same scan still
+   classifies `classic`/`dual` (community feed adds only LE evidence, never Classic).
+
+### Part 2 — RV-4c btmon passive capture
+
+**Automated (CI, no hardware) — DONE/green:**
+- `TestParseBtmonRemoteVersions` (+7): LE HCI-event form, BR/EDR HCI-event form,
+  `LL_VERSION_IND` PDU form, failed-status ignored, version-without-known-handle skipped,
+  first-record-wins on duplicate, empty/noise ⇒ `{}`.
+- `TestBtmonCaptureMethod` (+4): gate-off never spawns btmon; gate-on + btmon absent ⇒ None;
+  mocked capture parses the target; non-matching MAC ⇒ None.
+- `TestMethodResolution::test_btmon_not_in_default_chain`: opt-in only, selectable explicitly.
+
+**Operator live validation (REQUIRES PRIVILEGE + HARDWARE — forewarned):**
+1. ⚠️ *Forewarning:* `btmon` needs `CAP_NET_RAW`/root (monitor socket); the authoritative
+   read is **active** on the host side (issues Read_Remote_Version across a live connection).
+   Run on an operator-controlled adapter against an operator-owned peer only.
+2. Preconditions: `which btmon` present; `export BLEEP_REMOTE_VERSION_BTMON=1`
+   (optional `BLEEP_REMOTE_VERSION_BTMON_SECS=12`).
+3. **LE path (AC-RV4c-1):** while an LE connection to the target is being established/enumerated
+   (so the version exchange falls inside the window), call
+   `query_remote_version("<MAC>", "hci0", methods=["btmon"])`. Expect a dict with
+   `method="btmon"`, `btmon_source` in `{hci_event, ll_version_ind}`, a plausible
+   `lmp_version`/`lmp_spec`, and (if present) `manufacturer_name`.
+4. **Cross-check (AC-RV4c-2):** compare `lmp_spec` against the GATT DIS / LE-features
+   inference already persisted for that MAC — they must not contradict (btmon is
+   authoritative; inference is a `≥` lower bound).
+5. **BR/EDR parity (AC-RV4c-3):** run `btmon -i hci0` in one terminal and `hcitool info <MAC>`
+   in another; confirm the *Read Remote Version Information Complete* event appears and that
+   `parse_btmon_remote_versions(<captured text>)` yields the same `lmp_version` as `hcitool info`.
+6. **Persistence (AC-RV4c-4):** with `BLEEP_REMOTE_VERSION_METHODS=btmon` set, run
+   `bleep classic-enum <MAC>` across a connection; verify the `devices` row gets
+   `bt_spec_version` **with** `version_queried_at` set (authoritative), *not* the inferred marker.
+7. **Negative (AC-RV4c-5):** with `BLEEP_REMOTE_VERSION_BTMON` unset, confirm the `btmon`
+   method is a no-op (no spawn, chain unaffected).
+
+### Rollback / blast radius
+- Both features are **additive and guarded**: Item E only *adds* LE evidence (cannot flip a
+  device to Classic/unknown); RV-4c's btmon method is off by default and every failure path
+  returns `None`. Reverting = drop `_COMMUNITY_LE_SERVICE_UUIDS`/its loop and the four btmon
+  symbols + registry entry; no schema or default-behaviour change.
+
+### Part 4 — Gap 1 (device-report SVC-5) + Gap 2 (LE authoritative version) — added 2026-10-28
+
+**Gap 1 (device-report version/identity surface) — automated, DONE/green:**
+- `tests/test_device_report.py` (+7): authoritative vs inferred provenance, USB/BT-SIG PnP decode,
+  DIS strings, empty-when-no-data, end-to-end over a temp DB, terminal render.
+- **Operator spot-check (optional, no privilege):** `device-report <MAC>` on a device with a
+  persisted version shows the "Version / Identity" block with the correct provenance tag.
+
+**Gap 2 (authoritative LE Core-version capture) — automated, DONE/green:**
+- `tests/test_le_remote_version_capture.py` (+9): gate default-off + no-probe-when-off,
+  LE-appropriate method defaults (hcitool excluded), env-override precedence, default-adapter
+  fallback, probe-exception guarded, empty-result no-upsert, **authoritative overwrites inferred**
+  (temp-DB round-trip), PnP-only does not set a version.
+
+**Gap 2 operator live validation (REQUIRES PRIVILEGE + HARDWARE — forewarned ⚠️):**
+1. ⚠️ *Forewarning:* `hci_socket` is an **active** host-side probe (issues Read_Remote_Version on
+   the live LE handle) and needs `CAP_NET_RAW`/root; operator-owned adapter/peer only.
+2. Preconditions: `export BLEEP_LE_REMOTE_VERSION=1 BLEEP_REMOTE_VERSION_HCI_SOCKET=1`.
+3. **AC-G2-1 (authoritative persist/overwrite):** on an LE device that previously only had an
+   inferred `≥ …` version, `bleep enum-scan <LE-MAC>` → `device-report <MAC>` shows the version
+   flipped to `authoritative` with `version_queried_at` set.
+4. **AC-G2-2 (off by default):** with `BLEEP_LE_REMOTE_VERSION` unset, the same enum issues no
+   version probe and leaves `bt_spec_version`/provenance unchanged (no-op).
+5. **AC-G2-3 (enum never broken):** force a probe failure (e.g. gate on but no privilege) and
+   confirm enumeration still completes and persists services/classification normally.
+6. **AC-G2-4 (provenance flip):** cross-check `device-report` provenance vs GATT DIS — the
+   authoritative Core version must not contradict the DIS firmware/software tier.
+
+### CAP_NET_RAW remediation surface (`caps` + `scripts/grant_net_raw.sh`) — DONE 2026-10-28
+
+Addresses the recurring operator question "how do I add `CAP_NET_RAW` to my user?" — which is a
+misconception: Linux capabilities attach to **executables** (file caps, `setcap`) or **processes**
+(ambient/root), never to a user account. BLEEP needs `CAP_NET_RAW` in two places: its own Python
+raw-socket paths (`hci_socket` RV-FUTURE-1, HCI monitor/capture RV-4c, SCO/ISO/L2CAP/BNEP) and the
+external tools it shells out to (`btmon`, `l2ping`); `btmgmt`/`hcitool` need `CAP_NET_ADMIN`.
+
+- [x] **Detection (additive, `core/capabilities.py`):** `net_raw_capable()` (CapEff bit 13, deduped
+  with `user_channel_capable()` via shared pure `_capeff_from_status()`), pure `parse_getcap_caps()`,
+  `net_raw_status()` (process + resolved-interpreter + per-tool file caps), `net_raw_remediation()`
+  (ordered least-privilege lines). Best-effort, never raise, no mutation.
+- [x] **`bleep caps` (cli-only):** `modes/caps.py` + `cli/parsers/caps.py`, registered in
+  `capability_registry.py`; terminal + `--json`. Read-only; no radio contact, no host change.
+- [x] **`--check-env` row:** `print_capability_summary` prints a `Privilege:` line + pointer.
+- [x] **`scripts/grant_net_raw.sh`:** `check`/`grant`/`revert`, idempotent + reversible (records
+  prior caps, restores exactly), resolves realpaths, default targets `btmon`/`l2ping`, Python
+  interpreter opt-in (`--python`) with a security warning. Mirrors `le_audio_host_setup.sh`; never
+  touches `bleep/` code.
+- [x] **Tests:** `tests/test_net_raw_caps.py` (+21). Full suite green (5107 pass; only the 2 known
+  D-Bus env artifacts fail). Parity gates green. Census 383→385 module files.
+
+**Operator live VV&A (REQUIRES ROOT — forewarned ⚠️, offline-safe otherwise):**
+1. **AC-CAP-1 (detect):** `bleep caps` on an unprivileged shell lists each tool's cap state and the
+   `setcap` commands; `bleep caps --json` carries `process`, `tools`, `python`, `remediation`.
+2. **AC-CAP-2 (grant idempotent):** `sudo bash scripts/grant_net_raw.sh grant btmon` sets the cap
+   (`getcap` shows `cap_net_raw`); re-running reports a no-op; `bleep caps` flips `btmon=ok`.
+3. **AC-CAP-3 (capability effective):** with `btmon` granted, RV-4c `BLEEP_REMOTE_VERSION_BTMON=1`
+   `query_remote_version(..., methods=["btmon"])` runs **unprivileged** and returns version data.
+4. **AC-CAP-4 (revert exact):** `sudo bash scripts/grant_net_raw.sh revert` restores the prior caps
+   (none → `setcap -r`); `getcap` and `bleep caps` show the pre-grant state; state file cleared.
+5. **AC-CAP-5 (footgun gated):** the Python interpreter is granted **only** with `--python` and a
+   printed security warning; the default `grant` does not touch it.
+
+### Rollback / blast radius (Gap 1 + Gap 2 + caps)
+- Gap 1 is read-only presentation (drop the `version` block + renderer); Gap 2 is off by default
+  and fully guarded (drop `_capture_le_remote_version` + its STEP-2c call). The `caps` surface is
+  read-only detection + a standalone operator script (drop `modes/caps.py`, its parser/registry
+  entry, the `--check-env` row, and `scripts/grant_net_raw.sh`). None changes schema or default
+  behaviour.
 
 ---
 
@@ -11881,7 +16381,7 @@ no new system-level requirements.
 
 > **CONTEXT.** A new USB Bluetooth antenna was attached and profiled live before any
 > code change. Controller: **Realtek RTL8761B/BU**, USB `6655:8771`, `hci0`
-> BD `10:A5:62:E1:5C:1A`, **HCI/LMP 5.1**, dual-mode (`<LE and BR/EDR>`), roles
+> BD `AA:BB:CC:DE:00:08`, **HCI/LMP 5.1**, dual-mode (`<LE and BR/EDR>`), roles
 > `central`+`peripheral`, EDR + eSCO 2/3 Mbps, `<SCO link>`/`<CVSD>`/`<transparent SCO>`,
 > mgmt settings `powered bondable ssp br/edr le secure-conn wide-band-speech`,
 > `LEAdvertisingManager1` `SupportedInstances=4` + secondary PHYs `1M/2M/Coded`.
@@ -11924,7 +16424,7 @@ no new system-level requirements.
 > `media_stream.py` (only docstring examples); `_cycle_device_connection` acts on the
 > adapter-correct path; new + existing tests green. Triple-pass review (correctness /
 > integration / runtime) completed with no detrimental effects to other components.
-> **Live verification (2026-08-11, hci0 + DS220 A2DP sink `53:4A:52:FE:01:38`).** With a
+> **Live verification (2026-08-11, hci0 + DS220 A2DP sink `AA:BB:CC:DE:00:16`).** With a
 > real bonded A2DP transport (`.../dev_53_4A_52_FE_01_38/sep1/fd0`):
 > `_resolve_device_path()`, `_device_path()`, and `_collect_media_objects()` all returned
 > the live `/org/bluez/hci0/dev_53_4A_52_FE_01_38` (read from `GetManagedObjects()`, not a

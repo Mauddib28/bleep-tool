@@ -12,16 +12,16 @@ The AOI mode is a powerful feature in BLEEP for systematically analyzing multipl
 
 ```bash
 # Scan devices from a JSON file
-python -m bleep.cli aoi targets.json
+python -m bleep aoi targets.json
 
 # Scan devices from multiple files
-python -m bleep.cli aoi targets1.json targets2.json
+python -m bleep aoi targets1.json targets2.json
 
 # Use the --file option for a single file
-python -m bleep.cli aoi --file targets.json
+python -m bleep aoi --file targets.json
 
 # Adjust delay between device scans
-python -m bleep.cli aoi targets.json --delay 5.0
+python -m bleep aoi targets.json --delay 5.0
 ```
 
 ## Advanced Usage
@@ -34,19 +34,19 @@ AOI mode now integrates with BLEEP's observation database, providing a unified s
 
 ```bash
 # Use database for storage when scanning (no files)
-python -m bleep.cli aoi scan targets.json --db-only
+python -m bleep aoi scan targets.json --db-only
 
 # Analyze a device and store results in database
-python -m bleep.cli aoi analyze --address 00:11:22:33:44:55
+python -m bleep aoi analyze --address 00:11:22:33:44:55
 
 # Disable database for a specific operation
-python -m bleep.cli aoi analyze --address 00:11:22:33:44:55 --no-db
+python -m bleep aoi analyze --address 00:11:22:33:44:55 --no-db
 
 # Generate report using database data
-python -m bleep.cli aoi report --address 00:11:22:33:44:55
+python -m bleep aoi report --address 00:11:22:33:44:55
 
 # List devices from database
-python -m bleep.cli aoi list
+python -m bleep aoi list
 ```
 
 Database integration is enabled by default for all operations. Use the `--no-db` flag to disable it when needed.
@@ -55,7 +55,7 @@ Database integration is enabled by default for all operations. Use the `--no-db`
 
 ```bash
 # Explicitly use the scan subcommand
-python -m bleep.cli aoi scan targets.json --delay 5.0
+python -m bleep aoi scan targets.json --delay 5.0
 ```
 
 The scan operation:
@@ -72,6 +72,12 @@ The scan operation:
   `aoi analyze`)
 - `--deep` — attempt pairing + post-pair re-enumeration (invasive; see the
   pairing note under [Analyze Subcommand](#analyze-subcommand))
+- `--pair-teardown` — with `--deep`: after the post-pair re-enumeration captures its
+  delta, remove the host-side bond the pair probe created (`RemoveDevice`), so a
+  multi-target deep run does not accumulate stale bonds (which degrade *subsequent*
+  enumeration). **Default off** — the bond is otherwise left in place. Best-effort; clears
+  only the host-side bond (the peer-side key is untouched). Recorded as
+  `pairing_profile.torn_down` in the device data. (`[3.7.89]`)
 - `--timeout SECS` — per-device timeout (default 30s); bounds the LE
   connect/service-resolution phase as well as SDP/pairing
 - `--refresh-scan SECS` — before enumerating, run a `SECS`-second discovery scan
@@ -81,7 +87,7 @@ The scan operation:
   (default `hci0`). Honoured by `scan`, `--refresh-scan`, `--deep` pairing, and
   `--then-aoi` from survey. A missing or not-ready controller fails with
   `require_adapter` rather than silently falling back to `hci0`.
-- `--connectionless` — use connectionless SDP (`l2ping` + `sdptool`) for Classic
+- `--connectionless` — use connectionless SDP for Classic: a native, unprivileged `classic_l2ping` reachability probe (BlueZ `l2ping` binary still selectable) gating a native SDP query (`sdptool` kept as a fallback source)
   enumeration instead of opening a full BR/EDR connection
 - `--db-only` — store results only in the observation database, skipping the
   file-based `~/.bleep/aoi/` directory
@@ -89,24 +95,24 @@ The scan operation:
 
 ```bash
 # Scan, then analyze each device inline, with a longer per-device timeout
-python -m bleep.cli aoi scan targets.json --analyze --timeout 60
+python -m bleep aoi scan targets.json --analyze --timeout 60
 
 # Repopulate the adapter cache with a 15s discovery scan before enumerating
-python -m bleep.cli aoi scan targets.json --refresh-scan 15
+python -m bleep aoi scan targets.json --refresh-scan 15
 
 # Enumerate via a second controller (e.g. after survey --enumerator hci1)
-python -m bleep.cli aoi scan targets.json --adapter hci1
+python -m bleep aoi scan targets.json --adapter hci1
 
 # Use connectionless SDP for Classic targets
-python -m bleep.cli aoi scan targets.json --connectionless
+python -m bleep aoi scan targets.json --connectionless
 ```
 
 ### Analyze Subcommand
 
 ```bash
 # Analyze a specific device
-python -m bleep.cli aoi analyze --address 00:11:22:33:44:55 --deep
-python -m bleep.cli aoi analyze --address 00:11:22:33:44:55 --timeout 60
+python -m bleep aoi analyze --address 00:11:22:33:44:55 --deep
+python -m bleep aoi analyze --address 00:11:22:33:44:55 --timeout 60
 ```
 
 The analyze operation performs comprehensive security analysis:
@@ -129,7 +135,7 @@ The `--deep` flag enables more thorough analysis, and `--timeout` adjusts the an
 
 ```bash
 # List all saved AOI devices
-python -m bleep.cli aoi list
+python -m bleep aoi list
 ```
 
 The list operation:
@@ -141,19 +147,19 @@ By default, seeded/test-fixture MACs (e.g. `AA:BB:CC:DD:EE:*`) are **excluded**
 from `list` and `report` output. Pass `--include-synthetic` to include them:
 
 ```bash
-python -m bleep.cli aoi list --include-synthetic
+python -m bleep aoi list --include-synthetic
 ```
 
 ### Report Subcommand
 
 ```bash
 # Generate a report for a single device
-python -m bleep.cli aoi report --address 00:11:22:33:44:55 --format markdown
-python -m bleep.cli aoi report --address 00:11:22:33:44:55 --format json --output device_report.json
+python -m bleep aoi report --address 00:11:22:33:44:55 --format markdown
+python -m bleep aoi report --address 00:11:22:33:44:55 --format json --output device_report.json
 
 # Generate an aggregate report for ALL analyzed devices
-python -m bleep.cli aoi report --all --format markdown
-python -m bleep.cli aoi report --all --format json -o aggregate.json
+python -m bleep aoi report --all --format markdown
+python -m bleep aoi report --all --format json -o aggregate.json
 ```
 
 The report operation generates detailed security reports:
@@ -167,13 +173,13 @@ The report operation generates detailed security reports:
 
 ```bash
 # Export a specific device's data
-python -m bleep.cli aoi export --address 00:11:22:33:44:55 --output device_data.json
+python -m bleep aoi export --address 00:11:22:33:44:55 --output device_data.json
 
 # Export all devices' data
-python -m bleep.cli aoi export --output export_dir
+python -m bleep aoi export --output export_dir
 
 # Export without using the database
-python -m bleep.cli aoi export --address 00:11:22:33:44:55 --output device_data.json --no-db
+python -m bleep aoi export --address 00:11:22:33:44:55 --output device_data.json --no-db
 ```
 
 The export operation:
@@ -186,13 +192,13 @@ The export operation:
 
 ```bash
 # Import AoI data from files to database
-python -m bleep.cli aoi db import [--address 00:11:22:33:44:55]
+python -m bleep aoi db import [--address 00:11:22:33:44:55]
 
 # Export AoI data from database to files
-python -m bleep.cli aoi db export [--address 00:11:22:33:44:55]
+python -m bleep aoi db export [--address 00:11:22:33:44:55]
 
 # Synchronize database and files (bidirectional)
-python -m bleep.cli aoi db sync
+python -m bleep aoi db sync
 ```
 
 The database operations:

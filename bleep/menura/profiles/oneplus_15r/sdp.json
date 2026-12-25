@@ -1,0 +1,52 @@
+{
+  "name": "oneplus-15r",
+  "source": "live classic-enum --sdp-source all --analyze --version-info 2026-10-08 (OnePlus 15R, CPH2771, 78:ED:BC:23:67:96, Qualcomm v001D); see bleep/docs/menura/profiles/oneplus_15r.enumeration_2026-10-08.md",
+  "summary": {
+    "sdp_records": 21,
+    "rfcomm_records": 9,
+    "rfcomm_channels": [3, 4, 5, 6, 7, 12, 18, 19, 26],
+    "bluez_advertised_only": ["0x0000", "0x1133"]
+  },
+  "device_id": {
+    "vendor_id_source": "bluetooth_sig",
+    "vendor_id": "0x001D",
+    "product_id": "0x0000",
+    "version": "0x0000",
+    "modalias": "bluetooth:v001Dp0000d0000",
+    "note": "Vendor 0x001D = Qualcomm (SIG company id 29); PnP/DeviceID record 0x1200"
+  },
+  "services": [
+    {"name": "Generic Attribute (GATT)", "uuid16": "0x1801", "transport": "le", "rfcomm_channel": null, "captured": true},
+    {"name": "Generic Access (GAP)", "uuid16": "0x1800", "transport": "le", "rfcomm_channel": null, "captured": true},
+    {"name": "A2DP Source", "uuid16": "0x110A", "transport": "l2cap", "rfcomm_channel": null, "profile_version": "0x0103", "captured": true},
+    {"name": "AVRCP (AV Remote Control)", "uuid16": "0x110E", "transport": "l2cap", "rfcomm_channel": null, "profile_version": "0x0104", "captured": true},
+    {"name": "AVRCP Target", "uuid16": "0x110C", "transport": "l2cap", "rfcomm_channel": null, "profile_version": "0x0106", "captured": true},
+    {"name": "Headset Audio Gateway", "uuid16": "0x1112", "transport": "rfcomm", "rfcomm_channel": 3, "profile_version": "0x0102", "captured": true},
+    {"name": "Handsfree Audio Gateway", "uuid16": "0x111F", "transport": "rfcomm", "rfcomm_channel": 4, "profile_version": "0x0109", "captured": true},
+    {"name": "PAN NAP", "uuid16": "0x1116", "transport": "l2cap", "rfcomm_channel": null, "profile_version": "0x0100", "captured": true},
+    {"name": "PAN User (PANU)", "uuid16": "0x1115", "transport": "l2cap", "rfcomm_channel": null, "profile_version": "0x0100", "captured": true},
+    {"name": "Message Access Server (MAP MAS)", "uuid16": "0x1132", "transport": "rfcomm", "rfcomm_channel": 26, "profile_version": "0x0104", "captured": true},
+    {"name": "Telephony and Media Audio Service (LE Audio TMAS)", "uuid16": "0x1855", "transport": "le", "rfcomm_channel": null, "captured": true},
+    {"name": "Phonebook Access Server (PBAP PSE)", "uuid16": "0x112F", "transport": "rfcomm", "rfcomm_channel": 19, "profile_version": "0x0102", "captured": true},
+    {"name": "Object Push (OPP)", "uuid16": "0x1105", "transport": "rfcomm", "rfcomm_channel": 12, "profile_version": "0x0102", "captured": true},
+    {"name": "PnP / Device Identification", "uuid16": "0x1200", "transport": "sdp", "rfcomm_channel": null, "captured": true}
+  ],
+  "vendor_services": [
+    {"name": "InSecureAFP", "uuid": "a49eee15-cb06-495c-9f4f-bb80a90cdf00", "transport": "rfcomm", "rfcomm_channel": 5, "captured": true},
+    {"name": "SecureAFP", "uuid": "a49eaa15-cb06-495c-9f4f-bb80a90cdf00", "transport": "rfcomm", "rfcomm_channel": 6, "captured": true},
+    {"name": "InSecureAFP", "uuid": "a49ecc15-cb06-495c-9f4f-bb80a90cdf00", "transport": "rfcomm", "rfcomm_channel": 7, "captured": true},
+    {"name": "NearbySharing (Microsoft)", "uuid": "a82efa21-ae5c-3dde-9bbc-f16da7b16c5a", "transport": "rfcomm", "rfcomm_channel": 18, "captured": true},
+    {"name": "vendor 0xBB15", "uuid16": "0xBB15", "transport": "unknown", "rfcomm_channel": null, "captured": true, "note": "16-bit vendor UUID; companion of the AFP services (shared '15' suffix)"},
+    {"name": "vendor 0xAFAF", "uuid16": "0xAFAF", "transport": "unknown", "rfcomm_channel": null, "captured": true},
+    {"name": "vendor 0xAA15", "uuid16": "0xAA15", "transport": "unknown", "rfcomm_channel": null, "captured": true}
+  ],
+  "anomalies": [
+    {"kind": "bluez-advertised-no-record", "uuid": "00000000-0000-0000-0000-000000000000",
+     "note": "the all-zero UUID is present in BlueZ Device1.UUIDs but has NO SDP record (a BlueZ UUID-list artifact, not a device SDP record). Corrects the earlier 'null SDP record' description."},
+    {"kind": "bluez-advertised-no-record", "uuid16": "0x1133",
+     "note": "MAP Message Notification Server (MNS) advertised by BlueZ but no SDP record returned; MNS is typically registered on the client side when a MAP session opens."},
+    {"kind": "unusual-profile-versions",
+     "note": "SDP profile versions read high for several profiles (e.g. 0x111F=0x0109 -> HFP v1.9, 0x110C=0x0106); flagged LOW by --analyze; retained as device ground truth."}
+  ],
+  "notes": "Fully capture-driven from the 2026-10-08 SDP completion re-probe (classic-enum --sdp-source all --analyze --version-info). All 9 RFCOMM channels and all UUIDs are live-confirmed (captured:true). The register-time consumer (honeypot SDP-record presentation) is future functional work."
+}

@@ -55,17 +55,37 @@ def _add_pair_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentPar
                         help="BlueZ IO capability for the pairing agent")
     parser.add_argument("--timeout", type=int, default=60,
                         help="Pairing timeout in seconds")
+    # v29: automatic PIN/passkey storage & retrieval (opt-in).
+    parser.add_argument("--use-database-pin", dest="use_database_pin", action="store_true",
+                        default=False,
+                        help="Consult the observation DB for a stored PIN/passkey for the target "
+                             "first (falls back to --pin/--passkey/prompt on a miss)")
+    parser.add_argument("--store-pin", dest="store_pin", action="store_true", default=False,
+                        help="On a successful pairing, persist the PIN/passkey that worked to the "
+                             "observation DB for reuse (explicit; off by default)")
     return parser
 
 
 def register(subparsers, _subparser_map):
-    pair_parser = subparsers.add_parser("pair", help="Pair with a Bluetooth device")
+    pair_parser = subparsers.add_parser(
+        "pair", help="Pair with a Bluetooth device",
+        description="Pair (bond) with a Bluetooth device through a registered agent: check or "
+                    "reset an existing bond, supply a --pin/--passkey or pair interactively, and "
+                    "optionally brute-force the PIN/passkey.")
     pair_parser.add_argument("address", help="Target Bluetooth MAC address")
     _add_pair_arguments(pair_parser)
+    from bleep.core.pairing_opts import (
+        add_pair_robustness_arguments, add_connect_robustness_arguments)
+    add_pair_robustness_arguments(pair_parser)
+    add_connect_robustness_arguments(pair_parser)   # post-pair connect robustness / F1 toggle
     pair_parser.add_argument("--adapter", default="hci0",
                              help="Adapter name (default: hci0)")
 
-    agent_parser = subparsers.add_parser("agent", help="Run pairing agent")
+    agent_parser = subparsers.add_parser(
+        "agent", help="Run pairing agent",
+        description="Register and run a BlueZ pairing agent (org.bluez.Agent1) to service "
+                    "incoming pairing requests — PIN/passkey prompts, confirmations, and "
+                    "authorizations.")
     agent_parser.add_argument("--mode", dest="agent_mode",
                               choices=["simple", "interactive", "enhanced", "pairing"],
                               default="simple", help="Agent mode: simple, interactive, enhanced, or pairing")
@@ -76,6 +96,10 @@ def register(subparsers, _subparser_map):
     agent_parser.add_argument("--no-auto-accept", dest="auto_accept", action="store_false",
                               default=True,
                               help="Prompt for pairing confirmation instead of auto-accepting (for enhanced and pairing agents)")
+    agent_parser.add_argument("--use-database-pin", dest="use_database_pin", action="store_true",
+                              default=False,
+                              help="Consult the observation DB for a stored PIN/passkey before "
+                                   "prompting (v29; opt-in)")
     agent_parser.add_argument("--pair", metavar="MAC",
                               help="Pair with a device (only in pairing mode)")
     agent_parser.add_argument("--trust", metavar="MAC",
@@ -94,4 +118,27 @@ def register(subparsers, _subparser_map):
                               help="Timeout for pairing operations (seconds)")
     agent_parser.add_argument("--status", action="store_true",
                               help="Check BLEEP agent registration status")
+    # W-BO1: one-command "accept an inbound (phone-initiated) bond". Composes the
+    # already-present discoverable + pairable + per-adapter alias + auto-accept agent
+    # (the bundle previously assembled ad hoc only inside hid-attach), WITH
+    # restore-on-exit, decoupled from the HID server.
+    agent_parser.add_argument("--receive", action="store_true",
+                              help="Accept an inbound (phone-initiated) bond: make --adapter "
+                                   "discoverable+pairable with an auto-accept agent until Ctrl-C "
+                                   "(or --receive-timeout), then restore adapter state on exit. "
+                                   "The BlueZ-side path for phone-initiated Secure-Connections "
+                                   "pairing (+ CTKD).")
+    agent_parser.add_argument("--alias", default=None, metavar="NAME",
+                              help="With --receive: set the adapter's friendly name (Alias) on "
+                                   "THIS --adapter only for the receive window (restored on exit).")
+    agent_parser.add_argument("--receive-timeout", type=int, default=0, metavar="S",
+                              help="With --receive: auto-exit after S seconds (0 = run until "
+                                   "Ctrl-C, the default).")
+    agent_parser.add_argument("--reset-peer", default=None, metavar="MAC",
+                              help="With --receive (F2): BEFORE opening the window, pre-clear the "
+                                   "host-side bond for this MAC on --adapter (RemoveDevice), so an "
+                                   "asymmetric stale bond does not trigger the LE 'Start Encryption "
+                                   "-> Authentication Failure (0x05)' retry churn when the phone "
+                                   "re-initiates. Explicit/opt-in, off by default; forget on the "
+                                   "PHONE too (the peer side). No-op if no such bond exists.")
     agent_parser.add_argument("--adapter", default="hci0", help="Adapter name (default: hci0)")

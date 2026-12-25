@@ -7,9 +7,9 @@ bidirectional data exchange.
 
 Reference docs
 --------------
-* ``workDir/BlueZDocs/org.bluez.ProfileManager.rst``
-* ``workDir/BlueZDocs/org.bluez.Profile.rst``
-* ``workDir/BlueZScripts/test-profile``
+* ``BlueZDocs/org.bluez.ProfileManager.rst``
+* ``BlueZDocs/org.bluez.Profile.rst``
+* ``BlueZScripts/test-profile``
 """
 
 from __future__ import annotations
@@ -65,18 +65,22 @@ class SppProfile(dbus.service.Object):
         on_connect: Optional[Callable] = None,
         on_disconnect: Optional[Callable] = None,
         on_release: Optional[Callable] = None,
+        log_tag: str = "SPP",
     ):
         super().__init__(bus, path)
         self._on_connect = on_connect
         self._on_disconnect = on_disconnect
         self._on_release = on_release
+        # Operator-facing log prefix; lets a reused registration (e.g. MNS)
+        # report under its own name instead of "[SPP]".
+        self._tag = log_tag
         self._fd: int = -1
 
     @dbus.service.method(
         _PROFILE_IFACE, in_signature="", out_signature="",
     )
     def Release(self) -> None:
-        print_and_log("[SPP] Profile released by BlueZ", LOG__DEBUG)
+        print_and_log(f"[{self._tag}] Profile released by BlueZ", LOG__DEBUG)
         if self._on_release:
             self._on_release()
 
@@ -87,7 +91,7 @@ class SppProfile(dbus.service.Object):
         self._fd = fd.take()
         props_str = ", ".join(f"{k}={v}" for k, v in properties.items())
         print_and_log(
-            f"[SPP] NewConnection: device={device} fd={self._fd} [{props_str}]",
+            f"[{self._tag}] NewConnection: device={device} fd={self._fd} [{props_str}]",
             LOG__GENERAL,
         )
         sock = socket.socket(fileno=os.dup(self._fd))
@@ -98,7 +102,7 @@ class SppProfile(dbus.service.Object):
         _PROFILE_IFACE, in_signature="o", out_signature="",
     )
     def RequestDisconnection(self, device: str) -> None:
-        print_and_log(f"[SPP] RequestDisconnection: device={device}", LOG__GENERAL)
+        print_and_log(f"[{self._tag}] RequestDisconnection: device={device}", LOG__GENERAL)
         if self._fd >= 0:
             try:
                 os.close(self._fd)
@@ -129,22 +133,28 @@ class SppManager:
         role: str = "server",
         require_auth: bool = True,
         auto_connect: bool = False,
+        features: Optional[int] = None,
         profile_path: str = _DEFAULT_PROFILE_PATH,
         on_connect: Optional[Callable] = None,
         on_disconnect: Optional[Callable] = None,
         on_release: Optional[Callable] = None,
+        log_tag: str = "SPP",
     ):
         if not _HAS_GLIB:
             raise NotSupportedError(
                 "SPP profile registration (PyGObject/python3-gi is required)"
             )
 
+        self._log_tag = log_tag
         self._uuid = uuid
         self._channel = channel
         self._name = name
         self._role = role
         self._require_auth = require_auth
         self._auto_connect = auto_connect
+        # Optional HFP/HSP SDP SupportedFeatures bitmap (Profile1 "Features"
+        # option) — lets BlueZ build a correct HFP-AG service record.
+        self._features = features
         self._profile_path = profile_path
         self._on_connect = on_connect
         self._on_disconnect = on_disconnect
@@ -174,6 +184,7 @@ class SppManager:
             on_connect=self._on_connect,
             on_disconnect=self._on_disconnect,
             on_release=self._handle_release,
+            log_tag=self._log_tag,
         )
 
         opts: Dict[str, Any] = {
@@ -184,12 +195,14 @@ class SppManager:
         }
         if self._channel is not None:
             opts["Channel"] = dbus.UInt16(self._channel)
+        if self._features is not None:
+            opts["Features"] = dbus.UInt16(self._features)
 
         manager_obj = self._bus.get_object(BLUEZ_SERVICE_NAME, "/org/bluez")
         manager = dbus.Interface(manager_obj, _PM_IFACE)
 
         print_and_log(
-            f"[SPP] Registering profile: uuid={self._uuid} role={self._role} "
+            f"[{self._log_tag}] Registering profile: uuid={self._uuid} role={self._role} "
             f"name={self._name} channel={self._channel or 'auto'}",
             LOG__GENERAL,
         )
@@ -205,7 +218,8 @@ class SppManager:
             target=self._loop.run, daemon=True, name="spp-glib-loop",
         )
         self._loop_thread.start()
-        print_and_log("[SPP] Profile registered – waiting for connections", LOG__GENERAL)
+        print_and_log(
+            f"[{self._log_tag}] Profile registered – waiting for connections", LOG__GENERAL)
 
     def unregister(self) -> None:
         """Unregister the SPP profile from BlueZ."""
@@ -229,7 +243,7 @@ class SppManager:
 
         self._registered = False
         self._profile = None
-        print_and_log("[SPP] Profile unregistered", LOG__GENERAL)
+        print_and_log(f"[{self._log_tag}] Profile unregistered", LOG__GENERAL)
 
     def _handle_release(self) -> None:
         self._registered = False

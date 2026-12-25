@@ -87,8 +87,10 @@ def multi_read_all(
                         if isinstance(val, (bytes, bytearray)):
                             try:
                                 _obs.insert_char_history(mac, svc_uuid, char_uuid, bytes(val), "read")  # type: ignore[attr-defined]
-                            except Exception:
-                                pass
+                            except Exception as exc:
+                                print_and_log(
+                                    f"[enum] {mac}: char-history write failed for {char_uuid} "
+                                    f"(value not recorded in DB): {exc}", LOG__DEBUG)
     return result
 
 # ---------------------------------------------------------------------------
@@ -113,6 +115,14 @@ def small_write_probe(
     zero = _to_bytearray([0x00])
     one = _to_bytearray([0x01])
 
+    # DB-9: persist verify read-backs to char_history (they reveal write-acceptance /
+    # landmine behaviour); previously only logged at DEBUG and lost.
+    try:
+        from bleep.core import observations as _obs  # type: ignore
+    except Exception:
+        _obs = None  # type: ignore
+    _mac = getattr(device, "address", None) or getattr(device, "get_address", lambda: None)()
+
     for svc_uuid, svc_data in mapping.items():
         for char_uuid, char_data in svc_data.get("chars", {}).items():
             # Skip descriptors (heuristic: char_uuid contains "desc" key alias)
@@ -129,6 +139,13 @@ def small_write_probe(
                     if verify:
                         val = device.read_characteristic(char_uuid)
                         print_and_log(f"[pokey-read ] {label} <= {val}", LOG__DEBUG)
+                        if _obs is not None and _mac and isinstance(val, (bytes, bytearray)):
+                            try:
+                                _obs.insert_char_history(_mac, svc_uuid, char_uuid, bytes(val), "read")  # type: ignore[attr-defined]
+                            except Exception as _hx:
+                                print_and_log(
+                                    f"[enum] {_mac}: char-history write failed for {char_uuid} "
+                                    f"(value not recorded in DB): {_hx}", LOG__DEBUG)
                 except Exception as exc:
                     print_and_log(f"[pokey-write] {label}: ERROR {exc}", LOG__DEBUG)
                 time.sleep(delay)
@@ -245,6 +262,7 @@ def multi_write_all(
                     verify=verify,
                     respect_roeng=respect_roeng,
                     landmine_map=landmine_map,
+                    svc_uuid=svc_uuid,  # DB-9: enables verify read-back persistence
                 )
                 write_res[label] = res
             except Exception as exc:
@@ -261,11 +279,16 @@ def brute_write_range(
     verify: bool = False,
     respect_roeng: bool = True,
     landmine_map: Optional[Dict[str, List[str]]] = None,
+    svc_uuid: Optional[str] = None,
 ) -> Dict[bytes, str]:
     """Write each payload to *char_uuid*.
 
     ``payloads`` is produced by ``build_payload_iterator``.
     Returns ``{payload: 'OK'|'ERROR:…'}`` mapping (payload as bytes key).
+
+    When *verify* is set and *svc_uuid* is supplied (as from :func:`multi_write_all`),
+    each post-write read-back is persisted to ``char_history`` — DB-9: previously the
+    verify read value was discarded.
     """
 
     if respect_roeng and landmine_map:
@@ -275,6 +298,15 @@ def brute_write_range(
 
     from bleep.ble_ops.le.ctf import _to_bytearray
 
+    _obs = None
+    _mac = None
+    if verify and svc_uuid:
+        try:
+            from bleep.core import observations as _obs  # type: ignore
+        except Exception:
+            _obs = None  # type: ignore
+        _mac = getattr(device, "address", None) or getattr(device, "get_address", lambda: None)()
+
     results: Dict[bytes, str] = {}
     for pl in payloads:
         ba = _to_bytearray(pl)
@@ -282,9 +314,16 @@ def brute_write_range(
             device.write_characteristic(char_uuid, ba)
             status = "OK"
             if verify:
-                _ = device.read_characteristic(char_uuid)
+                _val = device.read_characteristic(char_uuid)
+                if _obs is not None and _mac and isinstance(_val, (bytes, bytearray)):
+                    try:
+                        _obs.insert_char_history(_mac, svc_uuid, char_uuid, bytes(_val), "read")  # type: ignore[attr-defined]
+                    except Exception as _hx:
+                        print_and_log(
+                            f"[enum] {_mac}: char-history write failed for {char_uuid} "
+                            f"(value not recorded in DB): {_hx}", LOG__DEBUG)
             results[bytes(pl)] = status
         except Exception as exc:
             results[bytes(pl)] = f"ERROR: {exc}"
         time.sleep(delay)
-    return results 
+    return results

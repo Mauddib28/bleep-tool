@@ -4,7 +4,7 @@ The mesh daemon calls methods on this object to signal join completion or
 failure.  The application must also export ``org.freedesktop.DBus.ObjectManager``
 so the daemon can discover elements.
 
-Reference: ``workDir/bluez/doc/mesh-api.txt`` lines 848–924.
+Reference: ``bluez/doc/mesh-api.txt`` lines 848–924.
 """
 
 from __future__ import annotations

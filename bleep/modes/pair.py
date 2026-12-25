@@ -31,9 +31,8 @@ import dbus.mainloop.glib  # type: ignore[import-untyped]
 if TYPE_CHECKING:
     from bleep.core.output import OutputContext
 
-from bleep.core.log import print_and_log, LOG__GENERAL, LOG__DEBUG, LOG__AGENT
+from bleep.core.log import print_and_log, LOG__GENERAL, LOG__DEBUG, logging__enumeration_timeline
 from bleep.pairing import (
-    find_device_path,
     resolve_device_for_pair,
     remove_stale_bond,
     register_pair_agent,
@@ -75,7 +74,7 @@ def _build_arg_parser() -> argparse.ArgumentParser:
         default=True,
         help=(
             "Classic path only: skip the best-effort BlueZ "
-            "Device1.Connect() after SDP enumeration."
+            "Device1.Connect() after SDP enumeration"
         ),
     )
 
@@ -118,20 +117,22 @@ def _build_arg_parser() -> argparse.ArgumentParser:
 # Sub-handlers
 # ---------------------------------------------------------------------
 
-def _do_check(mac: str) -> int:
+def _do_check(mac: str, output=None) -> int:
     """Report pairing state and exit."""
     status = check_pair_status(mac)
     report_pair_status(mac, status)
+    if output is not None and not output.is_terminal:
+        output.emit_result({"event": "pair_check", "mac": mac, "status": status})
     return 0
 
 
-def _do_probe(mac: str, timeout: int, adapter_name: str = "hci0") -> int:
+def _do_probe(mac: str, timeout: int, adapter_name: str = "hci0", output=None) -> int:
     """Cycle IO capabilities to discover the device's auth requirements."""
     from bleep.dbuslayer.agent import attempt_downgrade_pair
     from bleep.dbuslayer.adapter import system_dbus__bluez_adapter as Adapter
 
     # #6: an already-bonded device makes every capability attempt return
-    # org.bluez.Error.AlreadyExists (workDir/bluez/src/error.c:btd_error_already_exists),
+    # org.bluez.Error.AlreadyExists (bluez/src/error.c:btd_error_already_exists),
     # which the probe would misreport as "requires explicit auth". Short-circuit
     # with an accurate message instead of cycling capabilities against a live bond.
     _status = check_pair_status(mac)
@@ -142,6 +143,9 @@ def _do_probe(mac: str, timeout: int, adapter_name: str = "hci0") -> int:
             "against an existing bond — run 'pair --reset' first to re-probe.",
             LOG__GENERAL,
         )
+        if output is not None and not output.is_terminal:
+            output.emit_result({"event": "pair_probe", "mac": mac,
+                                "skipped": "already_bonded", "status": _status})
         return 0
 
     adapter = Adapter(adapter_name)
@@ -171,6 +175,13 @@ def _do_probe(mac: str, timeout: int, adapter_name: str = "hci0") -> int:
     except Exception:
         pass
 
+    if output is not None and not output.is_terminal:
+        output.emit_result({"event": "pair_probe", "mac": mac,
+                            "success": result["success"],
+                            "capability": result.get("capability"),
+                            "auth_method": result.get("auth_method"),
+                            "attempts": result.get("attempts", [])})
+
     if result["success"]:
         print_and_log(f"[+] Paired successfully with '{result['capability']}' (auth: {result['auth_method']})", LOG__GENERAL)
         try:
@@ -188,15 +199,18 @@ def _do_probe(mac: str, timeout: int, adapter_name: str = "hci0") -> int:
         return 1
 
 
-def _do_brute(mac: str, args) -> int:
+def _do_brute(mac: str, args, output=None) -> int:
     """Run brute-force pairing."""
     from bleep.dbuslayer.pin_brute import (
         PinBruteForcer, pin_range, passkey_range, pins_from_file,
     )
 
     bus = dbus.SystemBus()
+    # M-1: honour --adapter (was always /org/bluez/hci0).
+    _pb_adapter = getattr(args, "adapter", None) or "hci0"
     bruteforcer = PinBruteForcer(
-        bus, delay=args.delay, max_attempts=args.max_attempts,
+        bus, adapter_path=f"/org/bluez/{_pb_adapter}",
+        delay=args.delay, max_attempts=args.max_attempts,
         timeout_per_attempt=args.timeout,
         lockout_cooldown=args.lockout_cooldown,
         max_lockout_retries=args.max_lockout_retries,
@@ -252,8 +266,20 @@ def _do_brute(mac: str, args) -> int:
     except Exception:
         pass
 
+    _value = (result.pin if result.pin is not None
+              else (f"{result.passkey:06d}" if result.passkey is not None else None))
+    if output is not None and not output.is_terminal:
+        output.emit_result({
+            "event": "pair_brute", "mac": mac,
+            "success": bool(result.success),
+            "value": _value if result.success else None,
+            "attempts": result.attempts,
+            "elapsed_seconds": round(result.elapsed_seconds, 1),
+            "errors": list(result.errors) if getattr(result, "errors", None) else [],
+        })
+
     if result.success:
-        value = result.pin if result.pin is not None else f"{result.passkey:06d}"
+        value = _value
         print_and_log(f"\n[+] FOUND: correct value for {mac} = {value}", LOG__GENERAL)
         print_and_log(f"[*] Discovered in {result.attempts} attempts ({result.elapsed_seconds:.1f}s)", LOG__GENERAL)
         print_and_log(f"[*] Use 'bleep pair {mac} --pin {value}' to pair with the discovered PIN", LOG__GENERAL)
@@ -265,8 +291,12 @@ def _do_brute(mac: str, args) -> int:
         return 1
 
 
-def _do_pair(mac: str, args) -> int:
+def _do_pair(mac: str, args, output=None) -> int:
     """Execute a single pairing attempt."""
+    def _emit(**fields):
+        if output is not None and not output.is_terminal:
+            output.emit_result({"event": "pair", "mac": mac, **fields})
+
     from bleep.dbuslayer.agent import PairingAgent
     from bleep.dbuslayer.agent_io import create_io_handler
     from bleep.dbuslayer.adapter import system_dbus__bluez_adapter as Adapter
@@ -279,10 +309,12 @@ def _do_pair(mac: str, args) -> int:
         if status["fully_bonded"]:
             print_and_log("[*] Device is already fully bonded – nothing to do", LOG__GENERAL)
             print_and_log("[*] Use --reset to force-remove the existing bond and re-pair", LOG__GENERAL)
+            _emit(success=True, skipped="already_bonded", status=status)
             return 0
         if not status["connected"]:
             print_and_log("[*] Device is already paired but not connected", LOG__GENERAL)
             print_and_log("[*] Use --reset to force-remove the existing bond and re-pair", LOG__GENERAL)
+        _emit(success=True, skipped="already_paired", status=status)
         return 0
 
     # Build IO handler
@@ -295,17 +327,29 @@ def _do_pair(mac: str, args) -> int:
     else:
         pin = args.pin if args.pin is not None else "0000"
         if args.passkey is not None:
+            # Mask the secret in logs (passkey is sensitive; the real value is still used).
             print_and_log(
-                f"[*] Pair target: {mac}  passkey: {args.passkey:06d}  capability: {args.cap}  timeout: {args.timeout}s",
+                f"[*] Pair target: {mac}  passkey: <{len(str(args.passkey))}-digit>  "
+                f"capability: {args.cap}  timeout: {args.timeout}s",
                 LOG__GENERAL,
             )
             io_handler = create_io_handler("auto", default_pin=pin, default_passkey=args.passkey)
         else:
             print_and_log(
-                f"[*] Pair target: {mac}  PIN: {pin}  capability: {args.cap}  timeout: {args.timeout}s",
+                f"[*] Pair target: {mac}  PIN: <{len(str(pin))}-digit>  "
+                f"capability: {args.cap}  timeout: {args.timeout}s",
                 LOG__GENERAL,
             )
             io_handler = create_io_handler("auto", default_pin=pin)
+
+    # v29 (opt-in): layer the DB-backed handler so a stored PIN/passkey is offered first and a
+    # miss falls through to the handler built above. The same object is held by the agent, so its
+    # `.offered` map is populated during pairing (used to confirm the winning PIN below).
+    if getattr(args, "use_database_pin", False):
+        from bleep.dbuslayer.agent_io import DatabaseIOHandler
+        io_handler = DatabaseIOHandler(fallback=io_handler)
+        print_and_log(f"[*] Consulting the observation DB for a stored PIN/passkey for {mac} "
+                      f"(--use-database-pin)", LOG__GENERAL)
 
     if not register_pair_agent(io_handler, args.cap):
         return 1
@@ -374,10 +418,18 @@ def _do_pair(mac: str, args) -> int:
     except Exception:
         pass
 
+    # Phase 4 (explicit, opt-in): on a confirmed success, persist the PIN/passkey that worked so
+    # it can be reused. The pair flow is synchronous, so `success` + the value used is the
+    # correlation — no PropertiesChanged watch needed.
+    if success and getattr(args, "store_pin", False):
+        _store_successful_pin(mac, agent)
+
     if not success:
         print_and_log(f"[-] Pairing with {mac} failed (see logs for details)", LOG__GENERAL)
+        _emit(success=False, trusted=set_trusted)
         return 1
 
+    _emit(success=True, trusted=set_trusted)
     print_and_log(f"[+] Paired with {mac} successfully", LOG__GENERAL)
 
     if not args.no_connect:
@@ -388,6 +440,31 @@ def _do_pair(mac: str, args) -> int:
         )
 
     return 0
+
+
+def _store_successful_pin(mac: str, agent) -> None:
+    """Persist the PIN/passkey that produced a successful pairing (``--store-pin``).
+
+    Reads the credential the **agent actually supplied** for this device (recorded at return time
+    by ``BlueZAgent._record_credential``), so it captures the real value whatever its source — a
+    ``--pin`` default, an interactively-entered PIN, or a DB-offered candidate. If no credential
+    method fired (Just Works / Numeric Comparison), nothing is stored — there is no secret to keep.
+    ``upsert`` is idempotent, so re-storing a DB-offered candidate just refreshes it; the
+    ``increment_pin_success`` then raises its rank. Best-effort — never breaks the pair result."""
+    try:
+        cred = agent.get_last_credential(mac) if hasattr(agent, "get_last_credential") else None
+        if not cred:
+            return                      # no PIN/passkey used (e.g. Just Works) → nothing to store
+        ptype, val = cred
+        if not val:
+            return
+        from bleep.core.observations import upsert_device_pin_code, increment_pin_success
+        upsert_device_pin_code(mac, str(val), pin_type=ptype, source="stored_from_pairing")
+        increment_pin_success(mac, str(val))
+    except Exception as exc:  # noqa: BLE001 — storage must never affect the pair outcome
+        print_and_log(
+            f"[pair] {mac}: PIN-success stat storage failed "
+            f"(pairing unaffected; stat not recorded): {exc}", LOG__DEBUG)
 
 
 def _post_pair_connect_cli(
@@ -416,7 +493,9 @@ def _post_pair_connect_cli(
     if transport in ("br-edr", "dual"):
         try:
             from bleep.ble_ops.classic.sdp import discover_services_sdp, build_svc_map
-            records = discover_services_sdp(mac)
+            # M-1b follow-up: honour --adapter (adapter_name was already threaded
+            # into this helper but the SDP discovery ran on the default controller).
+            records = discover_services_sdp(mac, adapter=adapter_name)
             svc_map = build_svc_map(records)
             rfcomm_count = sum(1 for v in svc_map.values() if v.get("channel") is not None)
             if svc_map:
@@ -442,7 +521,7 @@ def _post_pair_connect_cli(
             )
             device, mapping, _, _ = _connect_enum(mac, adapter_name=adapter_name)
             svc_count = len(mapping) if mapping else 0
-            print_and_log(f"[+] Connected to {mac} – {svc_count} GATT service(s) enumerated", LOG__GENERAL)
+            logging__enumeration_timeline(f"[+] Connected to {mac} – {svc_count} GATT service(s) enumerated")
         except Exception as exc:
             print_and_log(f"[*] BLE connect/enumerate failed: {exc}", LOG__DEBUG)
 
@@ -471,15 +550,15 @@ def run(args: argparse.Namespace, output: "OutputContext | None" = None) -> int:
     mac = args.address.strip().upper()
 
     if args.check:
-        return _do_check(mac)
+        return _do_check(mac, output)
 
     if args.probe:
-        return _do_probe(mac, args.timeout, getattr(args, "adapter", "hci0"))
+        return _do_probe(mac, args.timeout, getattr(args, "adapter", "hci0"), output)
 
     if args.brute or args.passkey_brute:
-        return _do_brute(mac, args)
+        return _do_brute(mac, args, output)
 
-    return _do_pair(mac, args)
+    return _do_pair(mac, args, output)
 
 
 def main(argv: list[str] | None = None) -> int:

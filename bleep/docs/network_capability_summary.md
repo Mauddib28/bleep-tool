@@ -212,9 +212,9 @@ are now **implemented** (2026-07-12): device-class capability helpers, module-le
 ## References
 
 - **[PAN connection analysis](pan_connection_analysis.md)** — BlueZ source code audit of D-Bus client lifetime, BNEP transport failure root-cause analysis, Agent Pairing comparison, and requirements checklist for a working NAP connection
-- **BlueZ Documentation**: `workDir/BlueZDocs/org.bluez.Network.rst`, `workDir/BlueZDocs/org.bluez.NetworkServer.rst`
-- **BlueZ Source**: `workDir/bluez/profiles/network/connection.c` (client), `workDir/bluez/profiles/network/server.c` (server)
-- **BlueZ Scripts**: `workDir/BlueZScripts/test-network`, `test-nap`
+- **BlueZ Documentation**: upstream BlueZ `org.bluez.Network` / `org.bluez.NetworkServer` documentation
+- **BlueZ Source**: `bluez/profiles/network/connection.c` (client), `bluez/profiles/network/server.c` (server)
+- **BlueZ Scripts**: `BlueZScripts/test-network`, `test-nap`
 - **Existing Patterns**: `bleep/dbuslayer/media.py` (media capability pattern)
 - **Device Helpers**: `bleep/dbuslayer/device_le.py` (media methods as reference)
 

@@ -18,6 +18,7 @@ VALUE_FORMAT_HELP = (
     "  Value formats:\n"
     "    hex:01ab23cd      - Hex-encoded bytes\n"
     "    str:hello         - UTF-8 string\n"
+    "    at:AT+CGSN        - AT command: latin-1 + trailing CR (0x0D)\n"
     "    file:/path/to/f   - Raw file contents\n"
     "    uint8:123         - 8-bit unsigned int\n"
     "    int8:-123         - 8-bit signed int\n"
@@ -49,6 +50,12 @@ def parse_value(value_str: str) -> Tuple[bytes, Optional[str]]:
                 return bytes.fromhex(clean), None
             if fmt == "str":
                 return val.encode(), None
+            if fmt == "at":
+                # AT command framing: latin-1 encode + a trailing carriage return (0x0D), matching the
+                # HFP probe's on-wire form (bleep/ble_ops/classic/hfp_client.py: (at + "\r").encode(
+                # "latin-1")). Lets csend/craw drive AT lines directly; additive — hex:/str:/plain are
+                # unchanged (the hex:...0d workaround still works).
+                return (val + "\r").encode("latin-1"), None
             if fmt == "file":
                 try:
                     with open(val, "rb") as fh:

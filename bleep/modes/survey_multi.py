@@ -480,10 +480,14 @@ def run_multi_collector(
             from bleep.dbuslayer.adv_collector import AdvMonitorOverlay
             import dbus
             bus = dbus.SystemBus()
+            _psinks = None
+            if getattr(args, "presence", False) or getattr(args, "presence_alert", False):
+                from bleep.dbuslayer.presence import build_presence_sinks
+                _psinks = build_presence_sinks(alert=getattr(args, "presence_alert", False))
             for session in sessions:
                 if session.transport == "bredr":
                     continue
-                ov = AdvMonitorOverlay(session.adapter_name)
+                ov = AdvMonitorOverlay(session.adapter_name, presence_sinks=_psinks)
                 try:
                     ov.start(bus=bus, extra_patterns=extra_patterns)
                     overlays.append((session, ov))

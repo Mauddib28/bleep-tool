@@ -38,6 +38,7 @@ __all__ = [
     "TrustManager",
     "create_agent",
     "ensure_default_pairing_agent",
+    "register_pairing_agent",
     "attempt_downgrade_pair",
 ]
 
@@ -45,12 +46,24 @@ __all__ = [
 # Helper functions
 # ---------------------------------------------------------------------------
 
+def _attempt_already_exists_paired(bus, device_path, error) -> bool:
+    """True if *error* is an ``AlreadyExists`` result from ``Pair()``.
+
+    BlueZ returns ``org.bluez.Error.AlreadyExists`` precisely because a bond for the device
+    **already exists**, so the pair is effectively a success — the device is already bonded.
+    (F5) This is authoritative on its own: it covers both the transient-then-complete retry race
+    AND an *orphaned* ``Device1`` whose live ``Paired`` property reads stale/false while the
+    kernel/BlueZ store still holds the bond (seen when a bonded peer's object was dropped by
+    auto-connect churn). We therefore do NOT require ``Device1.Paired`` to read true."""
+    return "already exists" in str(error).lower()
+
+
 def _format_dbus_error(exc: Exception) -> str:
     """Format a D-Bus exception as 'name: message' for concise logging.
-    
+
     If the exception is not a DBusException, returns str(exc).
     Follows the error handling pattern used throughout BLEEP.
-    
+
     Parameters
     ----------
     exc : Exception
@@ -287,6 +300,11 @@ class BlueZAgent(dbus.service.Object):
         # Agent method invocation tracking (for correlation with D-Bus monitoring)
         self._method_invocations: Dict[str, float] = {}  # method_name -> timestamp
         self._capabilities: str = "NoInputNoOutput"  # Will be set during registration
+        # v29: the credential this agent actually supplied per device, recorded at return time
+        # (mac -> (pin_type, value)). Captures the value whatever its source — a --pin default,
+        # an interactively-entered PIN, or a DB-offered candidate — so `pair --store-pin` persists
+        # what truly worked. Empty for Just Works / Numeric Comparison (no secret → nothing stored).
+        self._last_credential: Dict[str, tuple] = {}
         self.last_auth_method: Optional[str] = None  # Set by Request*/Display* handlers
         
         # CRITICAL: Log bus unique name for destination verification
@@ -312,7 +330,7 @@ class BlueZAgent(dbus.service.Object):
                 class_table = self.__class__._dbus_class_table
             else:
                 print_and_log(
-                    f"[!] WARNING: Agent class has no _dbus_class_table attribute - cannot verify method registration",
+                    "[!] WARNING: Agent class has no _dbus_class_table attribute - cannot verify method registration",
                     LOG__AGENT
                 )
                 class_table = None
@@ -353,7 +371,7 @@ class BlueZAgent(dbus.service.Object):
                         )
                     else:
                         print_and_log(
-                            f"[-] WARNING: Agent interface exists but has no methods - methods may not be registered",
+                            "[-] WARNING: Agent interface exists but has no methods - methods may not be registered",
                             LOG__AGENT
                         )
                 else:
@@ -379,7 +397,7 @@ class BlueZAgent(dbus.service.Object):
                     )
                 else:
                     print_and_log(
-                        f"[!] Class table is empty or None",
+                        "[!] Class table is empty or None",
                         LOG__AGENT
                     )
             
@@ -391,7 +409,7 @@ class BlueZAgent(dbus.service.Object):
                 )
             else:
                 print_and_log(
-                    f"[!] WARNING: Agent has no connection attribute",
+                    "[!] WARNING: Agent has no connection attribute",
                     LOG__AGENT
                 )
         except Exception as e:
@@ -458,12 +476,12 @@ class BlueZAgent(dbus.service.Object):
             verification_result = self._verify_method_registration()
             if not verification_result:
                 print_and_log(
-                    f"[!] WARNING: Agent method registration verification failed - methods may not be accessible via D-Bus",
+                    "[!] WARNING: Agent method registration verification failed - methods may not be accessible via D-Bus",
                     LOG__AGENT
                 )
             else:
                 print_and_log(
-                    f"[+] Agent method registration verified via D-Bus introspection",
+                    "[+] Agent method registration verified via D-Bus introspection",
                     LOG__AGENT
                 )
             
@@ -624,7 +642,25 @@ class BlueZAgent(dbus.service.Object):
         """
         expected_methods = self._get_expected_methods_for_capability(self._capabilities)
         return method_name in expected_methods
-        
+
+    def _record_credential(self, device, pin_type: str, value) -> None:
+        """Record the credential this agent just supplied for *device* (v29 store-pin support).
+        Keyed by MAC extracted from the D-Bus device path. Best-effort — never raises."""
+        try:
+            from bleep.dbuslayer.agent_io import _mac_of
+            mac = _mac_of(str(device))
+            if mac and value not in (None, ""):
+                self._last_credential[mac] = (pin_type, str(value))
+        except Exception:  # noqa: BLE001 — credential capture must never affect pairing
+            pass
+
+    def get_last_credential(self, mac):
+        """Return ``(pin_type, value)`` the agent last supplied for *mac*, or ``None`` (e.g. a
+        Just Works / Numeric-Comparison pairing where no PIN/passkey method fired)."""
+        if not mac:
+            return None
+        return getattr(self, "_last_credential", {}).get(str(mac).strip().upper())
+
     def _get_device_info(self, device_path):
         """Get device information for display purposes.
         
@@ -725,7 +761,10 @@ class BlueZAgent(dbus.service.Object):
                 LOG__AGENT
             )
             pin_code = self._io_handler.request_pin_code(device_info)
-            print_and_log(f"[+] PIN code provided for {device_info}: {pin_code}", LOG__AGENT)
+            # Mask the secret in logs (PIN is sensitive; the DB/agent still uses the real value).
+            _masked = f"<{len(str(pin_code))}-digit>" if pin_code else "<none>"
+            print_and_log(f"[+] PIN code provided for {device_info}: {_masked}", LOG__AGENT)
+            self._record_credential(device, "legacy", pin_code)  # for pair --store-pin
             return pin_code
         except AttributeError as e:
             error_msg = f"AttributeError in RequestPinCode: {e}"
@@ -753,7 +792,10 @@ class BlueZAgent(dbus.service.Object):
         
         try:
             passkey = self._io_handler.request_passkey(device_info)
-            print_and_log(f"[+] Passkey provided for {device_info}: {passkey:06d}", LOG__AGENT)
+            # Mask the secret in logs (passkey is sensitive; the real value is still returned).
+            print_and_log(f"[+] Passkey provided for {device_info}: <{len(str(passkey))}-digit>",
+                          LOG__AGENT)
+            self._record_credential(device, "ssp_passkey", f"{int(passkey):06d}")  # store-pin
             return dbus.UInt32(passkey)
         except Exception as e:
             print_and_log(f"[-] Passkey request error: {str(e)}", LOG__AGENT)
@@ -1110,91 +1152,134 @@ class PairingAgent(EnhancedAgent):
                 DEVICE_INTERFACE,
             )
 
-            # ---- async Pair() ------------------------------------------------
-            pair_result: Dict[str, Any] = {"done": False, "error": None}
+            # ---- async Pair() (one attempt) ----------------------------------
+            def _attempt_async_pair() -> Dict[str, Any]:
+                """Run one asynchronous Pair() + wait; return the result dict. Identical to the
+                original single-shot logic — factored so WI-5 can retry it (robust mode only)."""
+                pair_result: Dict[str, Any] = {"done": False, "error": None}
 
-            def _on_pair_reply():
-                print_and_log("[+] Pair() D-Bus reply received (success)", LOG__AGENT)
-                pair_result["done"] = True
+                def _on_pair_reply():
+                    print_and_log("[+] Pair() D-Bus reply received (success)", LOG__AGENT)
+                    pair_result["done"] = True
 
-            def _on_pair_error(exc):
-                print_and_log(f"[-] Pair() D-Bus error received: {exc}", LOG__AGENT)
-                pair_result["error"] = exc
-                pair_result["done"] = True
+                def _on_pair_error(exc):
+                    print_and_log(f"[-] Pair() D-Bus error received: {exc}", LOG__AGENT)
+                    pair_result["error"] = exc
+                    pair_result["done"] = True
 
-            print_and_log(
-                f"[*] Calling async Pair(): device_path={device_path}, timeout={timeout}s",
-                LOG__GENERAL,
-            )
-
-            device.Pair(
-                reply_handler=_on_pair_reply,
-                error_handler=_on_pair_error,
-                timeout=timeout * 1000,
-            )
-
-            # ---- wait for result ---------------------------------------------
-            # Detect whether a background GLib MainLoop is already iterating the
-            # default context.  If so, D-Bus dispatch is handled there and we
-            # only need to poll pair_result.  If not, we must iterate ourselves.
-            context = GLib.MainContext.default()
-            bg_loop_running = not context.acquire()
-            if not bg_loop_running:
-                context.release()
-
-            start_time = time.time()
-            log_interval = 5.0
-            next_log = start_time + log_interval
-
-            if bg_loop_running:
                 print_and_log(
-                    "[*] Background GLib MainLoop detected – polling for Pair() result",
+                    f"[*] Calling async Pair(): device_path={device_path}, timeout={timeout}s",
                     LOG__GENERAL,
                 )
-                while not pair_result["done"] and (time.time() - start_time < timeout):
-                    time.sleep(0.25)
-                    now = time.time()
-                    if now >= next_log:
-                        elapsed = now - start_time
-                        print_and_log(
-                            f"[*] Waiting for Pair() result… {elapsed:.0f}s elapsed",
-                            LOG__GENERAL,
-                        )
-                        next_log = now + log_interval
-            else:
-                # A temporary MainLoop is required for dbus-python to
-                # dispatch object-path handlers (RequestPinCode, etc.).
-                # context.iteration() only triggers message filters, not
-                # dbus.service.Object method handlers.  Confirmed via PoC
-                # that GLib.MainLoop().run() is the only reliable mechanism.
-                print_and_log(
-                    "[*] No background MainLoop – running temporary MainLoop for D-Bus dispatch",
-                    LOG__GENERAL,
+
+                device.Pair(
+                    reply_handler=_on_pair_reply,
+                    error_handler=_on_pair_error,
+                    timeout=timeout * 1000,
                 )
-                tmp_loop = GLib.MainLoop()
 
-                def _poll_result():
-                    nonlocal next_log
-                    if pair_result["done"]:
-                        tmp_loop.quit()
-                        return False
-                    now = time.time()
-                    if now - start_time >= timeout:
-                        tmp_loop.quit()
-                        return False
-                    if now >= next_log:
-                        print_and_log(
-                            f"[*] Waiting for Pair() result… {now - start_time:.0f}s elapsed",
-                            LOG__GENERAL,
-                        )
-                        next_log = now + log_interval
-                    return True
+                # ---- wait for result -----------------------------------------
+                # Detect whether a background GLib MainLoop is already iterating the
+                # default context.  If so, D-Bus dispatch is handled there and we
+                # only need to poll pair_result.  If not, we must iterate ourselves.
+                context = GLib.MainContext.default()
+                bg_loop_running = not context.acquire()
+                if not bg_loop_running:
+                    context.release()
 
-                GLib.timeout_add(100, _poll_result)
-                tmp_loop.run()
+                start_time = time.time()
+                log_interval = 5.0
+                next_log = start_time + log_interval
+
+                if bg_loop_running:
+                    print_and_log(
+                        "[*] Background GLib MainLoop detected – polling for Pair() result",
+                        LOG__GENERAL,
+                    )
+                    while not pair_result["done"] and (time.time() - start_time < timeout):
+                        time.sleep(0.25)
+                        now = time.time()
+                        if now >= next_log:
+                            elapsed = now - start_time
+                            print_and_log(
+                                f"[*] Waiting for Pair() result… {elapsed:.0f}s elapsed",
+                                LOG__GENERAL,
+                            )
+                            next_log = now + log_interval
+                else:
+                    # A temporary MainLoop is required for dbus-python to
+                    # dispatch object-path handlers (RequestPinCode, etc.).
+                    # context.iteration() only triggers message filters, not
+                    # dbus.service.Object method handlers.  Confirmed via PoC
+                    # that GLib.MainLoop().run() is the only reliable mechanism.
+                    print_and_log(
+                        "[*] No background MainLoop – running temporary MainLoop for D-Bus dispatch",
+                        LOG__GENERAL,
+                    )
+                    tmp_loop = GLib.MainLoop()
+
+                    def _poll_result():
+                        nonlocal next_log
+                        if pair_result["done"]:
+                            tmp_loop.quit()
+                            return False
+                        now = time.time()
+                        if now - start_time >= timeout:
+                            tmp_loop.quit()
+                            return False
+                        if now >= next_log:
+                            print_and_log(
+                                f"[*] Waiting for Pair() result… {now - start_time:.0f}s elapsed",
+                                LOG__GENERAL,
+                            )
+                            next_log = now + log_interval
+                        return True
+
+                    GLib.timeout_add(100, _poll_result)
+                    tmp_loop.run()
+                return pair_result
+
+            # WI-5: the interactive `bleep pair` stays SINGLE-SHOT by default (the known-good
+            # deployment). The robust retry engages ONLY when the operator explicitly asked
+            # (`--pair-retries N>=2`); `--quick-pair` and the unflagged default run exactly once.
+            from bleep.core import pairing_opts as _po
+            from bleep.dbuslayer.pair_retry import retry_async_pair
+            _robust = _po.robust_pairing_requested()
+            _max_attempts = _po.pair_retries() if _robust else 1
+
+            def _on_retry(attempt, maxa, delay):
+                print_and_log(
+                    f"[*] Transient pairing failure (attempt {attempt}/{maxa}); "
+                    f"retrying after {delay:.1f}s back-off (WI-5 robust)", LOG__GENERAL)
+
+            pair_result = retry_async_pair(
+                _attempt_async_pair, robust=_robust, max_attempts=_max_attempts,
+                on_retry=_on_retry)
 
             # ---- evaluate result ---------------------------------------------
             if pair_result["error"] is not None:
+                # AlreadyExists means BlueZ already holds a bond for this device — a success, not a
+                # failure (F5). Covers the transient-then-complete retry race AND an orphaned
+                # Device1 whose live Paired reads stale/false while the store holds the bond. Not
+                # gated on robust mode. Return True directly, bypassing the Paired verification
+                # below (which would wrongly fail on the orphaned object).
+                if _attempt_already_exists_paired(self._bus, device_path, pair_result["error"]):
+                    print_and_log(
+                        f"[+] {device_info} already bonded (BlueZ Pair() → AlreadyExists); "
+                        "treating as paired", LOG__GENERAL)
+                    if set_trusted:
+                        try:
+                            if self.trust_manager.set_trusted(device_path, True) and \
+                                    self.pairing_callbacks.get("device_trusted"):
+                                self.pairing_callbacks["device_trusted"](device_info)
+                        except Exception:  # noqa: BLE001 — trust is best-effort
+                            pass
+                    for _m in ("handle_bonding_start", "handle_pairing_success"):
+                        try:
+                            getattr(self._state_machine, _m)()
+                        except Exception:  # noqa: BLE001 — bookkeeping only
+                            pass
+                    return True
                 raise pair_result["error"]
 
             if not pair_result["done"]:
@@ -1252,8 +1337,10 @@ class PairingAgent(EnhancedAgent):
             return
         try:
             self._state_machine.handle_pairing_failed(error)
-        except Exception:
-            pass
+        except Exception as exc:
+            print_and_log(
+                f"[agent] pairing-failed dispatch to state machine raised "
+                f"(state may not reflect the failure): {exc}", LOG__DEBUG)
 
 
 class TrustManager:
@@ -1321,8 +1408,13 @@ class TrustManager:
             )
             
             return bool(props.Get(DEVICE_INTERFACE, "Trusted"))
-            
-        except dbus.exceptions.DBusException:
+
+        except dbus.exceptions.DBusException as exc:
+            # T-DBUS-1 (security-relevant): "could not read Trusted" must not masquerade as a
+            # confident "untrusted". Keep the safe default but log the cause at DEBUG.
+            print_and_log(
+                f"[agent] is_trusted({device_path}): Trusted read failed, reporting "
+                f"untrusted ({exc})", LOG__DEBUG)
             return False
             
     def get_trusted_devices(self):
@@ -1361,8 +1453,9 @@ class TrustManager:
             return []
 
 
-def create_agent(bus, agent_type="simple", capabilities="NoInputNoOutput", default=True, 
-              auto_accept=True, io_handler=None, storage_path=None, encryption_key=None):
+def create_agent(bus, agent_type="simple", capabilities="NoInputNoOutput", default=True,
+              auto_accept=True, io_handler=None, storage_path=None, encryption_key=None,
+              use_database_pin=False):
     """Create and register an agent of the specified type.
     
     Parameters
@@ -1408,7 +1501,15 @@ def create_agent(bus, agent_type="simple", capabilities="NoInputNoOutput", defau
         elif agent_type.lower() in ("enhanced", "pairing"):
             from bleep.dbuslayer.agent_io import create_io_handler
             io_handler = create_io_handler("programmatic", auto_accept=auto_accept)
-    
+
+    # Opt-in (v29): layer a DatabaseIOHandler over the chosen handler so a stored PIN/passkey is
+    # offered first and a DB miss falls through to the normal behaviour. Standardized, modular.
+    if use_database_pin and io_handler is not None:
+        from bleep.dbuslayer.agent_io import DatabaseIOHandler
+        io_handler = DatabaseIOHandler(fallback=io_handler)
+        print_and_log("[+] Agent will consult the observation DB for stored PINs/passkeys "
+                      "(--use-database-pin)", LOG__GENERAL)
+
     # Create the agent
     AgentClass = agent_types.get(agent_type.lower(), SimpleAgent)
     
@@ -1444,3 +1545,143 @@ class system_dbus__bluez_generic_agent(SimpleAgent):
 
 class system_dbus__bluez_agent_user_interface(InteractiveAgent):
     """Alias for backward-compatibility – behaves like InteractiveAgent."""
+
+
+# ---------------------------------------------------------------------------
+# S1/S2: inbound honeypot pairing agent (accept bonding + capture the pairing)
+# ---------------------------------------------------------------------------
+
+def _build_honeypot_pair_callbacks(on_pair, auto_accept: bool):
+    """Build the pairing-agent callback map for a honeypot serve (pure, D-Bus-free → unit-testable).
+
+    Returns a ``{event_name: callable}`` dict wiring every BlueZ ``Agent1`` interaction to
+    ``on_pair(stage, device_info, detail)`` so the serve can **capture** the attempt, and returning
+    the accept/reject value each method needs. Stages emitted:
+
+    * ``"authorize"`` — AuthorizeService (carries ``uuid``).
+    * ``"pair_request"`` — RequestConfirmation / RequestPasskey / RequestPinCode /
+      RequestAuthorization (carries ``method`` and, when present, ``passkey``).
+    * ``"pair_complete"`` — NotifySuccess (dead in stock BlueZ; the real signal is polled elsewhere).
+    * ``"pair_failed"`` — the central **aborted** the in-progress pairing (``Agent1.Cancel()`` →
+      ``reason="cancelled"``) or, when ``auto_accept`` is False, the agent **rejected** a
+      confirmation/authorization gate (``reason="rejected"``). This is the capture gap this factory
+      closes: the legacy ``notify_error`` path is never invoked by BlueZ (``Agent1`` has no
+      NotifyError method), so ``Cancel()`` is the only real failure signal.
+
+    Attribution: ``Cancel()`` carries no device, so ``pair_failed/cancelled`` is attributed to the
+    **last device that issued a request** (tracked across callbacks). A per-attempt ``pending`` flag
+    prevents a reject+cancel double-emit (and a stray Cancel after completion). ``on_pair`` failures
+    never affect the accept/reject decision (best-effort capture)."""
+    # Per-attempt closure state: last requesting device + whether a failure is still outstanding.
+    state = {"device": None, "pending": False}
+
+    def _emit(stage: str, device_info, **detail) -> None:
+        if on_pair is None:
+            return
+        try:
+            on_pair(stage, device_info, detail)
+        except Exception:  # noqa: BLE001 — capture must never affect the accept/reject decision
+            pass
+
+    def _mark_request(device_info) -> None:
+        state["device"] = device_info
+        state["pending"] = True
+
+    def _resolve(stage: str, device_info, **detail) -> None:
+        """Emit a terminal stage (pair_complete / pair_failed) at most once per attempt."""
+        if not state["pending"]:
+            return
+        state["pending"] = False
+        _emit(stage, device_info, **detail)
+
+    def _authorize(device_info, uuid):
+        # Service authorization is a post-bond gate, not a pairing request; capture but don't
+        # arm the pending-failure latch on it.
+        _emit("authorize", device_info, uuid=str(uuid))
+        return bool(auto_accept)
+
+    def _confirm(device_info, passkey):
+        _mark_request(device_info)
+        _emit("pair_request", device_info, method="numeric_comparison", passkey=int(passkey))
+        if not auto_accept:
+            _resolve("pair_failed", device_info, reason="rejected", method="numeric_comparison")
+            return False
+        return True
+
+    def _request_passkey(device_info):
+        _mark_request(device_info)
+        _emit("pair_request", device_info, method="passkey_entry")
+        return 0  # Just Works default
+
+    def _request_pin(device_info):
+        _mark_request(device_info)
+        _emit("pair_request", device_info, method="legacy_pin")
+        return "0000"  # Just Works default
+
+    def _request_authz(device_info):
+        _mark_request(device_info)
+        _emit("pair_request", device_info, method="request_authorization")
+        if not auto_accept:
+            _resolve("pair_failed", device_info, reason="rejected", method="request_authorization")
+            return False
+        return True
+
+    def _success(device_info, message):
+        state["pending"] = False
+        _emit("pair_complete", device_info, message=str(message))
+
+    def _error(device_info, message):
+        # Legacy path — never invoked by stock BlueZ, kept for completeness/forward-compat.
+        _resolve("pair_failed", device_info, reason="error", error=str(message))
+
+    def _cancel():
+        # BlueZ aborted the in-progress pairing (remote cancel / timeout / superseded). No device
+        # argument → attribute to the last requesting peer.
+        _resolve("pair_failed", state["device"], reason="cancelled")
+
+    return {
+        "authorize_service": _authorize,
+        "request_confirmation": _confirm,
+        "request_passkey": _request_passkey,
+        "request_pin_code": _request_pin,
+        "request_authorization": _request_authz,
+        "notify_success": _success,
+        "notify_error": _error,
+        "cancel": _cancel,
+    }
+
+
+def register_pairing_agent(*, bus=None, auto_accept: bool = True,
+                           io: str = "NoInputNoOutput", on_pair=None):
+    """Register a **default** BlueZ pairing agent for an inbound honeypot serve (S1/S2).
+
+    A GATT/Classic honeypot peripheral has no agent of its own, so when a central initiates bonding
+    (Android Settings always; nRF Connect on demand; classic SSP on a page-scannable adapter) the
+    pairing fails ("incorrect PIN") and the central never proceeds to read. This registers an
+    :class:`EnhancedAgent` as the **default** agent so inbound pairing is **accepted**
+    (``auto_accept``; ``io`` = ``NoInputNoOutput`` → Just Works), and wires every pairing callback to
+    ``on_pair(stage, device_info, detail)`` so the serve can **capture** the attempt (S2). Transport-
+    agnostic — one agent answers both LE SMP and classic SSP.
+
+    ``on_pair`` stages: ``"pair_request"`` (RequestConfirmation / RequestPasskey / RequestPinCode /
+    RequestAuthorization — carries ``method`` and, when present, ``passkey``), ``"authorize"``
+    (AuthorizeService — carries ``uuid``), ``"pair_complete"`` (NotifySuccess), ``"pair_failed"``
+    (the central **aborted** the pairing via ``Agent1.Cancel()`` → ``reason="cancelled"``, or — when
+    ``auto_accept`` is False — the agent **rejected** a confirmation/authorization gate →
+    ``reason="rejected"``). The callback map is built by :func:`_build_honeypot_pair_callbacks` (pure,
+    unit-testable). Returns ``(agent, bus)``; call ``agent.unregister()`` on teardown. A GLib
+    ``MainLoop`` must be iterating for the agent to receive D-Bus calls. Best-effort: an ``on_pair``
+    failure never affects the accept/reject decision."""
+    import dbus
+    import dbus.mainloop.glib
+
+    dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
+    bus = bus or dbus.SystemBus()
+
+    agent = EnhancedAgent(bus, auto_accept=auto_accept)
+    for _event, _cb in _build_honeypot_pair_callbacks(on_pair, auto_accept).items():
+        agent.set_callback(_event, _cb)
+    agent.register(capabilities=io, default=True)
+    print_and_log(f"[agent] honeypot pairing agent registered (accept={auto_accept}, io={io})",
+                  LOG__DEBUG)
+    return agent, bus

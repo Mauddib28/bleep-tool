@@ -20,10 +20,16 @@ Further legacy helpers will be ported iteratively as the need arises.
 """
 
 import re as _re
-from typing import Tuple, Dict, List, Optional
+from typing import Tuple, Dict, List, Optional, TYPE_CHECKING
 import dbus
 
+if TYPE_CHECKING:  # annotation-only; avoids a runtime import cycle through device_le
+    from bleep.dbuslayer.device_le import (
+        system_dbus__bluez_device__low_energy as _LEDevice,  # noqa: F401
+    )
+
 from bleep.core.log import print_and_log, LOG__GENERAL, LOG__DEBUG
+from bleep.core.errors import ServicesNotResolvedError
 from bleep.ble_ops.le.connect import (
     connect_and_enumerate__bluetooth__low_energy as _connect_enum,
 )
@@ -53,7 +59,8 @@ BLE_CTF__CHARACTERISTIC_FLAGS: Dict[str, str] = {
     "Flag-14": "char0047",
     "Flag-15": "char004b",
     "Flag-16": "char004d",
-    "Flag-17": "char0049",
+    "Flag-17": "char004f",         # FF14 (0x004f). char0049/FF11 is an indication *emitter*,
+                                   # not a flag — the device's gatt-enum labels FF14 as Flag #017.
     "Flag-18": "char0051",
     "Flag-19": "char0053",
     "Flag-20": "char0055",
@@ -77,6 +84,32 @@ __all__ = [
 # ---------------------------------------------------------------------------
 
 _CHAR_RX = _re.compile(r"char(?P<hex>[0-9a-f]{4})", _re.IGNORECASE)
+
+
+def _flush_pending_dbus_signals(duration_s: float = 0.7) -> None:
+    """Dispatch already-queued D-Bus signals (e.g. the Disconnected signal from a
+    just-issued teardown) *now* rather than during a later phase.
+
+    If the shared background GLib loop is already running it dispatches signals
+    itself, so we must NOT start a second concurrent loop (docs/mainloop_architecture.md
+    'Thread-safety constraint') — a brief wait lets the running loop drain the queue.
+    Otherwise (the CTF on-demand model) pump a bounded loop here. Best-effort: silently
+    no-ops on failure, and never adds a gratuitous wait when GLib is absent."""
+    try:
+        from bleep.dbuslayer.loop_service import loop_service
+        if loop_service.is_running():
+            import time as _t
+            _t.sleep(min(max(0.0, duration_s), 1.0))
+            return
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        from gi.repository import GLib
+        loop = GLib.MainLoop()
+        GLib.timeout_add(int(max(1, duration_s * 1000)), loop.quit)
+        loop.run()
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _handle_from_char_name(name: str) -> Optional[int]:
@@ -157,8 +190,35 @@ def ble_ctf__scan_and_enumeration() -> Tuple["_LEDevice", Dict[int, str]]:  # ty
         f"[*] BLE-CTF scan & enumeration – target={target_mac}", LOG__GENERAL
     )
 
-    device, mapping, _, _ = _connect_enum(target_mac)
-    
+    try:
+        device, mapping, _, _ = _connect_enum(target_mac)
+    except ServicesNotResolvedError:
+        # Back-to-back runs can find the device already-connected with ServicesResolved=False:
+        # a prior run's advanced solvers disconnect, but BlueZ may keep the ACL and re-resolve
+        # the GATT DB only on a *fresh* connection, so `connect()` skips and the resolve wait
+        # times out. Force a clean disconnect and reconnect once (observed on Kali, 2026-11-02).
+        import subprocess as _sp
+        import time as _t
+        from bleep.dbuslayer import device_le as _dle
+        print_and_log(f"[*] Services not resolved on an existing link — forcing a clean "
+                      f"reconnect to {target_mac}", LOG__GENERAL)
+        # The teardown below is self-inflicted; BlueZ delivers its Disconnected signal
+        # asynchronously (often dispatched into the GATT-solve phase), which otherwise
+        # prints a confusing "[*] Disconnected …" line right after "[+] Connected".
+        # Suppress that line to DEBUG and flush the queued signal under suppression, so
+        # the reconnect reads cleanly; the reason is still captured in debug.log.
+        _dle.set_disconnect_log_suppressed(True)
+        try:
+            try:
+                _sp.run(["bluetoothctl", "disconnect", target_mac], capture_output=True, timeout=10)
+            except Exception:  # noqa: BLE001
+                pass
+            _t.sleep(2)
+            _flush_pending_dbus_signals(0.7)   # drain the stale disconnect while suppressed
+            device, mapping, _, _ = _connect_enum(target_mac)
+        finally:
+            _dle.set_disconnect_log_suppressed(False)
+
     # The BLE-CTF device has a fixed set of characteristics with known UUIDs
     # Ensure our mapping contains these regardless of what BlueZ reports
     ctf_uuids = {
@@ -173,6 +233,47 @@ def ble_ctf__scan_and_enumeration() -> Tuple["_LEDevice", Dict[int, str]]:  # ty
             print_and_log(f"[*] Added known CTF UUID for handle 0x{handle:04x}: {uuid}", LOG__DEBUG)
     
     return device, mapping
+
+
+def _service_uuid_for_char_uuid(device, char_uuid: Optional[str]) -> Optional[str]:
+    """Resolve the parent *service* UUID for ``char_uuid`` from the device's real
+    GATT tree — no hardcoded prefixes. Returns ``None`` when it cannot be found.
+
+    SIG-0 de-contamination (see ``bleep/docs/todo_tracker.md`` → "SIG-0"): attribution
+    is derived from the live device, never assumed from a BLE-CTF-specific literal.
+    """
+    if not char_uuid:
+        return None
+    cu = char_uuid.lower()
+    for svc in getattr(device, "_services", []) or []:
+        for c in getattr(svc, "characteristics", []) or []:
+            if (getattr(c, "uuid", "") or "").lower() == cu:
+                return getattr(svc, "uuid", None)
+    return None
+
+
+def _persist_ctf_read(user_device, raw, *, service_uuid=None, char_uuid=None) -> None:
+    """Device-agnostic *backup* persistence for a CTF characteristic read.
+
+    SIG-0 principle (``todo_tracker.md`` → "SIG-0 — de-contaminate
+    store_signal_capture"): attribute from the real connected device + resolved
+    UUIDs; **never fabricate** a MAC or UUID. When attribution is genuinely
+    unavailable, skip the backup insert rather than inventing BLE-CTF literals
+    (``CC:50:E3:B6:BC:A6`` / ``0000FF0B-…``). The primary persistence path is the
+    ``SignalRouter`` via ``process_signal()`` above; this direct insert is only a
+    defensive backup and ``insert_char_history`` itself no-ops on an invalid MAC.
+    """
+    try:
+        from bleep.core.observations import insert_char_history
+
+        mac = getattr(user_device, "address", None)
+        if not mac or not char_uuid:
+            # No real attribution → do not fabricate; the signal path still logged it.
+            return
+        print_and_log(f"[*] Backup char_history insert for {char_uuid}", LOG__DEBUG)
+        insert_char_history(mac, service_uuid or "unknown", char_uuid, raw, "read")
+    except Exception as db_err:  # ROE-safe: a backup insert must never break a read
+        print_and_log(f"[WARNING] Failed direct database insert: {db_err}", LOG__DEBUG)
 
 
 def ble_ctf__read_characteristic(
@@ -230,30 +331,21 @@ def ble_ctf__read_characteristic(
                                 value=raw,
                                 device_mac=user_device.address if hasattr(user_device, 'address') else None,
                                 service_uuid=None,  # We don't know the service UUID in this context
-                                char_uuid=uuid if uuid else characteristic_name
+                                char_uuid=characteristic_name  # bugfix: `uuid` was undefined here (NameError swallowed by the except)
                             )
                         except Exception as signal_err:
                             print_and_log(f"[WARNING] Failed to emit signal for characteristic read: {signal_err}", LOG__DEBUG)
                         
-                        # Direct database insert as a backup
-                        try:
-                            from bleep.core.observations import insert_char_history
-                            mac = user_device.address if hasattr(user_device, 'address') else 'CC:50:E3:B6:BC:A6'
-                            
-                            # For BLECTF device, we know more about the structure
-                            if mac.upper() == 'CC:50:E3:B6:BC:A6':
-                                # Extract handle from characteristic name
-                                if characteristic_name.lower().startswith('char'):
-                                    char_id = characteristic_name.lower()[4:]
-                                    if char_id == '003d':  # Flag-10 "Read me 1000 times"
-                                        service_uuid = '000000FF-0000-1000-8000-00805F9B34FB'
-                                        char_uuid = '0000FF0B-0000-1000-8000-00805F9B34FB'
-                                        print_and_log(f"[INFO] Direct insert into database for {characteristic_name}", LOG__GENERAL)
-                                        insert_char_history(mac, service_uuid, char_uuid, raw, 'read')
-                            
-                        except Exception as db_err:
-                            print_and_log(f"[WARNING] Failed direct database insert: {db_err}", LOG__DEBUG)
-                            
+                        # Direct database insert as a backup (SIG-0: device-agnostic
+                        # attribution — service/char UUIDs resolved from the real GATT
+                        # tree for this read, no hardcoded BLE-CTF MAC/UUID literals).
+                        _persist_ctf_read(
+                            user_device,
+                            raw,
+                            service_uuid=getattr(service, "uuid", None),
+                            char_uuid=_uuid_from_char_name(user_device, characteristic_name),
+                        )
+
                         try:
                             return raw.decode()
                         except Exception:
@@ -304,32 +396,16 @@ def ble_ctf__read_characteristic(
         except Exception as signal_err:
             print_and_log(f"[WARNING] Failed to emit signal for standard characteristic read: {signal_err}", LOG__DEBUG)
         
-        # Direct database insert as a backup
-        try:
-            from bleep.core.observations import insert_char_history
-            mac = user_device.address if hasattr(user_device, 'address') else None
-            
-            # If we don't have a MAC but we're working with the BLECTF characteristic, use the known MAC
-            if not mac and uuid.upper() == '0000FF0B-0000-1000-8000-00805F9B34FB':
-                mac = 'CC:50:E3:B6:BC:A6'
-            
-            if mac:
-                service_uuid = None
-                
-                # For known BLECTF UUIDs, we know the service UUID
-                if uuid.upper().startswith('0000FF'):
-                    service_uuid = '000000FF-0000-1000-8000-00805F9B34FB'
-                
-                # If we still don't have a service UUID, use a placeholder
-                if not service_uuid:
-                    service_uuid = 'unknown'
-                
-                print_and_log(f"[INFO] Direct insert into database for {uuid}", LOG__GENERAL)
-                insert_char_history(mac, service_uuid, uuid, raw, 'read')
-                
-        except Exception as db_err:
-            print_and_log(f"[WARNING] Failed direct database insert: {db_err}", LOG__DEBUG)
-            
+        # Direct database insert as a backup (SIG-0: device-agnostic attribution —
+        # the parent service UUID is resolved from the device's real GATT tree,
+        # never assumed from a UUID prefix, and the MAC is never fabricated).
+        _persist_ctf_read(
+            user_device,
+            raw,
+            service_uuid=_service_uuid_for_char_uuid(user_device, uuid),
+            char_uuid=uuid,
+        )
+
         try:
             return raw.decode()
         except Exception:
@@ -424,7 +500,18 @@ def ble_ctf__write_flag(
     user_device,
     user_device__internals_map=None,  # kept for signature compat – ignored
 ):
-    """Submit *write_value* to the CTF **Flag-Write** characteristic."""
+    """Submit *write_value* to the CTF **Flag-Write** characteristic.
+
+    CTF flags are **ASCII strings** (typically a 20-char hex-looking token). They
+    MUST be submitted verbatim as ASCII bytes. ``_to_bytearray`` tries
+    ``bytes.fromhex()`` first, so an all-hex flag like ``"3873c0270763568cf7aa"``
+    would be hex-*decoded* into 10 binary bytes and rejected by the device — the
+    root cause of the 0/20 baseline. Encode ``str`` flags to ASCII here so the
+    submission is never hex-decoded (value *writes* to challenge chars still go
+    through ``_to_bytearray`` where hex-decoding is correct, e.g. "write hex 0x07").
+    """
+    if isinstance(write_value, str):
+        write_value = write_value.encode("ascii", errors="ignore")
     flag_char = BLE_CTF__CHARACTERISTIC_FLAGS["Flag-Write"]
     _ble_ctf__write_characteristic(write_value, flag_char, user_device)
     print_and_log("[+] Flag submitted", LOG__DEBUG)
@@ -507,7 +594,7 @@ def ble_ctf__start_notify(
             raise ValueError(f"Unable to translate {characteristic_uuid} to UUID")
         characteristic_uuid = uuid
         
-    user_device.start_notify(characteristic_uuid, callback)
+    user_device.enable_notifications(characteristic_uuid, callback)
     print_and_log(f"[+] Notifications enabled for {characteristic_uuid}", LOG__DEBUG)
 
 
@@ -534,7 +621,7 @@ def ble_ctf__stop_notify(
             raise ValueError(f"Unable to translate {characteristic_uuid} to UUID")
         characteristic_uuid = uuid
         
-    user_device.stop_notify(characteristic_uuid)
+    user_device.disable_notifications(characteristic_uuid)
     print_and_log(f"[+] Notifications disabled for {characteristic_uuid}", LOG__DEBUG)
 
 # ---------------------------------------------------------------------------

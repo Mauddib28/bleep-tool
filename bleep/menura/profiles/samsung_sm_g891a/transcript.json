@@ -1,0 +1,20 @@
+{
+  "name": "samsung-sm-g891a",
+  "source": "HFP-AG surface audit 2026-10-08 (SAMSUNG-SM-G891A, E4:FA:ED:83:D8:47); see bleep/docs/menura/profiles/samsung_sm_g891a.at_surface_audit.md. Expected identity values are persona placeholders, not real device PII.",
+  "steps": [
+    {"send": "AT+BRSF=756", "expect": {"lines": ["+BRSF: 4079"], "trailer": "OK"}, "note": "full AG feature set"},
+    {"send": "AT+CMEE=1", "expect": {"lines": [], "trailer": "OK"}, "note": "HF enables extended errors"},
+    {"send": "AT+CIND=?", "expect": {"lines": ["+CIND: (\"call\",(0,1)),(\"callsetup\",(0-3)),(\"service\",(0-1)),(\"signal\",(0-5)),(\"roam\",(0,1)),(\"battchg\",(0-5)),(\"callheld\",(0-2))"], "trailer": "OK"}, "note": "re-captured 2026-12-19: BlueDroid mixed notation (call/roam comma, ranges hyphen) — byte-identical to OnePlus live. Was all-comma in the earlier transcription."},
+    {"send": "AT+CGSN", "expect": {"lines": ["+CGSN: 351713080000000"], "trailer": "OK"}, "note": "discloses IMEI (placeholder), 3GPP prefix"},
+    {"send": "AT+CGMI", "expect": {"lines": ["+CGMI: samsung"], "trailer": "OK"}, "note": "unquoted lowercase manufacturer"},
+    {"send": "AT+CGMM", "expect": {"lines": ["+CGMM: SAMSUNG-SM-G891A"], "trailer": "OK"}},
+    {"send": "AT+CNUM", "expect": {"lines": [], "trailer": "+CME ERROR: 0"}, "note": "no SIM provisioned -> phone_failure"},
+    {"send": "AT+XAPL=x", "expect": {"lines": [], "trailer": "+CME ERROR: 0"}, "note": "Apple ext not implemented"},
+    {"send": "AT+CGMR", "expect": {"lines": [], "trailer": "+CME ERROR: 0"}, "note": "device policy: not implemented"},
+    {"send": "AT+GCAP", "expect": {"lines": [], "trailer": "+CME ERROR: 0"}},
+    {"send": "AT+IPHONEACCEV=1,1,1", "expect": {"lines": [], "trailer": "OK"}, "note": "tolerated vendor command -> bare OK"},
+    {"send": "AT+BIND?", "expect": {"lines": [], "trailer": "OK"}, "note": "bare-OK HF-indicator read"},
+    {"send": "AT+CHLD=?", "expect": {"lines": ["+CHLD: (0,1,2,3)"], "trailer": "OK"}},
+    {"send": "AT+XEVENT=A2DP,1", "expect": {"lines": [], "trailer": "OK"}, "note": "vendor HF-info ext tolerated -> bare OK (live-captured 2026-12-19; real Samsung answered OK to the PLT XEVENT battery, same as OnePlus). AT+VGS=n also bare-OK (no echo); AT+XAPL -> +CME ERROR: 0 (no Apple ext, unlike OnePlus)."}
+  ]
+}

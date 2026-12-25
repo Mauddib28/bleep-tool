@@ -229,7 +229,7 @@ this design and related MainLoop fixes:
   lines ~1164-1194): MainLoop requirement confirmed via PoC
 - `bleep/modes/debug_pairing.py` `cmd_pair`: background loop stop/restart around
   pairing, calling `stop_glib_mainloop(state)` / `ensure_glib_mainloop(state)`
-  — both **defined in `bleep/modes/debug_state.py`** (lines 71/97) — while the
+  — both **defined in `bleep/modes/debug_state.py`** (`ensure_glib_mainloop` / `stop_glib_mainloop`) — while the
   interactive shell loop itself lives in `bleep/modes/debug.py`
 - BlueZ `test/simple-agent`: reference implementation using
   `GObject.MainLoop().run()` on main thread with `input()` in

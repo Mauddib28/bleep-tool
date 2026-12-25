@@ -32,6 +32,7 @@ from bleep.bt_ref.constants import (
 from bleep.dbuslayer._obex_common import (
     poll_obex_transfer as _poll_transfer,
     obex_session_error as _obex_session_error,
+    build_session_args as _build_session_args,
 )
 from bleep.core.errors import BLEEPError, NotSupportedError, map_dbus_error
 from bleep.bt_ref.constants import RESULT_ERR, RESULT_ERR_WRONG_STATE
@@ -56,11 +57,18 @@ def _get_client() -> dbus.Interface:
 
 
 def _build_session_opts(channel: Optional[int] = None) -> Dict:
-    """Build the ``CreateSession`` options dict, optionally with a Channel hint."""
-    opts: Dict = {"Target": "OPP"}
-    if channel is not None:
-        opts["Channel"] = dbus.Byte(channel)
-    return opts
+    """Build the ``CreateSession`` options dict, optionally with a Channel hint.
+
+    Delegates to the shared :func:`_obex_common.build_session_args` so Target/
+    Channel typing is consistent across every OBEX profile layer. This is the
+    single pre-session chokepoint for all three OPP operations (send / pull /
+    exchange), so the modular interaction-path gate is applied here — confirming
+    obexd/session-bus reachability before any OPP session is created
+    (non-breaking: only hard-fails when obexd is unreachable).
+    """
+    from bleep.core.interaction import require_path
+    require_path("obex-opp")
+    return _build_session_args("OPP", channel=channel)
 
 
 def opp_send_file(

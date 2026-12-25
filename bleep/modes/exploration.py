@@ -14,6 +14,7 @@ from datetime import datetime
 
 if TYPE_CHECKING:
     from bleep.core.output import OutputContext
+    from bleep.dbuslayer.device_le import system_dbus__bluez_device__low_energy as LEDevice  # noqa: F401
 
 from bleep.core.log import print_and_log, LOG__GENERAL, LOG__DEBUG
 
@@ -92,7 +93,25 @@ def parse_arguments() -> argparse.Namespace:
         help="Ending handle for bruteforce mode (hex)",
         default="0x00FF"
     )
-    
+
+    parser.add_argument(
+        "--read-sweep",
+        dest="read_sweep",
+        action="store_true",
+        help="Bruteforce only: bulk-read every readable characteristic as a "
+             "value-availability report (opt-in; not persisted as characteristics)"
+    )
+
+    parser.add_argument(
+        "--raw-att",
+        dest="raw_att",
+        action="store_true",
+        help="After enumeration, DISCONNECT and run raw-ATT GATT discovery to map the "
+             "UNADVERTISED attribute tree (handles BlueZ never exposes). Output only — "
+             "never persisted. Needs Python 3.14+ or gatttool. With --read-sweep, also "
+             "blind-reads the whole --start/--end handle range over raw ATT."
+    )
+
     parser.add_argument(
         "-v", "--verbose",
         help="Show detailed characteristic information",
@@ -377,8 +396,10 @@ def save_to_database(
                                     descs.append({"uuid": d["uuid"], "value": d_val})
                                 if descs:
                                     _obs.upsert_descriptors(char_id, descs)
-                        except Exception:
-                            pass
+                        except Exception as exc:
+                            print_and_log(
+                                f"[exploration] {mac}: descriptor observation write failed "
+                                f"(char_id={char_id}, not recorded in DB): {exc}", LOG__DEBUG)
 
         # P2-B6: Persist security maps (landmine + permission)
         mappings = data.get("mappings", {})
@@ -452,6 +473,7 @@ def run(args: argparse.Namespace, output: OutputContext | None = None) -> int:
         except ValueError:
             print_and_log("[-] Invalid handle values. Use format 0x0001 or decimal", LOG__GENERAL)
             return 1
+        kwargs["read_sweep"] = bool(getattr(args, "read_sweep", False))
 
     try:
         output.emit_progress(f"[*] Starting exploration with {timeout}s timeout in {conn_mode} mode")
@@ -476,6 +498,109 @@ def run(args: argparse.Namespace, output: OutputContext | None = None) -> int:
         result = print_service_info(device, verbose and output.is_terminal)
 
         save_to_database(result, mapping=mapping, device_props=device_props)
+
+        # F5 B-Core: the opt-in read-availability sweep is attached to the OUTPUT
+        # only — save_to_database has already run, so it is never persisted as
+        # characteristics. It is a value-availability report, distinct from the
+        # faithful attribute enumeration above.
+        sweep = getattr(device, "read_sweep_results", None)
+        if sweep is not None:
+            result["read_sweep"] = {
+                "bearer": "advertised",
+                "readable_count": len(sweep),
+                "values": {
+                    k: (v.hex() if isinstance(v, (bytes, bytearray)) else str(v))
+                    for k, v in sweep.items()
+                },
+            }
+            print_and_log(
+                f"[*] Read-availability sweep: {len(sweep)} readable characteristic(s)",
+                LOG__GENERAL,
+            )
+
+        # F5 B-Ext: opt-in raw-ATT GATT discovery of the UNADVERTISED landscape. Runs as
+        # the LAST step because it needs BlueZ to release the ACL (a raw L2CAP ATT channel
+        # cannot share the managed connection) — so it disconnects first, after the faithful
+        # advertised enumeration and its B-Core read-sweep have already been captured and
+        # persisted. The raw-ATT map is attached to the OUTPUT only and is never written to
+        # the database as managed characteristics (per the accepted B-Ext decision).
+        if getattr(args, "raw_att", False):
+            import time as _t
+            # The --start/--end window is the *read-sweep* window (B-Core semantics); raw-ATT
+            # DISCOVERY is a cheap self-terminating walk, so it always covers the full handle
+            # space (0x0001-0xFFFF) to avoid under-reporting services above the window.
+            try:
+                start_h = int(getattr(args, "start_handle", "0x0001") or "0x0001", 0)
+                end_h = int(getattr(args, "end_handle", "0x00FF") or "0x00FF", 0)
+            except (TypeError, ValueError):
+                start_h, end_h = 0x0001, 0x00FF
+            print_and_log(
+                "[*] raw-ATT discovery: disconnecting so BlueZ releases the ACL, then "
+                "mapping the full unadvertised attribute tree…",
+                LOG__GENERAL,
+            )
+            try:
+                device.disconnect()   # BlueZ must release the ACL before a raw-ATT connect
+            except Exception:  # noqa: BLE001
+                pass
+            _t.sleep(1.5)
+            # Route raw-ATT to the SAME controller the enumeration used: on multi-radio
+            # benches only some controllers accept a raw LE L2CAP connect (others return
+            # ENOSYS), and an unset controller lets the kernel pick a failing one. Pass the
+            # hciN name (gatttool -i) and, where resolvable, its address (native bind).
+            try:
+                _adapter_addr = adapter.get_address()
+            except Exception:  # noqa: BLE001
+                _adapter_addr = None
+            try:
+                from bleep.ble_ops.le.att_raw import discover_gatt
+                disc = discover_gatt(target_mac, adapter=adapter_name,
+                                     adapter_addr=_adapter_addr, start=0x0001, end=0xFFFF)
+            except Exception as exc:  # noqa: BLE001 — degrade gracefully, never break explore
+                print_and_log(f"[-] raw-ATT discovery failed (continuing): {exc}", LOG__DEBUG)
+                disc = {"method": None, "services": [], "error": str(exc)}
+            svc_count = len(disc.get("services") or [])
+            char_count = sum(len(s.get("characteristics") or []) for s in (disc.get("services") or []))
+            result["raw_att_map"] = {
+                "bearer": "unadvertised",
+                "method": disc.get("method"),
+                "error": disc.get("error"),
+                "service_count": svc_count,
+                "characteristic_count": char_count,
+                "services": disc.get("services") or [],
+            }
+            if disc.get("error"):
+                print_and_log(f"[-] raw-ATT discovery: {disc['error']}", LOG__GENERAL)
+            else:
+                print_and_log(
+                    f"[+] raw-ATT discovery ({disc.get('method')}): {svc_count} service(s), "
+                    f"{char_count} characteristic(s) mapped from declarations",
+                    LOG__GENERAL,
+                )
+
+            # F5 B-Ext §6.4: with --read-sweep, also blind-read the full handle range over
+            # raw ATT (distinct from B-Core's advertised brute_read_all) — the genuine
+            # unadvertised blind read. Quarantined to the output, bearer-marked.
+            if getattr(args, "read_sweep", False):
+                try:
+                    from bleep.ble_ops.le.att_raw import probe_handles
+                    probed = probe_handles(target_mac, range(start_h, end_h + 1),
+                                           adapter_addr=_adapter_addr)
+                except Exception as exc:  # noqa: BLE001
+                    print_and_log(f"[-] raw-ATT read sweep failed (continuing): {exc}", LOG__DEBUG)
+                    probed = {}
+                readable = {h: r for h, r in probed.items() if r.get("value") is not None}
+                result["raw_att_read_sweep"] = {
+                    "bearer": "unadvertised",
+                    "range": [f"0x{start_h:04x}", f"0x{end_h:04x}"],
+                    "readable_count": len(readable),
+                    "values": {f"0x{h:04x}": r["value"].hex() for h, r in readable.items()},
+                }
+                print_and_log(
+                    f"[*] raw-ATT read sweep: {len(readable)} readable handle(s) of "
+                    f"{len(probed)} probed",
+                    LOG__GENERAL,
+                )
 
         if output.is_json or output.is_quiet:
             output.emit_result(result)

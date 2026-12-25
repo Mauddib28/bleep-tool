@@ -10,7 +10,7 @@ Object paths follow the pattern:
 
 States: ``idle`` → ``pending`` → ``requesting`` → ``active``
 
-Reference: ``workDir/BlueZDocs/org.bluez.MediaAssistant.rst``.
+Reference: ``BlueZDocs/org.bluez.MediaAssistant.rst``.
 """
 
 from __future__ import annotations
@@ -105,6 +105,13 @@ def enumerate_media_assistants(
     bus: dbus.SystemBus,
 ) -> List[MediaAssistant]:
     """Discover all MediaAssistant1 objects on the system bus."""
+    # T1-8: record the capability decision (MediaAssistant1 is experimental-only);
+    # non-breaking — the try/except below stays the enforcement path.
+    try:
+        from bleep.core import compat as _compat
+        _compat.warn_if_unsupported("media_assistant", "enumerate-media-assistants")
+    except Exception:  # noqa: BLE001 — a capability note must never break enumeration
+        pass
     try:
         om = dbus.Interface(
             bus.get_object(BLUEZ_SERVICE_NAME, "/"), DBUS_OM_IFACE,

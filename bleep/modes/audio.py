@@ -72,7 +72,7 @@ def list_audio_profiles(mac_address: Optional[str] = None) -> None:
             print_and_log("[!] No Bluetooth audio devices found", LOG__USER)
             return
         
-        print_and_log(f"[+] Found Bluetooth audio devices:", LOG__USER)
+        print_and_log("[+] Found Bluetooth audio devices:", LOG__USER)
         
         # Group by device MAC
         devices_dict: Dict[str, Dict[str, Any]] = {}
@@ -162,9 +162,10 @@ def record_audio(mac_address: str, output_path: str, **kwargs) -> bool:
     from bleep.bt_ref.constants import A2DP_SOURCE_UUID
     profile_uuid = kwargs.get("profile_uuid", A2DP_SOURCE_UUID)
     duration = kwargs.get("duration")
-    
+
     stream_manager = MediaStreamManager(mac_address, profile_uuid=profile_uuid)
-    return stream_manager.record_audio(output_path, duration=duration)
+    return stream_manager.record_audio(
+        output_path, duration=duration, lhdc_framing=kwargs.get("lhdc_framing"))
 
 
 def parse_args() -> argparse.Namespace:
@@ -263,30 +264,36 @@ def main() -> int:
 
 def run_audio_profiles(args, output=None) -> int:
     from bleep.ble_ops.audio.audio_profile_correlator import AudioProfileCorrelator
-    import json
+    from bleep.core.output import OutputContext
+    from bleep.core.log import set_output_mode
+
+    if output is None:
+        output = OutputContext()
+    set_output_mode(output.mode)
+
+    # M-11b: terminal uses the human renderer (list_audio_profiles); json/quiet
+    # emit the structured result. Previously this always dumped JSON regardless
+    # of mode (it ignored the output context entirely).
+    if output.is_terminal:
+        list_audio_profiles(args.device)
+        return 0
 
     correlator = AudioProfileCorrelator()
-
     if args.device:
-        profile_info = correlator.identify_profiles_for_device(args.device)
-        print(json.dumps(profile_info, indent=2, ensure_ascii=False))
+        data = correlator.identify_profiles_for_device(args.device)
     else:
         from bleep.ble_ops.audio.audio_tools import AudioToolsHelper
         audio_tools = AudioToolsHelper()
         all_profiles = audio_tools.identify_bluetooth_profiles_from_alsa()
 
-        result = {"devices": {}}
-
+        data = {"devices": {}}
         for profile_uuid, devices in all_profiles.items():
             for device in devices:
                 mac = device.get("mac_address")
                 if mac:
-                    if mac not in result["devices"]:
-                        result["devices"][mac] = {
-                            "mac_address": mac,
-                            "profiles": []
-                        }
-                    result["devices"][mac]["profiles"].append({
+                    if mac not in data["devices"]:
+                        data["devices"][mac] = {"mac_address": mac, "profiles": []}
+                    data["devices"][mac]["profiles"].append({
                         "uuid": profile_uuid,
                         "profile_name": device.get("profile_name"),
                         "backend": device.get("backend"),
@@ -294,8 +301,7 @@ def run_audio_profiles(args, output=None) -> int:
                         "source_name": device.get("source_name"),
                     })
 
-        print(json.dumps(result, indent=2, ensure_ascii=False))
-
+    output.emit_result(data)
     return 0
 
 
@@ -304,39 +310,75 @@ def run_audio_config(args, output=None) -> int:
         read_asound_conf, configure_bluealsa_device, remove_bluealsa_device,
         create_audio_tunnel, backup_and_restore,
     )
+    from bleep.core.output import OutputContext, transfer_result
+    from bleep.core.log import set_output_mode
+
+    if output is None:
+        output = OutputContext()
+    set_output_mode(output.mode)
+    _term = output.is_terminal  # M-11b: gate human output; emit status otherwise
+
     action = args.action
     if not action:
-        print("Usage: bleep audio-config {show|add|remove|tunnel|backup|restore}")
+        if _term:
+            print_and_log("Usage: bleep audio-config {show|add|remove|tunnel|backup|restore}", LOG__GENERAL)
         return 1
+    rc = 0  # M-7: so add/backup failures exit non-zero (were false "+" success)
+    result = None
     if action == "show":
         entries = read_asound_conf(args.path)
-        if not entries:
-            print("[*] No ALSA config entries found")
-        else:
-            for name, entry in entries.items():
-                mac_str = f"  MAC: {entry.mac}" if entry.mac else ""
-                print(f"  {name}{mac_str}")
-                for line in entry.body.splitlines():
-                    print(f"    {line.strip()}")
+        if _term:
+            if not entries:
+                print_and_log("[*] No ALSA config entries found", LOG__GENERAL)
+            else:
+                for name, entry in entries.items():
+                    mac_str = f"  MAC: {entry.mac}" if entry.mac else ""
+                    print_and_log(f"  {name}{mac_str}", LOG__GENERAL)
+                    for line in entry.body.splitlines():
+                        print_and_log(f"    {line.strip()}", LOG__GENERAL)
+        result = {"action": "show", "entries": [
+            {"name": name, "mac": entry.mac, "body": entry.body}
+            for name, entry in entries.items()]}
     elif action == "add":
-        configure_bluealsa_device(args.address, args.device_type, config_path=args.path)
-        print(f"[+] Added BlueALSA {args.device_type} for {args.address}")
+        ok = bool(configure_bluealsa_device(args.address, args.device_type, config_path=args.path))
+        if _term:
+            if ok:
+                print_and_log(f"[+] Added BlueALSA {args.device_type} for {args.address}", LOG__GENERAL)
+            else:
+                print(f"[-] Failed to add BlueALSA {args.device_type} for {args.address}", file=sys.stderr)
+        if not ok:
+            rc = 1
+        result = transfer_result("add", ok=ok, address=args.address, device_type=args.device_type)
     elif action == "remove":
-        if remove_bluealsa_device(args.address, config_path=args.path):
-            print(f"[+] Removed entries for {args.address}")
-        else:
-            print(f"[-] No entries found for {args.address}")
+        ok = bool(remove_bluealsa_device(args.address, config_path=args.path))
+        if _term:
+            print_and_log(f"[+] Removed entries for {args.address}" if ok
+                  else f"[-] No entries found for {args.address}", LOG__GENERAL)
+        result = transfer_result("remove", ok=ok, address=args.address)
     elif action == "tunnel":
         tc = create_audio_tunnel(args.source, args.sink, config_path=args.path)
-        print(f"[+] Tunnel: {tc.source_pcm} → {tc.loopback_device} → {tc.sink_pcm}")
+        if _term:
+            print_and_log(f"[+] Tunnel: {tc.source_pcm} → {tc.loopback_device} → {tc.sink_pcm}", LOG__GENERAL)
+        result = transfer_result("tunnel", ok=True, source_pcm=tc.source_pcm,
+                                 loopback_device=tc.loopback_device, sink_pcm=tc.sink_pcm)
     elif action == "backup":
         bak = backup_and_restore("backup", args.path)
-        if bak:
-            print(f"[+] Backup: {bak}")
+        if _term:
+            if bak:
+                print_and_log(f"[+] Backup: {bak}", LOG__GENERAL)
+            else:
+                print("[-] Backup failed (nothing to back up)", file=sys.stderr)
+        if not bak:
+            rc = 1
+        result = transfer_result("backup", ok=bool(bak), path=bak)
     elif action == "restore":
         backup_and_restore("restore", args.path)
-        print("[+] Restored")
-    return 0
+        if _term:
+            print_and_log("[+] Restored", LOG__GENERAL)
+        result = transfer_result("restore", ok=True)
+    if not _term and result is not None:
+        output.emit_result(result)
+    return rc
 
 
 if __name__ == "__main__":

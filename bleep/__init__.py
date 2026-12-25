@@ -2,7 +2,7 @@
 BLEEP - Bluetooth Landscape Exploration & Enumeration Platform
 """
 
-__version__ = "3.1.0"
+__version__ = "3.8.0"
 __author__ = "Paul A. Wortman"
 
 __all__ = ["__version__", "__author__"]
@@ -23,16 +23,14 @@ _importlib.import_module("bleep.core.log")  # noqa: F401 – side-effect import
 # ---------------------------------------------------------------------------
 # Initialize signal capture system
 # ---------------------------------------------------------------------------
-# patch_signal_capture_class() is safe to run eagerly – it patches the
-# SignalCapture dataclass __init__ and does not touch D-Bus.
+# SIG-1 (D-SIG-1): SignalCapture now auto-routes via its own __post_init__
+# (bleep.dbuslayer.signals, enabled by default), so the former eager
+# patch_signal_capture_class() monkey-patch of __init__ is no longer called here
+# (it remains as a deprecation no-op shim in bleep.signals.integration).
 # integrate_with_bluez_signals() instantiates system_dbus__bluez_signals()
 # which calls dbus.SystemBus(); this triggers the circular-import problem if
 # device_le.py is still being loaded.  Defer it to first actual D-Bus usage.
 # ---------------------------------------------------------------------------
-from bleep.signals import patch_signal_capture_class
-
-patch_signal_capture_class()
-
 _bluez_signals_integrated = False
 
 

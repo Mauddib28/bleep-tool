@@ -1,0 +1,24 @@
+{
+  "role": "ble_peripheral",
+  "source": "live BLEEP deep GATT enumeration 2026-10-02 (adapter hci0), reference device IOTBTD9F (08:65:F0:E3:2D:9F). See bleep/menagerie/pixie_light/ORIGIN.md §2 and bleep/docs/menura/profiles/pixie_light.menura_facets.md.",
+  "captured": true,
+  "note": "GATT structure is verified; the command grammar is NOT (ORIGIN §3: firmware ACKs writes then silently discards them). Characteristic command-response VALUES are therefore omitted on purpose — this facet mimics the service/characteristic layout only, never invented command bytes. FF02/FF22 each carry a CCCD (0x2902); BlueZ adds the CCCD automatically for a notify characteristic, so it is not declared here. `subscribe_artifact_hex` on FF02/FF22 is NOT a command response — it is the captured one-shot CCCD-subscribe artifact (ORIGIN §3.1: subscribing each notify char yields a single 0x00 in the no-write baseline), replayed once on StartNotify so the honeypot is not permanently silent to a subscriber.",
+  "services": [
+    {
+      "uuid": "0000ffff-0000-1000-8000-00805f9b34fb",
+      "primary": true,
+      "characteristics": [
+        {"uuid": "0000ff01-0000-1000-8000-00805f9b34fb", "flags": ["write", "write-without-response"]},
+        {"uuid": "0000ff02-0000-1000-8000-00805f9b34fb", "flags": ["notify"], "subscribe_artifact_hex": "00"}
+      ]
+    },
+    {
+      "uuid": "0000fe00-0000-1000-8000-00805f9b34fb",
+      "primary": true,
+      "characteristics": [
+        {"uuid": "0000ff11-0000-1000-8000-00805f9b34fb", "flags": ["write", "write-without-response"]},
+        {"uuid": "0000ff22-0000-1000-8000-00805f9b34fb", "flags": ["notify"], "subscribe_artifact_hex": "00"}
+      ]
+    }
+  ]
+}

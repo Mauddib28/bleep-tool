@@ -1,0 +1,6 @@
+# PEP 517/660 build metadata. BLEEP keeps its project metadata (version, deps, entry points) in
+# setup.py — this file exists so pip uses a PEP 517 build backend instead of the deprecated legacy
+# `setup.py develop` path for editable installs (`pip install -e .`), which pip >= 25.3 removes.
+[build-system]
+requires = ["setuptools>=64", "wheel"]
+build-backend = "setuptools.build_meta"

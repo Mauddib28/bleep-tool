@@ -13,9 +13,16 @@ import shutil
 import subprocess
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Tuple
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from bleep.core.log import print_and_log, LOG__GENERAL, LOG__DEBUG
+from bleep.core.interaction import PathStatus     # R-2: reuse the structured-status shape
+from bleep.hardware.providers import (
+    ALL_CAPABILITIES,
+    PROVIDERS,
+    ProviderStatus,
+    providers_for,
+)
 
 __all__ = [
     "DeviceState",
@@ -24,16 +31,158 @@ __all__ = [
     "EndpointOwner",
     "EndpointContentionReport",
     "PanPrereqReport",
+    "HardwareInventory",
     "check_device_state",
     "check_btmgmt",
     "run_btmgmt",
     "check_endpoint_contention",
+    "check_external_hardware",
+    "require_provider",
     "check_pan_prerequisites",
     "print_pan_prereq_summary",
     "print_preflight_summary",
     "require_adapter",
     "run_preflight_checks",
+    "DeploymentPrereqReport",
+    "check_deployment_prereqs",
+    "TelephonyPrereqReport",
+    "check_telephony_prereqs",
+    "print_telephony_prereq_summary",
+    "MediaPathVerdict",
+    "MEDIA_FAILURE_REMEDIATION",
+    "preflight_media_path",
 ]
+
+
+# ===========================================================================
+# R-2 / R-4: media/audio path preflight — predict (warn-only) whether an A2DP
+# interaction path will work BEFORE the connection cycle, with a machine-readable
+# failure code + one-line remediation. Composes the EXISTING checks in this module
+# (check_endpoint_contention), R-8's bluealsa codec matrix, R-1's canonical codec
+# registry, and adapter.get_class — no new probing logic.
+# ===========================================================================
+
+# R-4: stable codes → one-line remediation. Only the subset the PRE-CYCLE preflight can
+# predict; runtime-only causes (e.g. the peer not actually streaming) are intentionally absent.
+MEDIA_FAILURE_REMEDIATION: Dict[str, str] = {
+    "NO_ADAPTER":
+        "Adapter not present/ready — check `hciconfig`, pass --adapter hciX, or power it up.",
+    "BACKEND_CODEC_UNSUPPORTED":
+        "This backend/role cannot negotiate that codec on this build. "
+        "See `media-backends --codecs`; pick a supported codec or a different backend.",
+    "ENDPOINT_CONTENTION":
+        "A competing media endpoint owns this profile — a BLEEP Mode-A endpoint will lose "
+        "a2dp_select_eps. Use `--audio-backend bluealsa`, or stop the competitor "
+        "(`media-backends --stop`).",
+    "COD_SUPPRESSED":
+        "Host Class-of-Device is not an audio sink, so a phone won't route A2DP here. "
+        "Re-run with `--as-sink-cod` (or set `hciconfig <hci> class 0x240414`).",
+}
+
+
+@dataclass
+class MediaPathVerdict(PathStatus):
+    """R-2 media/audio path prediction: a :class:`PathStatus` plus an R-4 machine-readable
+    ``failure`` code (empty when the path looks viable). **Warn-only** — callers surface it and
+    proceed regardless; it never hard-blocks a run."""
+
+    failure: str = ""
+
+    def as_dict(self) -> Dict:
+        d = super().as_dict()
+        d["failure"] = self.failure
+        return d
+
+
+def _adapter_cod_major(adapter_name: Optional[str]) -> Optional[int]:
+    """Return the adapter's Class-of-Device *major* nibble (bits 8..12), or ``None`` if unknown.
+    Best-effort, never raises. ``0x04`` == Audio/Video (what a phone needs to offer A2DP routing)."""
+    try:
+        from bleep.dbuslayer.adapter import system_dbus__bluez_adapter as _Adapter
+        cod = _Adapter(adapter_name or "hci0").get_class()
+        return (int(cod) >> 8) & 0x1F if cod is not None else None
+    except Exception:  # noqa: BLE001 — advisory only
+        return None
+
+
+def preflight_media_path(
+    role: str,
+    codec=None,
+    *,
+    backend: Optional[str] = None,
+    adapter: Optional[str] = None,
+    device: Optional[str] = None,
+    contention_uuid: Optional[str] = None,
+    sink_cod_pending: bool = False,
+) -> MediaPathVerdict:
+    """Predict whether an A2DP interaction path will work, before the connection cycle.
+
+    Parameters
+    ----------
+    role : ``"sink"`` (capture from a source peer) or ``"source"`` (play to a sink peer).
+    codec : any codec spelling, or ``"auto"``/``None`` (skip the codec-support check).
+    backend : ``"bluealsa"``/``"system"`` (M1), ``"endpoint"`` (M3 Mode-A, the default), or ``None``.
+    device, adapter, contention_uuid : optional context for the CoD / contention checks.
+    sink_cod_pending : R-6 — when the caller will apply the WA-2 audio-sink CoD window for this run
+        (``--as-sink-cod`` or ``audio.auto_sink_cod``), suppress the otherwise-redundant
+        ``COD_SUPPRESSED`` caveat (the CoD is about to be fixed, so warning to "re-run with
+        --as-sink-cod" would be noise).
+
+    **Warn-only**: returns a verdict (``available`` + machine-readable ``failure`` code + remediation
+    + caveats); the caller prints it and proceeds regardless. Never raises. Reuses
+    :func:`check_endpoint_contention`, R-8's ``bluealsa_codec_matrix``, R-1's canonical registry, and
+    :func:`_adapter_cod_major` — no new probing.
+    """
+    kind = "a2dp-sink" if role == "sink" else "a2dp-source"
+    verdict = MediaPathVerdict(name="media-path", kind=kind, available=True,
+                               reason="path looks viable")
+    try:
+        from bleep.bt_ref.constants import resolve_codec_token, codec_bluealsa_name
+        token = resolve_codec_token(codec)   # None for 'auto'/unknown/empty
+
+        # --- BlueALSA path: the codec must be in this build's matrix for the role ---
+        # Only the *bluealsa* backend uses the BlueALSA matrix; a generic "system" path (or a
+        # pipewire/pulseaudio backend) negotiates via its own stack, so we cannot predict its codec
+        # support here and must not mis-attribute a BlueALSA limitation to it (F-9).
+        if backend == "bluealsa" and token is not None:
+            from bleep.ble_ops.audio.bluealsa_backend import bluealsa_codec_matrix
+            matrix = bluealsa_codec_matrix()
+            ba = codec_bluealsa_name(token)
+            supported = matrix.get(kind, [])
+            if matrix and (ba is None or ba not in supported):
+                return MediaPathVerdict(
+                    name="media-path", kind=kind, available=False,
+                    failure="BACKEND_CODEC_UNSUPPORTED",
+                    reason=(f"BlueALSA {kind} cannot negotiate {codec!r} on this build "
+                            f"(supports: {', '.join(supported) or 'unknown'})"),
+                    remediation=MEDIA_FAILURE_REMEDIATION["BACKEND_CODEC_UNSUPPORTED"])
+
+        # --- Mode-A endpoint path: endpoint contention is the dominant dead-end ---
+        elif backend in (None, "endpoint"):
+            report = check_endpoint_contention(
+                contention_uuid or "", device_mac=device)
+            comps = sorted({o.backend for o in getattr(report, "competitors", [])
+                            if getattr(o, "backend", "") not in ("bleep", "")})
+            if getattr(report, "severity", "none") in ("warn", "block") and comps:
+                return MediaPathVerdict(
+                    name="media-path", kind=kind, available=False,
+                    failure="ENDPOINT_CONTENTION",
+                    reason=(f"competing media endpoint(s): {', '.join(comps)} — a BLEEP Mode-A "
+                            "endpoint may lose a2dp_select_eps"),
+                    remediation=MEDIA_FAILURE_REMEDIATION["ENDPOINT_CONTENTION"])
+
+        # --- capture from a phone: host CoD must advertise an audio sink (additive caveat) ---
+        # R-6: skip when the caller is about to apply the sink-CoD window (flag/config) — the
+        # warning would only tell them to do what they have already requested.
+        if role == "sink" and device and not sink_cod_pending:
+            major = _adapter_cod_major(adapter)
+            if major is not None and major != 0x04:   # 0x04 == Audio/Video major
+                verdict.caveats.append(
+                    f"[COD_SUPPRESSED] host CoD major=0x{major:02x} is not Audio/Video — a phone may "
+                    "not route A2DP here. " + MEDIA_FAILURE_REMEDIATION["COD_SUPPRESSED"])
+    except Exception as exc:  # noqa: BLE001 — a preflight must never break a run
+        verdict.caveats.append(f"(preflight inconclusive: {exc})")
+    return verdict
 
 
 @dataclass
@@ -50,7 +199,8 @@ class DeviceState:
         return self.connected and self.paired and self.trusted
 
 
-def check_device_state(mac: str, transport: str = "auto") -> DeviceState:
+def check_device_state(mac: str, transport: str = "auto",
+                       adapter: Optional[str] = None) -> DeviceState:
     """Query a device's live state via the existing D-Bus wrappers.
 
     Parameters
@@ -60,6 +210,15 @@ def check_device_state(mac: str, transport: str = "auto") -> DeviceState:
     transport : str
         ``"le"`` for Low Energy, ``"classic"`` for BR/EDR, or ``"auto"``
         (default) which tries LE first, then Classic.
+    adapter : str, optional
+        The ``hciN`` the device is bonded on. BlueZ stores bonds **per-adapter**
+        (``/org/bluez/hciN/dev_…``), so on a multi-controller host a device bonded
+        on a non-default radio reads ``paired=False`` when queried on the default
+        one. Pass the operator-supplied ``--adapter`` so the state reflects the
+        right Device1. ``None`` keeps the default-adapter convention
+        (``ADAPTER_NAME`` ≡ ``hci0``; see docs/adapter_config.md "``--adapter``
+        default convention"). This *honours* an explicit pin — it does not
+        auto-select the ACL-holding controller (tracked future work).
 
     Returns
     -------
@@ -72,7 +231,7 @@ def check_device_state(mac: str, transport: str = "auto") -> DeviceState:
     def _query_le() -> Optional[DeviceState]:
         try:
             from bleep.dbuslayer.device_le import system_dbus__bluez_device__low_energy as _LEDev
-            dev = _LEDev(mac)
+            dev = _LEDev(mac, adapter) if adapter else _LEDev(mac)
             info = dev.get_device_info()
             return DeviceState(
                 connected=bool(info.get("connected")),
@@ -85,7 +244,7 @@ def check_device_state(mac: str, transport: str = "auto") -> DeviceState:
     def _query_classic() -> Optional[DeviceState]:
         try:
             from bleep.dbuslayer.device_classic import system_dbus__bluez_device__classic as _ClassicDev
-            dev = _ClassicDev(mac)
+            dev = _ClassicDev(mac, adapter) if adapter else _ClassicDev(mac)
             info = dev.get_device_info()
             return DeviceState(
                 connected=bool(info.get("connected")),
@@ -120,6 +279,84 @@ def require_adapter(adapter_name: Optional[str] = None) -> bool:
     _which = adapter_name if adapter_name else "default"
     print_and_log(f"[!] Bluetooth adapter not found or not ready: {_which}", LOG__GENERAL)
     return False
+
+
+# ===========================================================================
+# External hardware (HAL / F-1) — capability-provider detection + gate
+# ===========================================================================
+def _provider_declared(name: str, declared: Optional[dict]) -> bool:
+    """True when the user declared ownership of provider *name* in config (F-2).
+
+    Accepts the ``hardware:`` mapping from ``bleep.yaml`` (shape per
+    ``bleep/docs/hardware_abstraction_design.md``).  A provider is "declared"
+    when it appears in ``sniffers``/``sniffer`` lists or has a truthy top-level
+    key (``ubertooth: true`` or a ``btlejack: {…}`` sub-block).
+    """
+    if not declared:
+        return False
+    for list_key in ("sniffers", "sniffer"):
+        if name in (declared.get(list_key) or []):
+            return True
+    return bool(declared.get(name))
+
+
+def check_external_hardware(declared: Optional[dict] = None) -> HardwareInventory:
+    """Probe every provider once and fold in declared ownership (F-2 optional).
+
+    Parameters
+    ----------
+    declared : dict, optional
+        The ``hardware:`` block parsed from ``bleep.yaml``.  ``None`` (default)
+        until F-2 wires the config loader — detection-only in that case, so F-1
+        works standalone.  When given, a provider that is *declared but not
+        detected* keeps ``ready=False`` and gains an actionable mismatch note.
+
+    Returns
+    -------
+    HardwareInventory
+        One :class:`~bleep.hardware.providers.ProviderStatus` per provider.
+        Never raises — each ``detect`` is non-hanging and failure-safe.
+    """
+    inventory = HardwareInventory()
+    for provider in PROVIDERS:
+        if provider.detect is None:  # pragma: no cover — registry guarantees detect
+            continue
+        status = provider.detect()
+        if _provider_declared(provider.name, declared):
+            if not status.present:
+                status = replace(
+                    status,
+                    declared=True,
+                    detail=f"declared in config but not detected — {status.detail}",
+                )
+            else:
+                status = replace(status, declared=True)
+        inventory.providers[provider.name] = status
+    return inventory
+
+
+def require_provider(capability: str) -> Optional[ProviderStatus]:
+    """Return a *ready* provider status for *capability*, or ``None`` with a note.
+
+    Runtime gate for Class-B capabilities (``sniff``/``jam``/``hijack``/
+    ``detect-hidden``), mirroring :func:`require_adapter`'s UX: on failure it
+    prints exactly one actionable line and returns ``None`` so callers bail
+    cleanly (no traceback).  Native host-stack capabilities keep using
+    :func:`require_adapter` instead.
+    """
+    inventory = check_external_hardware()
+    for provider in PROVIDERS:
+        if capability in provider.capabilities:
+            status = inventory.providers.get(provider.name)
+            if status is not None and status.ready:
+                return status
+    options = ", ".join(p.name for p in providers_for(capability)) or "none"
+    print_and_log(
+        f"[!] No hardware provider ready for '{capability}'. "
+        f"Options: {options}. Run 'bleep --check-env' for hardware details.",
+        LOG__GENERAL,
+    )
+    return None
 
 
 @dataclass
@@ -159,6 +396,31 @@ class BtmgmtStatus:
 
 
 @dataclass
+class HardwareInventory:
+    """Detected external-radio providers, keyed by provider name (F-1 / HAL).
+
+    Populated by :func:`check_external_hardware`.  Purely informational in the
+    preflight summary — external hardware is *optional* and never fails
+    preflight; :func:`require_provider` is the per-capability runtime gate.
+    """
+
+    providers: Dict[str, ProviderStatus] = field(default_factory=dict)
+
+    def ready_providers(self) -> List[str]:
+        """Provider names whose hardware/tooling is ready to use now."""
+        return [name for name, st in self.providers.items() if st.ready]
+
+    def capability_ready(self, capability: str) -> bool:
+        """True when at least one provider for *capability* is ready."""
+        for provider in PROVIDERS:
+            if capability in provider.capabilities:
+                st = self.providers.get(provider.name)
+                if st is not None and st.ready:
+                    return True
+        return False
+
+
+@dataclass
 class PreflightReport:
     """Report of preflight check results."""
     
@@ -170,6 +432,11 @@ class PreflightReport:
     bluez_version: Optional[str] = None
     python_dependencies: Dict[str, str] = field(default_factory=dict)
     experimental: Dict[str, Any] = field(default_factory=dict)
+    hardware: Optional["HardwareInventory"] = None
+    # Runtime BlueZ/D-Bus capability snapshot (bleep.core.compat). Populated by
+    # run_preflight_checks; surfaced in the --check-env summary. Typed as Any to
+    # avoid importing compat at module load (lazy, cycle-safe).
+    compat: Optional[Any] = None
     
     def has_all_bluetooth_tools(self) -> bool:
         """Check if all required Bluetooth tools are available."""
@@ -408,13 +675,19 @@ def _check_audio_tools() -> Dict[str, bool]:
 # element enables so the preflight can tell the user *which* audio path is
 # unavailable rather than just "a plugin is missing".  Element names are the
 # GStreamer factory names probed via ``Gst.ElementFactory.find()``.
-_GST_CODEC_ELEMENTS: Dict[str, Tuple[str, ...]] = {
+# Values are a tuple of elements; an element is either a factory name (str) or a
+# nested tuple of alternative factory names (any one satisfies that slot).
+_GST_CODEC_ELEMENTS: Dict[str, Tuple[Any, ...]] = {
     # Recording: decode transport FD → WAV
     "sbc_decode": ("rtpsbcdepay", "sbcparse", "sbcdec"),   # A2DP capture (proven path)
     "mp3_decode": ("mpegaudioparse", "mpg123audiodec"),
     "aac_decode": ("aacparse", "avdec_aac"),
-    # Playback: encode file → transport FD
-    "sbc_encode": ("avenc_sbc", "audiobuffersplit"),
+    # Playback: encode file → transport FD. SBC encode accepts EITHER the native
+    # ``sbcenc`` (gst-plugins-bad, usually present — and what the decode path's
+    # ``sbcdec`` pairs with) OR the libav ``avenc_sbc`` (gst-libav); a nested tuple
+    # means "any of these satisfies the group". audio_codec.py picks whichever is
+    # installed at pipeline-build time.
+    "sbc_encode": (("avenc_sbc", "sbcenc"), "audiobuffersplit"),
     "mp3_encode": ("lamemp3enc",),
     "aac_encode": ("avenc_aac",),
     # Shared plumbing used by every pipeline
@@ -454,21 +727,48 @@ def _check_gstreamer_codec_plugins() -> Dict[str, bool]:
         except Exception:  # pragma: no cover — init failure ⇒ treat as no Gst
             gst = None
 
+    def _find(element: str) -> bool:
+        if gst is None:
+            return False
+        try:
+            return gst.ElementFactory.find(element) is not None
+        except Exception:  # pragma: no cover — defensive
+            return False
+
     for capability, elements in _GST_CODEC_ELEMENTS.items():
         cap_ok = True
         for element in elements:
-            if gst is None:
-                available = False
+            if isinstance(element, tuple):
+                # Alternatives group: present iff ANY alternative resolves. Record
+                # each alternative individually so the summary can name what's missing.
+                alt_ok = False
+                for alt in element:
+                    avail = _find(alt)
+                    result[alt] = avail
+                    alt_ok = alt_ok or avail
+                cap_ok = cap_ok and alt_ok
             else:
-                try:
-                    available = gst.ElementFactory.find(element) is not None
-                except Exception:  # pragma: no cover — defensive
-                    available = False
-            result[element] = available
-            cap_ok = cap_ok and available
+                available = _find(element)
+                result[element] = available
+                cap_ok = cap_ok and available
         result[f"{capability}_ok"] = cap_ok
 
     return result
+
+
+def _missing_codec_elements(capability: str, codec_plugins: Dict[str, bool]) -> List[str]:
+    """Return the elements of *capability*'s group that are absent, for display.
+
+    An alternatives sub-group counts as missing only when **all** of its members are
+    absent, and is rendered as ``"a/b"`` (any one would satisfy it)."""
+    missing: List[str] = []
+    for element in _GST_CODEC_ELEMENTS.get(capability, ()):
+        if isinstance(element, tuple):
+            if not any(codec_plugins.get(alt, False) for alt in element):
+                missing.append("/".join(element))
+        elif not codec_plugins.get(element, False):
+            missing.append(element)
+    return missing
 
 
 def _codec_plugin_install_hint() -> str:
@@ -582,10 +882,7 @@ def diagnose_audio() -> None:
         for capability, label in _CODEC_CAPABILITY_LABELS:
             ok = codec_plugins.get(f"{capability}_ok", False)
             status = "OK" if ok else "MISSING"
-            missing = [
-                el for el in _GST_CODEC_ELEMENTS.get(capability, ())
-                if not codec_plugins.get(el, False)
-            ]
+            missing = _missing_codec_elements(capability, codec_plugins)
             detail = f" (missing: {', '.join(missing)})" if (missing and not ok) else ""
             print_and_log(f"    {label}: {status}{detail}", LOG__USER)
         if not codec_plugins.get("sbc_decode_ok", False):
@@ -986,7 +1283,26 @@ def run_preflight_checks(use_cache: bool = True) -> PreflightReport:
         report.bluetooth_tools["btmgmt"] = report.btmgmt.runnable
 
     report.experimental = _check_experimental_mode()
-    
+
+    # Runtime capability snapshot (consumed at runtime, not just displayed).
+    # Reuses the probes above; refresh when the caller forced a fresh report.
+    try:
+        from bleep.core.compat import get_compat
+
+        report.compat = get_compat(refresh=not use_cache)
+    except Exception:  # noqa: BLE001 — compat must never break preflight
+        report.compat = None
+
+    # External radios (HAL / F-1) folded with declared hardware from the
+    # optional YAML config (F-2). Optional, never fails: a missing/invalid
+    # config yields ``{}`` and detection-only behaviour.
+    try:
+        from bleep.core.config import get_declared_hardware
+        _declared = get_declared_hardware()
+    except Exception:  # noqa: BLE001 — config must never break preflight
+        _declared = None
+    report.hardware = check_external_hardware(declared=_declared)
+
     # Cache the results
     _preflight_cache = report
     
@@ -1021,10 +1337,7 @@ def _print_codec_plugin_section(report: PreflightReport) -> None:
         line = f"  {status} {label}"
         if not ok:
             # Name the specific missing element(s) so the fix is obvious.
-            missing = [
-                el for el in _GST_CODEC_ELEMENTS.get(capability, ())
-                if not plugins.get(el, False)
-            ]
+            missing = _missing_codec_elements(capability, plugins)
             if missing:
                 line += f"  — missing: {', '.join(missing)}"
         print_and_log(line, LOG__GENERAL)
@@ -1037,6 +1350,47 @@ def _print_codec_plugin_section(report: PreflightReport) -> None:
             LOG__GENERAL,
         )
         print_and_log(_codec_plugin_install_hint(), LOG__GENERAL)
+
+
+def _print_external_hardware_section(report: PreflightReport) -> None:
+    """Render the optional External-Hardware capability block (HAL / F-1).
+
+    Informational only — external radios are optional and never fail preflight.
+    Lists each provider's readiness (with remediation) and, per Class-B
+    capability, whether any provider is ready.
+    """
+    inv = report.hardware
+    print_and_log(
+        "\n[+] External Hardware (optional — for sniff/jam/hijack/detect-hidden):",
+        LOG__GENERAL,
+    )
+    if inv is None or not inv.providers:
+        print_and_log("  (not probed)", LOG__GENERAL)
+        return
+
+    for provider in PROVIDERS:
+        st = inv.providers.get(provider.name)
+        if st is None:
+            continue
+        mark = "✓" if st.ready else "✗"
+        ver = f" v{st.version}" if st.version else ""
+        decl = " [declared]" if st.declared else ""
+        state = "ready" if st.ready else "not ready"
+        line = f"  {mark} {st.name}{ver}{decl}: {state}"
+        if st.detail:
+            line += f" — {st.detail}"
+        print_and_log(line, LOG__GENERAL)
+
+    print_and_log("  Capabilities:", LOG__GENERAL)
+    for capability in ALL_CAPABILITIES:
+        names = ", ".join(p.name for p in providers_for(capability)) or "none"
+        if inv.capability_ready(capability):
+            print_and_log(f"    {capability}: available (provider ready)", LOG__GENERAL)
+        else:
+            print_and_log(
+                f"    {capability}: unavailable — needs one of: {names}",
+                LOG__GENERAL,
+            )
 
 
 def print_preflight_summary(report: Optional[PreflightReport] = None) -> None:
@@ -1120,21 +1474,94 @@ def print_preflight_summary(report: Optional[PreflightReport] = None) -> None:
     # Bluetooth configuration
     print_and_log("\n[+] Bluetooth Configuration:", LOG__GENERAL)
     if report.bluetooth_config.get("config_dir_exists"):
-        print_and_log(f"  ✓ /etc/bluetooth exists", LOG__GENERAL)
+        print_and_log("  ✓ /etc/bluetooth exists", LOG__GENERAL)
         config_files = report.bluetooth_config.get("config_files", [])
         if config_files:
             print_and_log(f"  ✓ Config files: {', '.join(config_files)}", LOG__GENERAL)
         else:
-            print_and_log(f"  ⚠ No common config files found", LOG__GENERAL)
+            print_and_log("  ⚠ No common config files found", LOG__GENERAL)
     else:
-        print_and_log(f"  ✗ /etc/bluetooth not found", LOG__GENERAL)
+        print_and_log("  ✗ /etc/bluetooth not found", LOG__GENERAL)
     
     # BlueZ version
     print_and_log("\n[+] BlueZ Version:", LOG__GENERAL)
     if report.bluez_version:
         print_and_log(f"  ✓ {report.bluez_version}", LOG__GENERAL)
     else:
-        print_and_log(f"  ✗ Unable to determine version", LOG__GENERAL)
+        print_and_log("  ✗ Unable to determine version", LOG__GENERAL)
+
+    # Runtime compatibility snapshot (what BLEEP will actually use at runtime).
+    cmp = report.compat
+    if cmp is not None:
+        print_and_log("\n[+] BlueZ compatibility (runtime):", LOG__GENERAL)
+        vt = ".".join(str(n) for n in cmp.version_tuple) if cmp.version_tuple else "unknown"
+        print_and_log(
+            f"  • version={cmp.bluez_version or 'unknown'} (parsed {vt}); "
+            f"dbus-python={cmp.dbus_python_version or 'unknown'}; "
+            f"experimental={'on' if cmp.experimental_enabled else 'off'}",
+            LOG__GENERAL,
+        )
+        try:
+            from bleep.core.compat import supports as _supports
+
+            feats = [
+                "gatt_server", "le_advertising", "media", "advmon",
+                "connect_device", "battery_provider",
+            ]
+            flags = []
+            for _f in feats:
+                try:
+                    flags.append(f"{_f}={'✓' if _supports(_f) else '✗'}")
+                except Exception:  # noqa: BLE001
+                    flags.append(f"{_f}=?")
+            print_and_log("    features: " + "  ".join(flags), LOG__GENERAL)
+        except Exception:  # noqa: BLE001
+            pass
+
+        # Modular interaction paths (RFCOMM AT/SPP, OBEX profiles).
+        try:
+            from bleep.core.interaction import list_paths as _list_paths
+
+            print_and_log("\n[+] Interaction paths:", LOG__GENERAL)
+            for st in _list_paths():
+                mark = "✓" if st.available else "✗"
+                line = f"  {mark} {st.name} — {st.reason}"
+                print_and_log(line, LOG__GENERAL)
+                if not st.available and st.remediation:
+                    print_and_log(f"      ↳ {st.remediation}", LOG__GENERAL)
+                for cav in st.caveats:
+                    print_and_log(f"      • caveat: {cav}", LOG__GENERAL)
+        except Exception as _exc:  # noqa: BLE001 — never break --check-env
+            print_and_log(f"  (interaction-path probe skipped: {_exc})", LOG__DEBUG)
+
+        # Raw SCO audio capability (Phase D1). Static only — live data-flow needs
+        # the `classic-sco check <MAC>` diagnostic against an active (e)SCO.
+        try:
+            from bleep.core.compat import sco_support as _sco_support
+
+            sco = _sco_support()
+            mark = "✓" if sco.get("socket_creatable") else "✗"
+            print_and_log("\n[+] SCO audio (raw BTPROTO_SCO):", LOG__GENERAL)
+            print_and_log(f"  {mark} socket_creatable={sco.get('socket_creatable')} — "
+                          f"{sco.get('detail', '')}", LOG__GENERAL)
+            if sco.get("socket_creatable"):
+                wbs_mark = "✓" if sco.get("wbs_socket_capable") else "✗"
+                print_and_log(f"  {wbs_mark} wbs_socket_capable={sco.get('wbs_socket_capable')} "
+                              "— Transparent air-mode for wideband mSBC (WBS)", LOG__GENERAL)
+                print_and_log("    Live SCO-over-HCI data flow is controller-dependent; "
+                              "verify with 'bleep classic-sco check <MAC>' during an "
+                              "active HFP call. Wideband (mSBC) also needs the peer to "
+                              "negotiate eSCO-Transparent.", LOG__GENERAL)
+                # SCO transport investigation: surfaces the USB/IP isoc-alt-setting gap that
+                # mis-reports the MTU and breaks raw SCO-TX (see bleep/docs/sco_audio.md).
+                try:
+                    from bleep.analysis.sco_transport import (
+                        sco_transport_report, format_report)
+                    print_and_log(format_report(sco_transport_report()), LOG__GENERAL)
+                except Exception:  # noqa: BLE001 — diagnostic only
+                    pass
+        except Exception as _exc:  # noqa: BLE001 — never break --check-env
+            print_and_log(f"  (SCO probe skipped: {_exc})", LOG__DEBUG)
 
     exp = report.experimental or {}
     print_and_log("\n[+] BlueZ experimental (-E):", LOG__GENERAL)
@@ -1166,7 +1593,10 @@ def print_preflight_summary(report: Optional[PreflightReport] = None) -> None:
         )
         if am:
             print_and_log(f"    {exp.get('hint', '')}", LOG__GENERAL)
-    
+
+    # External hardware (HAL / F-1) — optional radios for sniff/jam/hijack/detect.
+    _print_external_hardware_section(report)
+
     # Python dependencies
     print_and_log("\n[+] Python Dependencies:", LOG__GENERAL)
     for package, version in sorted(report.python_dependencies.items()):
@@ -1416,7 +1846,7 @@ def _deep_endpoint_probe(
     try:
         dbus_proxy = bus.get_object("org.freedesktop.DBus", "/org/freedesktop/DBus")
         dbus_iface = dbus.Interface(dbus_proxy, "org.freedesktop.DBus")
-        names = call_method_with_timeout(dbus_iface, "ListNames", timeout=timeout)
+        names = call_method_with_timeout(dbus_iface, "ListNames", timeout=timeout, quiet=True)
     except Exception as exc:
         print_and_log(
             f"[debug] deep endpoint probe: ListNames failed: {exc}",
@@ -1443,7 +1873,7 @@ def _deep_endpoint_probe(
                 proxy, "org.freedesktop.DBus.Introspectable",
             )
             xml = call_method_with_timeout(
-                introspect_iface, "Introspect", timeout=timeout,
+                introspect_iface, "Introspect", timeout=timeout, quiet=True,
             )
         except Exception:
             return []
@@ -1491,6 +1921,7 @@ def _deep_endpoint_probe(
                 "GetConnectionUnixProcessID",
                 name_str,
                 timeout=timeout,
+                quiet=True,
             )
             pid = int(pid_raw)
             cmdline = _read_proc_comm(pid)
@@ -1510,7 +1941,7 @@ def _deep_endpoint_probe(
                 uuid_val = str(call_method_with_timeout(
                     props_iface, "Get",
                     "org.bluez.MediaEndpoint1", "UUID",
-                    timeout=timeout,
+                    timeout=timeout, quiet=True,
                 ))
             except Exception:
                 uuid_val = None
@@ -1518,7 +1949,7 @@ def _deep_endpoint_probe(
                 codec_raw = call_method_with_timeout(
                     props_iface, "Get",
                     "org.bluez.MediaEndpoint1", "Codec",
-                    timeout=timeout,
+                    timeout=timeout, quiet=True,
                 )
                 codec_val = int(codec_raw)
             except Exception:
@@ -1651,8 +2082,8 @@ def check_endpoint_contention(
 # NEVER mutate host networking (no modprobe, no bridge creation, no sysctl).
 # Opt-in provisioning is tracked as Future Work (todo_tracker "NAP host
 # auto-setup").  See also the BNEP PSM/role definitions in
-# ``workDir/bluez/lib/bnep.h`` and the server bridge flow in
-# ``workDir/bluez/profiles/network/server.c``.
+# ``bluez/lib/bnep.h`` and the server bridge flow in
+# ``bluez/profiles/network/server.c``.
 
 _PAN_KERNEL_MODULE = "bnep"
 
@@ -1878,3 +2309,445 @@ def print_pan_prereq_summary(report: PanPrereqReport) -> None:
             print_and_log(f"      → {step}", LOG__GENERAL)
     else:
         print_and_log("  ✓ All PAN prerequisites satisfied", LOG__GENERAL)
+
+
+# ---------------------------------------------------------------------------
+# BP-4: deployment / visibility prerequisites (BluePot capability port)
+# ---------------------------------------------------------------------------
+@dataclass
+class DeploymentPrereqReport:
+    """Host-side prerequisites for deploying BLEEP's inbound listeners.
+
+    Pure snapshot — :func:`check_deployment_prereqs` never mutates state.
+    ``obexd_server_capable`` indicates obexd exposes ``AgentManager1`` (so the
+    OBEX push server can register); ``compat_mode`` reflects whether
+    ``bluetoothd`` runs with ``-C``/``--compat`` (legacy SDP interface, needed
+    by some legacy attack tooling / ``sdptool``); ``sdptool_available`` records
+    the deprecated SDP CLI's presence.
+    """
+
+    adapter: Optional[str] = None
+    obexd_server_capable: bool = False
+    compat_mode: bool = False
+    sdptool_available: bool = False
+    adapter_discoverable: Optional[bool] = None
+
+    def instructions(self) -> List[str]:
+        steps: List[str] = []
+        if not self.obexd_server_capable:
+            steps.append(
+                "obexd AgentManager1 not reachable on the session bus — start a "
+                "server-capable obexd (e.g. 'systemctl --user start obex' or "
+                "'/usr/libexec/bluetooth/obexd -r <root>') before 'classic-opp-server'."
+            )
+        if not self.compat_mode:
+            steps.append(
+                "bluetoothd not in compat mode — legacy SDP tooling may not see "
+                "emulated services. To enable: add '-C --noplugin=sap' via a "
+                "systemd drop-in (e.g. 'systemctl edit bluetooth', set "
+                "ExecStart=/usr/libexec/bluetooth/bluetoothd -C --noplugin=sap) "
+                "then 'systemctl daemon-reload && systemctl restart bluetooth'."
+            )
+        if not self.sdptool_available:
+            steps.append(
+                "sdptool not found (deprecated) — only needed for manual SDP "
+                "record shaping; install 'bluez-deprecated'/'bluez-utils' if required."
+            )
+        if self.adapter_discoverable is False:
+            steps.append(
+                f"adapter {self.adapter} is not discoverable — run "
+                f"'bleep adapter-config set discoverable on --adapter {self.adapter}'."
+            )
+        return steps
+
+
+def _bluetoothd_in_compat_mode() -> bool:
+    """Best-effort detection of a ``bluetoothd`` launched with -C/--compat."""
+    try:
+        for pid in os.listdir("/proc"):
+            if not pid.isdigit():
+                continue
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                    argv = fh.read().split(b"\x00")
+            except OSError:
+                continue
+            if argv and argv[0].endswith(b"bluetoothd"):
+                flags = {a.decode("latin-1", "replace") for a in argv[1:]}
+                if "-C" in flags or "--compat" in flags:
+                    return True
+    except OSError:
+        pass
+    return False
+
+
+def check_deployment_prereqs(adapter: str = "hci0") -> DeploymentPrereqReport:
+    """Snapshot the host prerequisites for deploying inbound listeners (BP-4b)."""
+    report = DeploymentPrereqReport(adapter=adapter)
+
+    # obexd server capability — AgentManager1 present on the session bus.
+    try:
+        import dbus  # local import: keep preflight importable without D-Bus
+        from bleep.bt_ref.constants import (
+            OBEX_SERVICE, OBEX_ROOT_PATH, OBEX_AGENT_MANAGER_INTERFACE,
+        )
+        bus = dbus.SessionBus()
+        obj = bus.get_object(OBEX_SERVICE, OBEX_ROOT_PATH)
+        dbus.Interface(obj, OBEX_AGENT_MANAGER_INTERFACE)
+        report.obexd_server_capable = True
+    except Exception:  # noqa: BLE001 — any failure means "not capable"
+        report.obexd_server_capable = False
+
+    report.compat_mode = _bluetoothd_in_compat_mode()
+    report.sdptool_available = shutil.which("sdptool") is not None
+
+    # Adapter discoverability (best-effort via D-Bus system bus).
+    try:
+        from bleep.dbuslayer.adapter import system_dbus__bluez_adapter
+        adp = system_dbus__bluez_adapter(adapter)
+        val = adp._get_property("Discoverable")
+        report.adapter_discoverable = bool(val) if val is not None else None
+    except Exception:  # noqa: BLE001
+        report.adapter_discoverable = None
+
+    return report
+
+
+def print_deployment_prereq_summary(report: DeploymentPrereqReport) -> None:
+    """Human-readable deployment prerequisite summary (BP-4b)."""
+    print_and_log(f"Deployment prerequisites (adapter {report.adapter}):", LOG__GENERAL)
+    print_and_log(
+        f"  {'✓' if report.obexd_server_capable else '✗'} obexd server capable "
+        f"(AgentManager1 reachable)", LOG__GENERAL,
+    )
+    print_and_log(
+        f"  {'✓' if report.compat_mode else '✗'} bluetoothd compat mode (-C)",
+        LOG__GENERAL,
+    )
+    print_and_log(
+        f"  {'✓' if report.sdptool_available else '✗'} sdptool available (optional)",
+        LOG__GENERAL,
+    )
+    disc = report.adapter_discoverable
+    disc_mark = "✓" if disc else ("✗" if disc is False else "?")
+    print_and_log(f"  {disc_mark} adapter discoverable", LOG__GENERAL)
+    steps = report.instructions()
+    if steps:
+        print_and_log("  ⚠ Recommended actions:", LOG__GENERAL)
+        for step in steps:
+            print_and_log(f"      → {step}", LOG__GENERAL)
+    else:
+        print_and_log("  ✓ All deployment prerequisites satisfied", LOG__GENERAL)
+
+
+# ---------------------------------------------------------------------------
+@dataclass
+class TelephonyPrereqReport:
+    """Host-side prerequisites for the Classic-telephony test-bed's on-air tiers.
+
+    Pure snapshot — :func:`check_telephony_prereqs` never mutates host state. It only
+    **aggregates** checks that already exist elsewhere and telephony-scopes them, then
+    classifies a verdict per tier; it re-implements no probe:
+
+    * kernel RFCOMM  — :func:`bleep.core.interaction.check_path` (``rfcomm-at`` path)
+    * controllers    — :meth:`bleep.dbuslayer.adapter.system_dbus__bluez_adapter.list_adapters`
+    * SSP/controller — :func:`check_btmgmt` (privilege-aware; never hangs)
+    * target bond    — :func:`check_device_state`
+    * Experimental   — :func:`bleep.core.compat.supports` (``"telephony"``)
+    * Telephony1     — :func:`bleep.dbuslayer.telephony.find_telephony_paths` (host-wide, F4)
+    * oFono          — :func:`bleep.dbuslayer.ofono.is_ofono_available` (F5)
+    * raw SCO        — :func:`bleep.core.compat.sco_support` (audio context only)
+
+    **Tier B** (raw RFCOMM / raw-AT) needs only the RFCOMM transport + an HF-side
+    controller — raw-AT is the portable oracle (F4), so Experimental/Telephony1/oFono are
+    *informational* for it. **Tier C** (BlueZ ``Telephony1`` / oFono cross-check) additionally
+    wants Experimental + the telephony plugin, or an active oFono.
+    """
+
+    tier: str = "B"                       # "B" (RFCOMM) | "C" (Telephony1/oFono)
+    profile: str = "hfp"                  # "hfp" | "hsp"
+    adapter: Optional[str] = None         # HF-side controller (hciY) that sources the link
+    peer_adapter: Optional[str] = None    # serve-side controller (hciX) for a B1 loopback
+    target: Optional[str] = None          # AG MAC (optional; a live phone or the served AG)
+
+    # --- reused probe outcomes (snapshot) ---
+    rfcomm_ready: bool = False            # check_path("rfcomm-at").available
+    rfcomm_caveats: List[str] = field(default_factory=list)
+    adapters: List[Dict[str, Any]] = field(default_factory=list)   # list_adapters()
+    adapter_ready: Optional[bool] = None       # HF-side present+powered (None => not named)
+    peer_adapter_ready: Optional[bool] = None  # serve-side present+powered (None => not named)
+    btmgmt_present: bool = False
+    btmgmt_detail: Optional[str] = None
+    target_state: Optional["DeviceState"] = None   # None => no target given
+    sdp_channel: Optional[int] = None              # resolved AG channel (opt-in probe)
+    sdp_detail: Optional[str] = None
+    experimental_telephony: bool = False   # compat.supports("telephony") — Experimental on
+    telephony_objects: int = 0             # len(find_telephony_paths(None)) — plugin/objects live
+    ofono_available: bool = False
+    ofono_detail: str = ""
+    sco_socket_creatable: Optional[bool] = None    # compat.sco_support()["socket_creatable"]
+    sco_wbs_capable: Optional[bool] = None
+
+    @property
+    def powered_controllers(self) -> int:
+        return sum(1 for a in self.adapters if a.get("powered"))
+
+    @property
+    def blockers(self) -> List[str]:
+        """Hard prerequisites missing *for this tier* — the run would certainly fail.
+
+        Tier B blocks only on the RFCOMM transport and an HF-side controller (raw-AT is
+        portable); Tier C's Telephony1/oFono gaps are surfaced as *recommended actions*
+        (see :meth:`instructions`), not hard blocks, because oFono or a live phone can
+        still satisfy C and the host state is operator-switchable.
+        """
+        b: List[str] = []
+        if not self.rfcomm_ready:
+            b.append("kernel RFCOMM socket support (BTPROTO_RFCOMM) is absent")
+        if self.adapter is not None and self.adapter_ready is False:
+            b.append(f"HF-side controller {self.adapter} is not present+powered")
+        elif self.adapter is None and self.powered_controllers == 0:
+            b.append("no powered Bluetooth controller is present")
+        if self.peer_adapter is not None and self.peer_adapter_ready is False:
+            b.append(f"serve-side controller {self.peer_adapter} is not present+powered")
+        return b
+
+    @property
+    def blocked(self) -> bool:
+        return bool(self.blockers)
+
+    @property
+    def ready(self) -> bool:
+        return not self.blocked
+
+    def instructions(self) -> List[str]:
+        """Recommended operator actions — only lines for what is wrong/relevant."""
+        steps: List[str] = []
+        if not self.rfcomm_ready:
+            steps.append(
+                "kernel RFCOMM unavailable — load it ('sudo modprobe rfcomm') and use a Python "
+                "built with AF_BLUETOOTH; Tier B cannot open an RFCOMM socket without it.")
+        if self.adapter is not None and self.adapter_ready is False:
+            steps.append(
+                f"power/verify the HF-side controller {self.adapter} "
+                f"('bleep adapter-config power on --adapter {self.adapter}').")
+        if self.adapter is None:
+            steps.append(
+                "name the HF-side controller with --adapter hciY (the served AG lives on a "
+                "*different* hciX) for the two-adapter B1 loopback.")
+        elif self.peer_adapter is not None and self.adapter == self.peer_adapter:
+            steps.append(
+                "--adapter and --peer-adapter are the same controller; a two-adapter loopback "
+                "needs the AG served on a different hciX than the HF verifies from.")
+        if self.peer_adapter is not None and self.peer_adapter_ready is False:
+            steps.append(f"power/verify the serve-side controller {self.peer_adapter}.")
+        if self.target is not None and self.target_state is not None and not self.target_state.fully_bonded:
+            ts = self.target_state
+            steps.append(
+                f"{self.target} is not bonded+trusted (connected={ts.connected} paired={ts.paired} "
+                f"trusted={ts.trusted}); for a real phone AG bond+trust it first. A self-served "
+                "loopback AG over SPP may not require a bond.")
+        if self.target is not None and self.sdp_channel is None and self.sdp_detail:
+            steps.append(
+                f"SDP did not resolve the {self.profile.upper()}-AG channel ({self.sdp_detail}); pass "
+                "--channel N to force it (a self-served record is often not resolvable across local adapters).")
+        if self.tier == "C":
+            if not self.experimental_telephony:
+                steps.append(
+                    "BlueZ Experimental is off — Tier C Telephony1 needs bluetoothd -E / Experimental=true. "
+                    "(Raw-AT Tier B does not; it is the portable oracle — F4.)")
+            if self.telephony_objects == 0:
+                steps.append(
+                    "no org.bluez.Telephony1 objects present — the telephony plugin may be absent from this "
+                    "host's bluetoothd -P allow-list (F4), or no HFP phone is connected yet. Confirm live at "
+                    "gate C2, or use oFono / raw-AT.")
+            if not self.ofono_available:
+                steps.append(
+                    f"oFono is not active ({self.ofono_detail}); the C3 SCO cross-check needs it (and "
+                    "deliberate HFP-ownership isolation — F5).")
+        return steps
+
+    def as_dict(self) -> Dict[str, Any]:
+        ts = self.target_state
+        return {
+            "tier": self.tier, "profile": self.profile, "adapter": self.adapter,
+            "peer_adapter": self.peer_adapter, "target": self.target,
+            "rfcomm_ready": self.rfcomm_ready, "rfcomm_caveats": list(self.rfcomm_caveats),
+            "adapters": self.adapters, "powered_controllers": self.powered_controllers,
+            "adapter_ready": self.adapter_ready, "peer_adapter_ready": self.peer_adapter_ready,
+            "btmgmt_present": self.btmgmt_present, "btmgmt_detail": self.btmgmt_detail,
+            "target_state": (None if ts is None else {
+                "connected": ts.connected, "paired": ts.paired, "trusted": ts.trusted,
+                "fully_bonded": ts.fully_bonded}),
+            "sdp_channel": self.sdp_channel, "sdp_detail": self.sdp_detail,
+            "experimental_telephony": self.experimental_telephony,
+            "telephony_objects": self.telephony_objects,
+            "ofono_available": self.ofono_available, "ofono_detail": self.ofono_detail,
+            "sco_socket_creatable": self.sco_socket_creatable, "sco_wbs_capable": self.sco_wbs_capable,
+            "ready": self.ready, "blockers": self.blockers,
+        }
+
+
+def check_telephony_prereqs(*, tier: str = "B", profile: str = "hfp",
+                            adapter: Optional[str] = None, peer_adapter: Optional[str] = None,
+                            target: Optional[str] = None, probe_sdp: bool = False,
+                            sdp_timeout: float = 6.0) -> TelephonyPrereqReport:
+    """Snapshot the Classic-telephony on-air host prerequisites (plan §4.6).
+
+    Aggregates existing probes — nothing here opens a call or mutates host state. The SDP
+    channel probe is **opt-in** (*probe_sdp*, and only with a *target*) because it touches
+    the air; every other check is local or D-Bus introspection. Each probe is wrapped so one
+    failing check never breaks the scorecard, and a failed probe is recorded (not silently
+    swallowed) so "couldn't determine" is distinguishable from a genuine negative.
+    """
+    tier = "C" if str(tier).upper() == "C" else "B"
+    profile = "hsp" if str(profile).lower() == "hsp" else "hfp"
+    report = TelephonyPrereqReport(
+        tier=tier, profile=profile, adapter=adapter, peer_adapter=peer_adapter,
+        target=(target.strip().upper() if target else None))
+
+    # 1. kernel RFCOMM (interaction path) — reuse check_path
+    try:
+        from bleep.core.interaction import check_path
+        st = check_path("rfcomm-at")
+        report.rfcomm_ready = bool(st.available)
+        report.rfcomm_caveats = list(st.caveats)
+    except Exception as exc:  # noqa: BLE001
+        report.rfcomm_ready = False
+        report.rfcomm_caveats = [f"RFCOMM path probe failed: {exc}"]
+
+    # 2. controllers — reuse list_adapters
+    try:
+        from bleep.dbuslayer.adapter import system_dbus__bluez_adapter as _A
+        report.adapters = _A.list_adapters()
+    except Exception:  # noqa: BLE001
+        report.adapters = []
+
+    def _powered(name: Optional[str]) -> Optional[bool]:
+        if name is None:
+            return None
+        for a in report.adapters:
+            if a.get("name") == name:
+                return bool(a.get("powered"))
+        return False   # named but not present
+    report.adapter_ready = _powered(adapter)
+    report.peer_adapter_ready = _powered(peer_adapter)
+
+    # 3. btmgmt / SSP context — reuse check_btmgmt (privilege-safe, never hangs)
+    try:
+        bt = check_btmgmt()
+        report.btmgmt_present = bool(bt.present)
+        report.btmgmt_detail = bt.detail
+    except Exception:  # noqa: BLE001
+        report.btmgmt_present = False
+
+    # 4. target bond state — reuse check_device_state
+    if report.target:
+        try:
+            report.target_state = check_device_state(report.target, "classic",
+                                                     adapter=report.adapter)
+        except Exception:  # noqa: BLE001
+            report.target_state = None
+
+    # 5. SDP AG channel — OPT-IN (touches the air); reuse discover_service_channel_ex
+    if probe_sdp and report.target:
+        try:
+            from bleep.ble_ops.classic.sdp import discover_service_channel_ex
+            uuid = "0x111F" if profile == "hfp" else "0x1112"
+            res = discover_service_channel_ex(report.target, uuid, timeout=int(sdp_timeout))
+            if res.ok:
+                report.sdp_channel = res.channel
+            report.sdp_detail = res.message()
+        except Exception as exc:  # noqa: BLE001
+            report.sdp_detail = f"SDP probe failed: {exc}"
+
+    # 6/7. Experimental + Telephony1 objects (F4) — reuse compat + find_telephony_paths
+    try:
+        from bleep.core import compat
+        report.experimental_telephony = bool(compat.supports("telephony"))
+    except Exception:  # noqa: BLE001
+        report.experimental_telephony = False
+    try:
+        from bleep.dbuslayer.telephony import find_telephony_paths
+        report.telephony_objects = len(find_telephony_paths(None))
+    except Exception:  # noqa: BLE001
+        report.telephony_objects = 0
+
+    # 8. oFono presence (F5) — reuse is_ofono_available
+    try:
+        from bleep.dbuslayer.ofono import is_ofono_available
+        report.ofono_available, report.ofono_detail = is_ofono_available()
+    except Exception as exc:  # noqa: BLE001
+        report.ofono_available, report.ofono_detail = False, f"oFono probe failed: {exc}"
+
+    # 9. raw SCO static capability (audio context; control-plane needs none) — reuse compat
+    try:
+        from bleep.core import compat
+        sco = compat.sco_support()
+        report.sco_socket_creatable = bool(sco.get("socket_creatable"))
+        report.sco_wbs_capable = bool(sco.get("wbs_socket_capable"))
+    except Exception:  # noqa: BLE001
+        pass
+
+    return report
+
+
+def print_telephony_prereq_summary(report: TelephonyPrereqReport) -> None:
+    """Human-readable Classic-telephony host-readiness scorecard (plan §4.6)."""
+    def _mark(v) -> str:                       # True->✓  False->✗  None->?
+        return "✓" if v is True else ("✗" if v is False else "?")
+
+    hf = report.adapter or "auto"
+    peer = report.peer_adapter or "-"
+    tgt = report.target or "-"
+    print_and_log(
+        f"Classic-telephony host-readiness — tier {report.tier}, profile {report.profile} "
+        f"(hf-adapter={hf} peer-adapter={peer} target={tgt}):", LOG__GENERAL)
+
+    # --- Tier B transport essentials (hard requirements) ---
+    print_and_log(f"  {_mark(report.rfcomm_ready)} kernel RFCOMM socket (BTPROTO_RFCOMM)", LOG__GENERAL)
+    for cav in report.rfcomm_caveats:
+        print_and_log(f"      · {cav}", LOG__GENERAL)
+    names = ", ".join(a["name"] for a in report.adapters) or "none"
+    print_and_log(
+        f"  {_mark(report.powered_controllers > 0)} controllers powered: "
+        f"{report.powered_controllers}/{len(report.adapters)} ({names})", LOG__GENERAL)
+    if report.adapter is not None:
+        print_and_log(f"  {_mark(report.adapter_ready)} HF-side controller {report.adapter} "
+                      "present+powered", LOG__GENERAL)
+    if report.peer_adapter is not None:
+        print_and_log(f"  {_mark(report.peer_adapter_ready)} serve-side controller "
+                      f"{report.peer_adapter} present+powered", LOG__GENERAL)
+    print_and_log(f"  {_mark(report.btmgmt_present)} btmgmt present "
+                  "(SSP/controller detail needs root; CSR ships SSP off)", LOG__GENERAL)
+    if report.target_state is not None:
+        ts = report.target_state
+        print_and_log(
+            f"  {_mark(ts.fully_bonded)} target {report.target} bonded+trusted "
+            f"(connected={ts.connected} paired={ts.paired} trusted={ts.trusted})", LOG__GENERAL)
+    if report.sdp_channel is not None:
+        print_and_log(f"  ✓ SDP {report.profile.upper()}-AG channel: {report.sdp_channel}", LOG__GENERAL)
+    elif report.sdp_detail:
+        print_and_log(f"  ? SDP {report.profile.upper()}-AG channel: {report.sdp_detail}", LOG__GENERAL)
+
+    # --- Tier C context (informational for a Tier-B run) ---
+    print_and_log(f"  {_mark(report.experimental_telephony)} BlueZ Experimental "
+                  "(Telephony1; Tier C) [i]", LOG__GENERAL)
+    print_and_log(f"  {'✓' if report.telephony_objects else 'i'} Telephony1 objects live: "
+                  f"{report.telephony_objects} (per-connected-device; F4 — confirm at C2)", LOG__GENERAL)
+    print_and_log(f"  {'✓' if report.ofono_available else 'i'} oFono backend "
+                  f"(Tier C / F5): {report.ofono_detail}", LOG__GENERAL)
+    if report.sco_socket_creatable is not None:
+        print_and_log(f"  {_mark(report.sco_socket_creatable)} raw SCO socket "
+                      f"(audio/T1-2; control-plane needs none) wbs={report.sco_wbs_capable}", LOG__GENERAL)
+
+    # --- verdict + actions ---
+    if report.blocked:
+        print_and_log(f"  ⚠ BLOCKED (tier {report.tier}): {'; '.join(report.blockers)}", LOG__GENERAL)
+    steps = report.instructions()
+    if steps:
+        print_and_log("  ⚠ Recommended actions:", LOG__GENERAL)
+        for step in steps:
+            print_and_log(f"      → {step}", LOG__GENERAL)
+    elif report.ready:
+        print_and_log(f"  ✓ Tier {report.tier} host prerequisites satisfied", LOG__GENERAL)

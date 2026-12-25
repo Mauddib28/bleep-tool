@@ -7,6 +7,7 @@ filtering, and routing in a structured and persistent way.
 import enum
 import json
 import os
+import tempfile
 from dataclasses import dataclass, field, asdict
 from datetime import datetime
 from pathlib import Path
@@ -55,7 +56,13 @@ class SignalFilter:
     value_pattern: Optional[str] = None
     min_value_length: Optional[int] = None
     max_value_length: Optional[int] = None
-    
+    # strict=False (default, unchanged behaviour): a scoped criterion is checked only when the
+    # signal carries that field — a signal missing the field still matches (capture-maximizing;
+    # many signals legitimately omit device_mac/char_uuid). strict=True: a signal that LACKS a
+    # field the filter scopes on does NOT match — precise matching for egress (FORWARD) routes
+    # where leaking other-context signals is a concern.
+    strict: bool = False
+
     # Compiled regex patterns (not serialized)
     _path_regex: Optional[Pattern] = field(default=None, repr=False)
     _value_regex: Optional[Pattern] = field(default=None, repr=False)
@@ -89,47 +96,52 @@ class SignalFilter:
         # Check signal type
         if self.signal_type and self.signal_type != SignalType.ANY and self.signal_type != signal_type:
             return False
-        
-        # Check device MAC
-        if self.device_mac and device_mac and self.device_mac.upper() != device_mac.upper():
-            return False
-        
-        # Check service UUID
-        if self.service_uuid and service_uuid and self.service_uuid.upper() != service_uuid.upper():
-            return False
-        
-        # Check characteristic UUID
-        if self.char_uuid and char_uuid and self.char_uuid.upper() != char_uuid.upper():
-            return False
-        
-        # Check path pattern
+
+        # Scoped string criteria. Non-strict (default): compare only when the signal carries the
+        # field (an absent field still matches). Strict: an absent field the filter scopes on
+        # fails the match (precise egress). A PRESENT value that mismatches always fails.
+        for want, got, ci in (
+            (self.device_mac, device_mac, True),
+            (self.service_uuid, service_uuid, True),
+            (self.char_uuid, char_uuid, True),
+            (self.property_name, property_name, False),
+        ):
+            if not want:
+                continue
+            if got:
+                if (want.upper() != got.upper()) if ci else (want != got):
+                    return False
+            elif self.strict:
+                return False
+
+        # Check path pattern (path is always present)
         if self._path_regex and not self._path_regex.search(path):
             return False
-        
-        # Check property name
-        if self.property_name and property_name and self.property_name != property_name:
-            return False
-        
+
         # Check value pattern and length constraints
         if value is not None:
             # Convert value to string for pattern matching if it's bytes
             value_str = value.hex() if isinstance(value, bytes) else str(value)
-            
+
             if self._value_regex and not self._value_regex.search(value_str):
                 return False
-            
+
             if self.min_value_length is not None:
                 if isinstance(value, bytes) and len(value) < self.min_value_length:
                     return False
                 elif isinstance(value, str) and len(value) < self.min_value_length:
                     return False
-            
+
             if self.max_value_length is not None:
                 if isinstance(value, bytes) and len(value) > self.max_value_length:
                     return False
                 elif isinstance(value, str) and len(value) > self.max_value_length:
                     return False
-        
+        elif self.strict and (self._value_regex or self.min_value_length is not None
+                              or self.max_value_length is not None):
+            # strict: a value-scoped filter does not match a signal that carries no value
+            return False
+
         # All checks passed
         return True
     
@@ -340,10 +352,24 @@ def save_config(config: SignalCaptureConfig, filename: Optional[str] = None) -> 
     
     # Update the timestamp
     config.updated_at = datetime.now().isoformat()
-    
-    with open(filepath, 'w') as f:
-        json.dump(config.to_dict(), f, indent=2)
-    
+
+    # Atomic write (same temp+os.replace precedent as the router's _save_json / survey writer):
+    # a crash or ENOSPC between truncate and flush can no longer corrupt or empty an existing
+    # config — the original stays intact until the atomic rename succeeds. (P4 hardened the signal
+    # data sink; the config writer shares the identical truncate-rewrite risk.)
+    dir_ = os.path.dirname(os.path.abspath(filepath)) or "."
+    fd, tmp = tempfile.mkstemp(prefix=".sigcfg-", suffix=".json.tmp", dir=dir_)
+    try:
+        with os.fdopen(fd, 'w') as f:
+            json.dump(config.to_dict(), f, indent=2)
+        os.replace(tmp, filepath)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
+
     print_and_log(f"[*] Saved signal configuration to {filepath}", LOG__DEBUG)
     return filepath
 

@@ -17,6 +17,8 @@ from bleep.bt_ref.constants import (
     ADAPTER_NAME,
     DBUS_PROPERTIES,
     MEDIA_INTERFACE,
+    MEDIA_PLAYER_INTERFACE,
+    MEDIA_ENDPOINT_INTERFACE,
 )
 from bleep.bt_ref.utils import dbus_to_python
 from bleep.core.log import print_and_log, LOG__GENERAL, LOG__DEBUG
@@ -113,21 +115,71 @@ class MediaService:
             )
             return False
 
+    def register_application(self, app_path: str, options: Optional[Dict[str, Any]] = None) -> bool:
+        """``Media1.RegisterApplication`` — register an ObjectManager root carrying one or
+        more MediaEndpoint1 objects (the modern, BAP-capable bulk registration; BlueZ
+        ``org.bluez.Media.rst``). For the full served application use
+        ``dbuslayer/media_application.MediaApplicationRunner``; this is the thin interface
+        wrapper for callers that manage their own app object."""
+        try:
+            self._interface.RegisterApplication(
+                dbus.ObjectPath(app_path),
+                dbus.Dictionary(options or {}, signature="sv"),
+            )
+            print_and_log(f"[+] Registered media application {app_path}", LOG__GENERAL)
+            return True
+        except dbus.exceptions.DBusException as e:
+            print_and_log(
+                f"[-] RegisterApplication failed ({app_path}): {e.get_dbus_name()}: {e.get_dbus_message() or ''}",
+                LOG__DEBUG,
+            )
+            return False
+
+    def unregister_application(self, app_path: str) -> bool:
+        """``Media1.UnregisterApplication`` — remove a previously registered media application."""
+        try:
+            self._interface.UnregisterApplication(dbus.ObjectPath(app_path))
+            print_and_log(f"[+] Unregistered media application {app_path}", LOG__GENERAL)
+            return True
+        except dbus.exceptions.DBusException as e:
+            print_and_log(
+                f"[-] UnregisterApplication failed ({app_path}): {e.get_dbus_name()}: {e.get_dbus_message() or ''}",
+                LOG__DEBUG,
+            )
+            return False
+
     # ------------------------------------------------------------------
     # Introspection helpers --------------------------------------------
     # ------------------------------------------------------------------
 
-    def get_registered_players(self) -> Optional[list[str]]:
-        """Return list of currently registered custom players (if supported)."""
+    def _managed_objects(self) -> Dict[str, Any]:
+        mgr = dbus.Interface(
+            self._bus.get_object(BLUEZ_SERVICE_NAME, "/"),
+            "org.freedesktop.DBus.ObjectManager",
+        )
+        return mgr.GetManagedObjects()
+
+    def _paths_with_interface(self, iface: str) -> Optional[list[str]]:
+        """Object paths under this adapter that expose *iface*.
+
+        ``org.bluez.Media1`` exposes **no** readable ``Players``/``Endpoints`` property
+        on any BlueZ 5.x — the previous ``Get(MEDIA_INTERFACE, …)`` always raised and
+        returned ``None`` (dead introspection, finding F5). Enumerate via the standard
+        ``org.freedesktop.DBus.ObjectManager`` instead: version-agnostic and actually
+        populated (device-side players/endpoints live under ``…/hciX/dev_…``).
+        """
         try:
-            supported = self._properties.Get(MEDIA_INTERFACE, "Players")
-            return [str(p) for p in supported] if supported else []
+            objs = self._managed_objects()
         except dbus.exceptions.DBusException:
             return None
+        prefix = self.service_path + "/"
+        return [str(p) for p, ifaces in objs.items()
+                if str(p).startswith(prefix) and iface in ifaces]
+
+    def get_registered_players(self) -> Optional[list[str]]:
+        """Return ``MediaPlayer1`` object paths under this adapter (``None`` on D-Bus error)."""
+        return self._paths_with_interface(MEDIA_PLAYER_INTERFACE)
 
     def get_registered_endpoints(self) -> Optional[list[str]]:
-        try:
-            eps = self._properties.Get(MEDIA_INTERFACE, "Endpoints")
-            return [str(e) for e in eps] if eps else []
-        except dbus.exceptions.DBusException:
-            return None 
+        """Return ``MediaEndpoint1`` object paths under this adapter (``None`` on D-Bus error)."""
+        return self._paths_with_interface(MEDIA_ENDPOINT_INTERFACE) 

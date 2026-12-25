@@ -1,6 +1,7 @@
 # Agent Mode
 
-_Last updated: 2026-09-13 (v3.0.0) — clarified that `--adapter` is a no-op in agent mode._
+_Last updated: 2026-10-16 — corrected the `--adapter` description: it IS honored for device
+resolution (`--pair`/`--trust`/`--untrust`); the earlier "no-op" note was stale (fixed by M-1)._
 
 The `bleep agent` mode provides a command-line interface for Bluetooth pairing operations. This document covers the usage and options of this mode.
 
@@ -41,9 +42,10 @@ The `--cap` option sets the agent's capabilities:
 - `--cap=CAP`: Agent capabilities (none, display, yesno, keyboard, kbdisp).
 - `--default`: Register as the default agent.
 - `--no-auto-accept`: Prompt for pairing confirmation instead of auto-accepting (for enhanced and pairing agents). Auto-accept is the default behaviour.
+- `--use-database-pin`: Consult the observation DB for a stored PIN/passkey for the target before prompting (opt-in, schema v29). Wraps the agent's IO handler in a `DatabaseIOHandler` (`dbuslayer/agent_io.py`). See [Automatic PIN / passkey storage](pairing_agent.md#automatic-pin--passkey-storage--retrieval-schema-v29) in the pairing-agent docs; `bleep pair` additionally supports `--store-pin` to persist the credential that worked.
 - `--timeout=SECONDS`: Timeout for pairing operations (default: 30 seconds).
 - `--status`: Show current agent/pairing status and exit.
-- `--adapter=NAME`: **Currently a no-op in agent mode.** The flag is accepted by the top-level parser (`cli/parsers/pairing.py`), but `bleep/modes/agent.py` never reads it — device lookup for `--pair`/`--trust`/`--untrust` always resolves against the default adapter. Use `bleep pair --adapter hciN` if you need to target a specific controller.
+- `--adapter=NAME`: Selects the controller that `--pair`/`--trust`/`--untrust` resolve the target device against (M-1). `bleep/modes/agent.py` threads it into `_get_device_path(...)` → `system_dbus__bluez_adapter(NAME)`; `None` (the default) keeps BlueZ's default adapter. Note: the pairing-*agent* registration (the `org.bluez.AgentManager1` object) remains process-global — `--adapter` scopes the device lookup, not the agent object.
 
 ### Trust Management
 

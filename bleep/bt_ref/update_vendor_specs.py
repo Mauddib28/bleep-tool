@@ -14,7 +14,7 @@ maintains its reference material with no external/runtime dependency.
 
 Source precedence:
     1. ``--local-path <dir>``  – walk a local device-library checkout (dev-only
-       bootstrap; ``workDir/`` is not a runtime dependency).
+       bootstrap; a project-level dev directory is not a runtime dependency).
     2. Public GitHub repo      – enumerate ``manifest.json`` via the git-tree API
        and fetch each blob from ``raw.githubusercontent.com``.
     3. Local cache             – ``bt_ref/vendor_specs_cache.json`` from a prior run.

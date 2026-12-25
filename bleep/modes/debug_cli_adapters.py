@@ -89,17 +89,44 @@ def cmd_netenum(args: List[str], state: DebugState) -> None:
 
 
 def cmd_cping(args: List[str], state: DebugState) -> None:
-    """``cping <MAC> [--count N] [--timeout N] [--adapter hciX]`` — l2ping."""
+    """``cping <MAC> [--count N] [--timeout N] [--adapter hciX] [--backend native|l2ping] [--echo]`` — L2CAP reachability."""
     ns = parse_as_cli("classic-ping", args)
     if ns is None:
         return
     from bleep.ble_ops.classic.ping import classic_l2ping
+    from bleep.ble_ops.classic.connect import resolve_adapter_address
 
-    rtt, err = classic_l2ping(ns.address, count=ns.count, timeout=ns.timeout)
+    src = resolve_adapter_address(getattr(ns, "adapter", None))
+    rtt, err = classic_l2ping(ns.address, count=ns.count, timeout=ns.timeout,
+                              echo=getattr(ns, "echo", False),
+                              backend=getattr(ns, "backend", "native"), src=src)
     if rtt is None:
         print_and_log(f"[!] l2ping failed - {err}", LOG__GENERAL)
         return
     print_and_log(f"Average RTT {rtt:.1f} ms", LOG__GENERAL)
+
+
+def cmd_l2listen(args: List[str], state: DebugState) -> None:
+    """``l2listen <PSM> [--duration N]`` — raw L2CAP listener (twin: l2cap-listen)."""
+    ns = parse_as_cli("l2cap-listen", args)
+    if ns is None:
+        return
+    from bleep.modes.l2cap_listen import run as _l2cap_run
+
+    _l2cap_run(ns)
+
+
+def cmd_l2open(args: List[str], state: DebugState) -> None:
+    """``l2open <MAC> <PSM> [--data hex:..|text] [--security low|medium|high]``.
+
+    Debug twin of the CLI ``l2cap-connect``; both call ``modes.l2cap_listen.run``.
+    """
+    ns = parse_as_cli("l2cap-connect", args)
+    if ns is None:
+        return
+    from bleep.modes.l2cap_listen import run as _l2cap_run
+
+    _l2cap_run(ns)
 
 
 # ---------------------------------------------------------------------------

@@ -133,6 +133,70 @@ MAP_MNS_UUID_SHORT = "0x1133"
 MAP_UUID = "00001134-0000-1000-8000-00805F9B34FB"
 MAP_UUID_SHORT = "0x1134"
 
+# ---------------------------------------------------------------------------
+# OBEX raw-client constants (for the obexd-independent RFCOMM OBEX client).
+# These are the OBEX-layer *service* Target UUIDs placed in the CONNECT Target
+# header (HI 0x46) to select a profile — distinct from the SDP service-class
+# UUIDs above.  16 raw bytes each.
+#   PBAP target per PBAP v1.2 §6.4 (OBEX Target UUID).
+#   MAP  target per MAP  v1.4.3 §6.3.
+#   FTP  target per GOEP/FTP (Folder Browsing).
+# NOTE: these are the authoritative values; the garbled PBAP row in the
+# historical obex_design.md §2.6 must not be used.
+PBAP_TARGET_UUID = bytes.fromhex("796135f0f0c511d809660800200c9a66")
+MAP_TARGET_UUID = bytes.fromhex("bb582b40420c11dbb0de0800200c9a66")
+FTP_TARGET_UUID = bytes.fromhex("f9ec7bc4953c11d2984e525400dc9e09")
+# MAP Message Notification Service (MNS) OBEX Target — a DISTINCT UUID from the
+# MAS target: the MSE places this in the CONNECT Target header when it connects
+# INTO the host-run MNS server to deliver event-reports.  Differs from the MAS
+# target only in the fourth byte (…2b41 vs …2b40).  MAP v1.4.3 §6.3; matches
+# BlueZ obexd (src/plugins/mns MNS_TARGET).
+MNS_TARGET_UUID = bytes.fromhex("bb582b41420c11dbb0de0800200c9a66")
+
+# OBEX media-type strings (TYPE header 0x42) used by PBAP/MAP GET/PUT.
+OBEX_TYPE_PHONEBOOK = "x-bt/phonebook"
+OBEX_TYPE_VCARD_LISTING = "x-bt/vcard-listing"
+OBEX_TYPE_FOLDER_LISTING = "x-obex/folder-listing"
+OBEX_TYPE_MAP_MSG_LISTING = "x-bt/MAP-msg-listing"
+OBEX_TYPE_MAP_MESSAGE = "x-bt/message"
+OBEX_TYPE_MAP_MSG_UPDATE = "x-bt/MAP-messageUpdate"
+# MNS SetNotificationRegistration (PUT on the MAS link) + the event-report the
+# MSE PUTs into the host MNS server.  MAP v1.4.3 §3.2 / §5.
+OBEX_TYPE_MAP_NOTIFICATION_REGISTRATION = "x-bt/MAP-NotificationRegistration"
+OBEX_TYPE_MAP_EVENT_REPORT = "x-bt/MAP-event-report"
+
+# OBEX-over-L2CAP MTU tuning (GOEP 2.1 §5; Linux L2CAP_OPTIONS).  The raw OBEX
+# L2CAP path defaults to the kernel's L2CAP MTU (unchanged behaviour); an operator
+# may opt into a larger MTU via ``--l2cap-mtu`` to cut L2CAP segmentation overhead.
+# OBEX-over-L2CAP ON-AIR BENCHMARK (OnePlus 15R, 2026-11-10, scripts/obex_l2cap_bench.py):
+#   a 576 KB PBAP pull took 27.95 s at the kernel default (875 datagrams) vs 4.80 s
+#   at imtu=omtu=32767 (31 datagrams) — a 5.8x standalone win, byte-identical.  8192
+#   is the *conservative* opt-in value (still far above the ~672 kernel default,
+#   gentler on controller buffers); 32767 is the on-air-proven maximum.  Best-effort:
+#   a controller that rejects L2CAP_OPTIONS silently keeps the kernel default.
+OBEX_L2CAP_TUNED_MTU = 8192      # conservative opt-in MTU for ``--l2cap-mtu`` (bare flag)
+
+# PBAP application-parameter tags (PBAP v1.2 §6.2.1, Table 6.4).
+PBAP_APP_ORDER = 0x01
+PBAP_APP_SEARCH_VALUE = 0x02
+PBAP_APP_SEARCH_PROPERTY = 0x03
+PBAP_APP_MAX_LIST_COUNT = 0x04
+PBAP_APP_LIST_START_OFFSET = 0x05
+PBAP_APP_PROPERTY_SELECTOR = 0x06
+PBAP_APP_FORMAT = 0x07           # 0x00 = vCard 2.1, 0x01 = vCard 3.0
+PBAP_APP_PHONEBOOK_SIZE = 0x08
+PBAP_FORMAT_VCARD21 = 0x00
+PBAP_FORMAT_VCARD30 = 0x01
+
+# MAP application-parameter tags (MAP v1.4.3 §6.3.1).
+MAP_APP_MAX_LIST_COUNT = 0x01
+MAP_APP_LIST_START_OFFSET = 0x02
+MAP_APP_FILTER_MESSAGE_TYPE = 0x03
+MAP_APP_ATTACHMENT = 0x0A
+MAP_APP_NOTIFICATION_STATUS = 0x0E  # SetNotificationRegistration: 0x00 off / 0x01 on
+MAP_APP_CHARSET = 0x14           # 0x00 = native, 0x01 = UTF-8
+MAP_CHARSET_UTF8 = 0x01
+
 # MAP SDP attribute IDs (Bluetooth Assigned Numbers + MAP v1.4.3 spec)
 MAP_SDP_ATTR_MAS_INSTANCE_ID = 0x0315
 MAP_SDP_ATTR_SUPPORTED_MESSAGE_TYPES = 0x0316
@@ -278,7 +342,7 @@ RESULT_ERR_NOTIFY_NOT_PERMITTED = 25
 RESULT_ERR_INDICATE_NOT_PERMITTED = 26
 RESULT_ERR_TIMEOUT = 27  # Explicit timeout error (not from BlueZ, used by timeout_manager)
 
-# BlueZ-specific connection error codes (from workDir/BlueZDocs/errors.txt)
+# BlueZ-specific connection error codes (from BlueZDocs/errors.txt)
 RESULT_ERR_PROFILE_UNAVAILABLE = 28       # BR/EDR: no connectable services / target service
 RESULT_ERR_PAGE_TIMEOUT = 29              # BR/EDR: page timeout (EHOSTDOWN)
 RESULT_ERR_CONNECTION_REFUSED = 30        # Remote refused (security, resources, address type)
@@ -296,9 +360,18 @@ RESULT_ERR_NOT_POWERED = 40              # Adapter not powered (EHOSTUNREACH)
 # GATT read/write requiring an encrypted (bonded) link. BlueZ collapses ATT
 # 0x05 (Authentication), 0x0c (Enc Key Size) and 0x0f (Insufficient Encryption)
 # into `org.bluez.Error.NotPermitted` with message "Not paired"
-# (workDir/bluez/src/gatt-client.c:create_gatt_dbus_error). Kept distinct from
+# (bluez/src/gatt-client.c:create_gatt_dbus_error). Kept distinct from
 # READ_NOT_PERMITTED so analysts can tell "bond required" from "truly denied".
-RESULT_ERR_INSUFFICIENT_ENCRYPTION = 41  # ATT 0x05/0x0c/0x0f — needs bonding/encryption
+RESULT_ERR_INSUFFICIENT_ENCRYPTION = 41  # ATT 0x0c/0x0f (+ BlueZ "Not paired", which collapses 0x05/0x0c/0x0f) — needs an encrypted/bonded link
+
+# ATT 0x05 (Insufficient Authentication) — needs an *authenticated* (MITM) bond, a stronger gate than
+# plain encryption. Only distinguishable from 0x0c/0x0f on the RAW-ATT path (``_ATT_ECODE_TO_RESULT``);
+# BlueZ's managed D-Bus path collapses all three into "Not paired" → RESULT_ERR_INSUFFICIENT_ENCRYPTION.
+RESULT_ERR_INSUFFICIENT_AUTHENTICATION = 42  # ATT 0x05 — needs an authenticated (MITM) bond
+
+# ATT 0x08 (Insufficient Authorization) — per-attribute authorization gate, distinct from both
+# encryption and authentication. Mapped from ``org.bluez.Error.NotAuthorized`` / raw ATT 0x08
+# (see RESULT_ERR_NOT_AUTHORIZED above); classified as ``requires_authorization``.
 
 # ---------------------------------------------------------------------------
 # Legacy PIN codes (pre-BT 2.1, RequestPinCode agent method).
@@ -471,12 +544,32 @@ UUID_NAMES = {
     "A82EFA21-AE5C-3DDE-9BBC-F16DA7B16C5A": "Microsoft Nearby Sharing",
     # Samsung IcService_New (proprietary cross-device interconnect over RFCOMM)
     "A23D00BC-217C-123B-9C00-FC44577136EE": "Samsung IcService_New",
+    # Flock Safety accessory GATT (Penguin external battery pack). Source:
+    # colonelpanichacks/flock-you firmware-derived signatures (Flock ALPR camera
+    # firmware dump, codename hpnotiq, 2026-09-16). Provenance + the Raven-camera
+    # 16-bit service range (0x3100-0x3500, not a UUID_NAMES key) are documented in
+    # bleep/analysis/flock_id_ORIGIN.md. These are identification labels for an
+    # advertised service; BLEEP never writes the key/control characteristics.
+    "E8CCBB38-9532-46A8-9FE5-1814DF172E6F": "Flock Safety accessory service",
+    "628913A6-8701-40FF-A3CE-8F453FF0818D": "Flock Safety accessory key characteristic",
+    "BB18D1D2-FE71-439F-9529-D4B472D139B5": "Flock Safety accessory control characteristic",
 }
+
+# Seed curated community non-SIG UUIDs (Item E). Merged with setdefault so inline
+# hand-curated entries above always win; the seed only fills gaps. Public vendor
+# reference identifiers (Nordic, Apple) — never captured/fabricated data; see
+# bleep.bt_ref.community_uuids for per-entry provenance.
+try:
+    from .community_uuids import load_community_uuids as _load_community_uuids
+    for _cu_key, _cu_name in _load_community_uuids().items():
+        UUID_NAMES.setdefault(_cu_key, _cu_name)
+except Exception:  # noqa: BLE001
+    pass
 
 # Merge user-promoted custom UUID names (observed-catalogue promotions, Item D).
 # Best-effort and defensive: a missing/malformed overlay must never break import.
 # Promoted entries join the authoritative custom tier consulted first by
-# get_name_from_uuid(); see bleep.bt_ref.custom_uuids.
+# get_name_from_uuid(); operator promotions win over the community seed above.
 try:
     from .custom_uuids import load_overlay as _load_uuid_overlay
     UUID_NAMES.update(_load_uuid_overlay())
@@ -605,6 +698,92 @@ CODEC_NAMES = {
 
 
 # ---------------------------------------------------------------------------
+# LE Audio / Isochronous — GATT service & characteristic UUIDs (BT SIG: BAP / PACS /
+# ASCS / BASS). Reconnaissance of these is GATT-level and needs **no** ISO socket;
+# only the isochronous data path does. Full 128-bit forms so they match
+# BlueZ-reported UUIDs directly. (Tier-A recon — PACS/ASCS capability + ASE-state reconnaissance.)
+# ---------------------------------------------------------------------------
+PACS_SERVICE_UUID = "00001850-0000-1000-8000-00805F9B34FB"   # Published Audio Capabilities
+ASCS_SERVICE_UUID = "0000184E-0000-1000-8000-00805F9B34FB"   # Audio Stream Control
+BASS_SERVICE_UUID = "0000184F-0000-1000-8000-00805F9B34FB"   # Broadcast Audio Scan
+
+# PACS characteristics
+PACS_SINK_PAC_UUID = "00002BC9-0000-1000-8000-00805F9B34FB"
+PACS_SOURCE_PAC_UUID = "00002BCB-0000-1000-8000-00805F9B34FB"
+PACS_SINK_AUDIO_LOCATIONS_UUID = "00002BCA-0000-1000-8000-00805F9B34FB"
+PACS_SOURCE_AUDIO_LOCATIONS_UUID = "00002BCC-0000-1000-8000-00805F9B34FB"
+PACS_AVAILABLE_AUDIO_CONTEXTS_UUID = "00002BCD-0000-1000-8000-00805F9B34FB"
+PACS_SUPPORTED_AUDIO_CONTEXTS_UUID = "00002BCE-0000-1000-8000-00805F9B34FB"
+
+# ASCS characteristics
+ASCS_SINK_ASE_UUID = "00002BC4-0000-1000-8000-00805F9B34FB"
+ASCS_SOURCE_ASE_UUID = "00002BC5-0000-1000-8000-00805F9B34FB"
+ASCS_CONTROL_POINT_UUID = "00002BC6-0000-1000-8000-00805F9B34FB"
+
+# BASS characteristics (Broadcast Audio Scan — Scan Delegator role)
+BASS_CONTROL_POINT_UUID = "00002BC7-0000-1000-8000-00805F9B34FB"
+BASS_BROADCAST_RECEIVE_STATE_UUID = "00002BC8-0000-1000-8000-00805F9B34FB"
+
+# Broadcast announcements (seen in extended / periodic advertising)
+BROADCAST_AUDIO_ANNOUNCEMENT_UUID = "00001852-0000-1000-8000-00805F9B34FB"  # carries Broadcast_ID
+BASIC_AUDIO_ANNOUNCEMENT_UUID = "00001851-0000-1000-8000-00805F9B34FB"      # carries the BASE (future)
+# PBP — Public Broadcast Profile: the Public Broadcast Announcement (0x1856) adv service data adds
+# a features byte (Encryption/SQ/HQ) + metadata to a public Auracast broadcast (PBP v1.0 §4.2).
+PUBLIC_BROADCAST_ANNOUNCEMENT_UUID = "00001856-0000-1000-8000-00805F9B34FB"
+
+# CSIS — Coordinated Set Identification (LE-Audio / CAP set topology; GATT-level, no ISO kernel)
+CSIS_SERVICE_UUID = "00001846-0000-1000-8000-00805F9B34FB"
+CSIS_SIRK_UUID = "00002B84-0000-1000-8000-00805F9B34FB"       # Set Identity Resolving Key
+CSIS_SET_SIZE_UUID = "00002B85-0000-1000-8000-00805F9B34FB"   # Coordinated Set Size
+CSIS_SET_LOCK_UUID = "00002B86-0000-1000-8000-00805F9B34FB"   # Set Member Lock
+CSIS_RANK_UUID = "00002B87-0000-1000-8000-00805F9B34FB"       # Set Member Rank
+
+# LE-Audio content-control profiles (render/input/telephony/media control over GATT — no ISO kernel).
+# All UUIDs are Bluetooth Assigned Numbers (GATT services 3.4 / characteristics 3.8); opcode/field
+# layouts are cited in bleep/ble_ops/le_audio/content_control.py to VCP/MICP/HAP/CCP/MCP/TMAP v1.0.
+# VCP — Volume Control Profile → VCS
+VCS_SERVICE_UUID = "00001844-0000-1000-8000-00805F9B34FB"
+VCS_VOLUME_STATE_UUID = "00002B7D-0000-1000-8000-00805F9B34FB"      # Volume_Setting(1)+Mute(1)+Change_Counter(1)
+VCS_VOLUME_CONTROL_POINT_UUID = "00002B7E-0000-1000-8000-00805F9B34FB"
+VCS_VOLUME_FLAGS_UUID = "00002B7F-0000-1000-8000-00805F9B34FB"
+# VOCS — Volume Offset Control Service (included in VCS)
+VOCS_SERVICE_UUID = "00001845-0000-1000-8000-00805F9B34FB"
+VOCS_OFFSET_STATE_UUID = "00002B80-0000-1000-8000-00805F9B34FB"     # Volume_Offset(sint16 LE)+Change_Counter(1)
+VOCS_AUDIO_LOCATION_UUID = "00002B81-0000-1000-8000-00805F9B34FB"
+VOCS_CONTROL_POINT_UUID = "00002B82-0000-1000-8000-00805F9B34FB"
+VOCS_OUTPUT_DESCRIPTION_UUID = "00002B83-0000-1000-8000-00805F9B34FB"
+# AICS — Audio Input Control Service (included in VCS/MICS)
+AICS_SERVICE_UUID = "00001843-0000-1000-8000-00805F9B34FB"
+AICS_INPUT_STATE_UUID = "00002B77-0000-1000-8000-00805F9B34FB"      # Gain(sint8)+Mute(1)+Gain_Mode(1)+Change_Counter(1)
+AICS_CONTROL_POINT_UUID = "00002B7B-0000-1000-8000-00805F9B34FB"
+AICS_INPUT_DESCRIPTION_UUID = "00002B7C-0000-1000-8000-00805F9B34FB"
+# MICP — Microphone Control Profile → MICS
+MICS_SERVICE_UUID = "0000184D-0000-1000-8000-00805F9B34FB"
+MICS_MUTE_UUID = "00002BC3-0000-1000-8000-00805F9B34FB"             # 0=not muted,1=muted,2=disabled (direct write)
+# HAP — Hearing Access Profile → HAS
+HAS_SERVICE_UUID = "00001854-0000-1000-8000-00805F9B34FB"
+HAS_FEATURES_UUID = "00002BDA-0000-1000-8000-00805F9B34FB"         # Hearing Aid Features (1-byte bitmap)
+HAS_PRESET_CONTROL_POINT_UUID = "00002BDB-0000-1000-8000-00805F9B34FB"
+HAS_ACTIVE_PRESET_INDEX_UUID = "00002BDC-0000-1000-8000-00805F9B34FB"
+# TMAP — Telephony and Media Audio Profile → TMAS
+TMAS_SERVICE_UUID = "00001855-0000-1000-8000-00805F9B34FB"
+TMAS_ROLE_UUID = "00002B51-0000-1000-8000-00805F9B34FB"            # TMAP Role (uint16 LE bitmap)
+# MCP — Media Control Profile → MCS / GMCS
+MCS_SERVICE_UUID = "00001848-0000-1000-8000-00805F9B34FB"
+GMCS_SERVICE_UUID = "00001849-0000-1000-8000-00805F9B34FB"
+MCS_MEDIA_PLAYER_NAME_UUID = "00002B93-0000-1000-8000-00805F9B34FB"
+MCS_MEDIA_STATE_UUID = "00002BA3-0000-1000-8000-00805F9B34FB"      # 0=Inactive,1=Playing,2=Paused,3=Seeking
+MCS_MEDIA_CONTROL_POINT_UUID = "00002BA4-0000-1000-8000-00805F9B34FB"
+MCS_MEDIA_CP_OPCODES_SUPPORTED_UUID = "00002BA5-0000-1000-8000-00805F9B34FB"  # uint32 LE bitmap
+# CCP — Call Control Profile → TBS / GTBS
+TBS_SERVICE_UUID = "0000184B-0000-1000-8000-00805F9B34FB"
+GTBS_SERVICE_UUID = "0000184C-0000-1000-8000-00805F9B34FB"
+TBS_CALL_STATE_UUID = "00002BBD-0000-1000-8000-00805F9B34FB"       # per call: Index(1)+State(1)+Flags(1)
+TBS_CALL_CONTROL_POINT_UUID = "00002BBE-0000-1000-8000-00805F9B34FB"
+TBS_STATUS_FLAGS_UUID = "00002BBB-0000-1000-8000-00805F9B34FB"
+
+
+# ---------------------------------------------------------------------------
 # SBC codec capabilities and default configuration for endpoint registration
 # Values from A2DP specification section 4.3.2 and BlueZ simple-endpoint.
 # ---------------------------------------------------------------------------
@@ -618,6 +797,273 @@ SBC_CAPABILITIES = bytes([0xFF, 0xFF, 0x02, 0x40])
 
 # JointStereo 44.1kHz Subbands:8 Blocks:16 Bitpool:2-53
 SBC_DEFAULT_CONFIGURATION = bytes([0x21, 0x15, 0x02, 0x35])
+
+
+# ---------------------------------------------------------------------------
+# A2DP vendor codecs (aptX / aptX-HD). On the wire the A2DP "Codec" byte is
+# VENDOR_SPECIFIC_CODEC_ID (0xFF); the specific codec is identified by the
+# 32-bit Vendor ID + 16-bit Codec ID that begin the capabilities/configuration
+# blob (both little-endian). Values confirmed against the OnePlus 15R capture.
+# ---------------------------------------------------------------------------
+APTX_VENDOR_ID = 0x0000004F        # APT Licensing Ltd / Qualcomm
+APTX_A2DP_CODEC_ID = 0x0001
+APTX_HD_VENDOR_ID = 0x000000D7     # Qualcomm Technologies International
+APTX_HD_A2DP_CODEC_ID = 0x0024
+LDAC_VENDOR_ID = 0x0000012D        # Sony
+LDAC_A2DP_CODEC_ID = 0x00AA
+LHDC_VENDOR_ID = 0x0000053A        # Savitech
+
+# A2/A3 codec-breadth (recognition). IDs from bluez-alsa src/shared/bluetooth-a2dp.h +
+# bluetooth.h (BT_COMPID_*), cross-confirmed against PipeWire spa/plugins/bluez5/
+# a2dp-codec-caps.h (the source already cited for LDAC).
+# aptX Low Latency — the SAME classic-aptX audio bitstream (LL = reduced jitter-buffer
+# levels, not a different codec), so it decodes via openaptxdec. Qualcomm ships it under
+# two company IDs in the wild (0x0A and 0xD7); match either with codec 0x0002.
+APTX_LL_VENDOR_ID = 0x0000000A        # bluez-alsa BT_COMPID_QUALCOMM_TECH_INTL
+APTX_LL_VENDOR_ID_ALT = 0x000000D7    # also seen (QTIL); PipeWire APTX_LL_VENDOR_ID2
+APTX_LL_A2DP_CODEC_ID = 0x0002
+# aptX Adaptive — scalable codec; NO open decoder (not in PipeWire/bluez-alsa/openaptx).
+APTX_ADAPTIVE_VENDOR_ID = 0x000000D7  # bluez-alsa BT_COMPID_QUALCOMM_TECH
+APTX_ADAPTIVE_A2DP_CODEC_ID = 0x00AD
+# LHDC variants (Savitech vendor 0x053A) — NO open decoder; recognised for granularity.
+LHDC_V1_A2DP_CODEC_ID = 0x484C        # "HL"
+LHDC_V2_A2DP_CODEC_ID = 0x4C32        # "L2"
+LHDC_V3_A2DP_CODEC_ID = 0x4C33        # "L3"
+LHDC_V5_A2DP_CODEC_ID = 0x4C35        # "L5"
+_LHDC_CODEC_ID_TO_VARIANT = {
+    LHDC_V1_A2DP_CODEC_ID: "V1", LHDC_V2_A2DP_CODEC_ID: "V2",
+    LHDC_V3_A2DP_CODEC_ID: "V3", LHDC_V5_A2DP_CODEC_ID: "V5",
+}
+
+# aptX-HD A2DP info element (11 bytes): vendor(4 LE) + codec(2 LE) +
+# (sampling_freq << 4 | channel_mode) + 4 reserved bytes.
+# sampling-freq bits: 48000=0x1, 44100=0x2, 32000=0x4, 16000=0x8.
+# channel-mode bits: stereo=0x2, mono=0x1.
+# Sink capabilities: advertise 44.1k+48k (0x3), stereo (0x2) -> 0x32.
+APTX_HD_CAPABILITIES = bytes(
+    [0xD7, 0x00, 0x00, 0x00, 0x24, 0x00, 0x32, 0x00, 0x00, 0x00, 0x00])
+# Default/selected config: 48 kHz (0x1) stereo (0x2) -> (0x1 << 4) | 0x2 = 0x12.
+APTX_HD_DEFAULT_CONFIGURATION = bytes(
+    [0xD7, 0x00, 0x00, 0x00, 0x24, 0x00, 0x12, 0x00, 0x00, 0x00, 0x00])
+
+# Classic aptX A2DP info element (7 bytes): vendor(4 LE) + codec(2 LE) +
+# (sampling_freq << 4 | channel_mode). Same freq/channel bit values as aptX-HD but
+# NO 4 reserved bytes. Confirmed against DS220's advertised aptX SEP (4f000000010032).
+# Sink capabilities: advertise 44.1k+48k (0x3), stereo (0x2) -> 0x32.
+APTX_CAPABILITIES = bytes([0x4F, 0x00, 0x00, 0x00, 0x01, 0x00, 0x32])
+# Default/selected config: 48 kHz (0x1) stereo (0x2) -> 0x12.
+APTX_DEFAULT_CONFIGURATION = bytes([0x4F, 0x00, 0x00, 0x00, 0x01, 0x00, 0x12])
+
+# Map the (sampling_freq nibble) bit to a PCM rate, for decoder RTP caps.
+_APTX_FREQ_BIT_TO_RATE = {0x1: 48000, 0x2: 44100, 0x4: 32000, 0x8: 16000}
+
+# LDAC A2DP info element (8 bytes): vendor(4 LE = 2D 01 00 00) + codec(2 LE = AA 00) +
+# frequency(1) + channel_mode(1). Layout + bit values from the PipeWire SPA source
+# (spa/plugins/bluez5/a2dp-codec-caps.h) and
+# cross-confirmed against DS220's advertised LDAC SEP (caps 2d010000aa003c07) and its
+# negotiated config (2d010000aa001001). Frequency bits differ from aptX:
+_LDAC_FREQ_BIT_TO_RATE = {0x20: 44100, 0x10: 48000, 0x08: 88200,
+                          0x04: 96000, 0x02: 176400, 0x01: 192000}
+# channel-mode bits: MONO=0x04, DUAL=0x02, STEREO=0x01.
+# Capabilities: advertise 44.1k+48k+88.2k+96k (0x3C) + all channel modes (0x07).
+LDAC_CAPABILITIES = bytes([0x2D, 0x01, 0x00, 0x00, 0xAA, 0x00, 0x3C, 0x07])
+# Default/selected config: 48 kHz (0x10) stereo (0x01) — matches DS220's negotiation.
+LDAC_DEFAULT_CONFIGURATION = bytes([0x2D, 0x01, 0x00, 0x00, 0xAA, 0x00, 0x10, 0x01])
+
+
+def ldac_config_rate(config, default: int = 48000) -> int:
+    """Return the PCM sample rate (Hz) selected in an LDAC config blob (byte 6 is the
+    frequency bitmap; see ``_LDAC_FREQ_BIT_TO_RATE``). Falls back to *default*."""
+    try:
+        b = bytes(config)
+        freq = b[6]
+        for bit, rate in _LDAC_FREQ_BIT_TO_RATE.items():
+            if freq & bit:
+                return rate
+    except (IndexError, TypeError, ValueError):
+        pass
+    return default
+
+
+def identify_vendor_codec(blob) -> Optional[str]:
+    """Identify an A2DP vendor codec from its capabilities/configuration blob.
+
+    Returns a coarse family token: ``'aptx_hd'``, ``'aptx'``, ``'aptx_ll'``,
+    ``'aptx_adaptive'``, ``'ldac'``, ``'lhdc'`` — or ``None`` when the vendor/codec IDs are
+    not recognised (or the blob is too short). The token stays coarse for backward
+    compatibility (e.g. all LHDC variants → ``'lhdc'``); use :func:`lhdc_variant` for the
+    specific LHDC version.
+    """
+    if not blob:
+        return None
+    b = bytes(blob)
+    if len(b) < 6:
+        return None
+    vendor = b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)
+    codec = b[4] | (b[5] << 8)
+    if vendor == APTX_HD_VENDOR_ID and codec == APTX_HD_A2DP_CODEC_ID:
+        return "aptx_hd"
+    if vendor == APTX_VENDOR_ID and codec == APTX_A2DP_CODEC_ID:
+        return "aptx"
+    # aptX Low Latency — same classic-aptX bitstream; Qualcomm 0x0A or 0xD7, codec 0x0002.
+    if vendor in (APTX_LL_VENDOR_ID, APTX_LL_VENDOR_ID_ALT) and codec == APTX_LL_A2DP_CODEC_ID:
+        return "aptx_ll"
+    # aptX Adaptive — distinct scalable codec (0xD7/0x00AD); identify-only, no open decoder.
+    if vendor == APTX_ADAPTIVE_VENDOR_ID and codec == APTX_ADAPTIVE_A2DP_CODEC_ID:
+        return "aptx_adaptive"
+    if vendor == LDAC_VENDOR_ID and codec == LDAC_A2DP_CODEC_ID:
+        return "ldac"
+    if vendor == LHDC_VENDOR_ID:
+        return "lhdc"
+    return None
+
+
+# --------------------------------------------------------------------------------------
+# R-1: canonical BT audio codec registry — single source of truth for codec NAMING.
+#
+# The identity DATA already lives above (numeric `*_CODEC_ID`, `*_VENDOR_ID`/`*_A2DP_CODEC_ID`,
+# `CODEC_NAMES`, `identify_vendor_codec()`). This registry does NOT duplicate it — it adds only the
+# one thing that was scattered across layers: a map from a canonical token to its BlueALSA `-c`
+# spelling + accepted aliases, so the CLI verbs, `bluealsa_backend`, and the preflight (R-2) speak
+# ONE vocabulary instead of three. Canonical tokens match `identify_vendor_codec`'s family tokens
+# (aptx_hd/aptx/aptx_ll/aptx_adaptive/ldac/lhdc) extended with the mandatory/other codecs.
+# ``bluealsa=None`` ⇒ BlueALSA has no such codec. Order mirrors the BlueALSA ``--help`` listing so
+# ``BLUEALSA_CODEC_NAMES`` reads naturally. Provenance: bluez-alsa ``src/shared/bluetooth-a2dp.h`` +
+# ``bluealsad --help``.
+_AUDIO_CODEC_REGISTRY = {
+    # token            bluealsa spelling    extra aliases (token + bluealsa + '-'/' ' forms auto-added)
+    "sbc":           {"bluealsa": "SBC",        "aliases": ()},
+    "mp3":           {"bluealsa": "MP3",        "aliases": ("mpeg",)},
+    "aac":           {"bluealsa": "AAC",        "aliases": ()},
+    "aptx":          {"bluealsa": "aptX",       "aliases": ()},
+    "aptx_hd":       {"bluealsa": "aptX-HD",    "aliases": ("aptxhd",)},
+    "aptx_ll":       {"bluealsa": "aptX-LL",    "aliases": ("aptxll",)},
+    "aptx_adaptive": {"bluealsa": None,         "aliases": ("aptxadaptive",)},
+    "faststream":    {"bluealsa": "FastStream", "aliases": ()},
+    "ldac":          {"bluealsa": "LDAC",       "aliases": ()},
+    "lhdc":          {"bluealsa": None,         "aliases": ()},
+    "lc3_swb":       {"bluealsa": "LC3-SWB",    "aliases": ("lc3swb",)},
+    "msbc":          {"bluealsa": "mSBC",       "aliases": ()},
+    "cvsd":          {"bluealsa": "CVSD",       "aliases": ()},
+    "opus":          {"bluealsa": "Opus",       "aliases": ()},
+}
+
+# alias (lower-cased) -> canonical token. Built from each token, its '-'/' ' forms, its BlueALSA
+# spelling, explicit aliases, and the `CODEC_NAMES` display spellings that map cleanly.
+_CODEC_ALIAS_TO_TOKEN: "Dict[str, str]" = {}
+for _tok, _meta in _AUDIO_CODEC_REGISTRY.items():
+    _names = {_tok, _tok.replace("_", "-"), _tok.replace("_", " ")}
+    if _meta["bluealsa"]:
+        _names.add(_meta["bluealsa"])
+    _names.update(_meta["aliases"])
+    for _n in _names:
+        _CODEC_ALIAS_TO_TOKEN[_n.lower()] = _tok
+for _id, _disp in CODEC_NAMES.items():
+    _t = _disp.lower().replace(" ", "_")
+    if _t in _AUDIO_CODEC_REGISTRY:
+        _CODEC_ALIAS_TO_TOKEN[_disp.lower()] = _t
+
+
+def resolve_codec_token(name) -> Optional[str]:
+    """Map any codec spelling (CLI token, BlueALSA name, ``CODEC_NAMES`` display, common alias) to
+    its canonical token — e.g. ``'aptX-HD'`` / ``'aptx-hd'`` / ``'AptX HD'`` → ``'aptx_hd'``.
+    Case-insensitive. Returns ``None`` for an unrecognised name, a falsy input, or ``'auto'`` (not a
+    concrete codec — callers handle 'auto' specially)."""
+    if not name:
+        return None
+    return _CODEC_ALIAS_TO_TOKEN.get(str(name).strip().lower())
+
+
+def codec_bluealsa_name(token) -> Optional[str]:
+    """Canonical token → the spelling ``bluealsa -c`` expects, or ``None`` if BlueALSA has no such
+    codec (e.g. ``'lhdc'``/``'aptx_adaptive'``)."""
+    meta = _AUDIO_CODEC_REGISTRY.get(token)
+    return meta["bluealsa"] if meta else None
+
+
+# BlueALSA-negotiable codec spellings in ``--help`` order — consumed by bluealsa_backend.KNOWN_CODECS.
+BLUEALSA_CODEC_NAMES = tuple(m["bluealsa"] for m in _AUDIO_CODEC_REGISTRY.values() if m["bluealsa"])
+
+# Role-shaped CLI ``--codec`` choice sets (F-2: play = encode-capable; record = sink-preference /
+# decode). Byte-identical to the pre-R-1 hardcoded argparse choices — single-sourced here so the two
+# verbs cannot drift. ``'auto'`` = let the chosen path negotiate the best mutually-supported codec.
+A2DP_PLAY_CODEC_CHOICES = ("SBC", "MP3", "AAC", "aptx_hd", "ldac", "auto")
+A2DP_RECORD_CODEC_CHOICES = ("SBC", "AAC", "aptx_hd", "ldac", "auto")
+
+
+def lhdc_variant(blob) -> Optional[str]:
+    """Return the specific LHDC version (``'V1'``/``'V2'``/``'V3'``/``'V5'``) from an LHDC
+    capabilities/configuration blob, or ``None`` for a non-LHDC / unknown-variant blob.
+
+    LHDC is Savitech vendor ``0x053A`` with a per-version codec id (bluez-alsa
+    ``src/shared/bluetooth-a2dp.h``: V1 0x484C, V2 0x4C32, V3 0x4C33, V5 0x4C35). Best-effort,
+    never raises.
+    """
+    if not blob:
+        return None
+    b = bytes(blob)
+    if len(b) < 6:
+        return None
+    vendor = b[0] | (b[1] << 8) | (b[2] << 16) | (b[3] << 24)
+    if vendor != LHDC_VENDOR_ID:
+        return None
+    return _LHDC_CODEC_ID_TO_VARIANT.get(b[4] | (b[5] << 8))
+
+
+# LHDC V5 A2DP framing-offset selector (see bleep/ble_ops/audio/audio_codec.py). The LHDC
+# media-payload header between the RTP header and the [u16 LE length] frame stream is of
+# uncertain size (PipeWire's struct lhdc_media_payload = 2 bytes; WillyBilly06's on-device
+# glue empirically used 1), so BLEEP lets the operator pick: a fixed length (int, typically
+# 1 or 2), 'auto' (probe it from the captured stream), or 'passthrough' (strip only RTP and
+# let a self-framing decoder CLI find it). This pure validator is the single source of truth
+# for both the CLI (`audio-record --lhdc-framing`, as an argparse ``type=``) and the decode
+# path's env/precedence resolver. The 0..8 cap is a sanity bound (the header is 1-2 bytes).
+_LHDC_FRAMING_UPPER = 8
+
+
+def parse_lhdc_framing_value(value):
+    """Validate/normalise an LHDC framing selector, returning its canonical string form
+    (``'auto'`` / ``'passthrough'`` / ``'<int>'``) or ``None`` for an unset value.
+
+    Usable directly as an ``argparse`` ``type=`` callable: raises ``ValueError`` (which
+    argparse reports) on anything that is not ``auto``, ``passthrough``, or an integer in
+    ``0..8``. Never returns silently-wrong values.
+    """
+    if value is None:
+        return None
+    s = str(value).strip().lower()
+    if s == "":
+        return None
+    if s in ("auto", "passthrough"):
+        return s
+    try:
+        n = int(s)
+    except (TypeError, ValueError):
+        raise ValueError(
+            f"invalid LHDC framing value {value!r}: expected 'auto', 'passthrough', or an "
+            "integer media-payload header length (typically 1 or 2)")
+    if n < 0 or n > _LHDC_FRAMING_UPPER:
+        raise ValueError(
+            f"invalid LHDC framing header length {n}: must be 0..{_LHDC_FRAMING_UPPER} "
+            "(the LHDC media-payload header is 1 or 2 bytes)")
+    return str(n)
+
+
+def aptx_hd_config_rate(config, default: int = 48000) -> int:
+    """Return the PCM sample rate (Hz) selected in an aptX/aptX-HD config blob.
+
+    The sampling-frequency nibble is the high nibble of byte 6 (after the 6-byte
+    vendor/codec header). Falls back to *default* if the blob is malformed.
+    """
+    try:
+        b = bytes(config)
+        freq_bit = (b[6] >> 4) & 0x0F
+        for bit, rate in _APTX_FREQ_BIT_TO_RATE.items():
+            if freq_bit & bit:
+                return rate
+    except (IndexError, TypeError, ValueError):
+        pass
+    return default
 
 
 CODEC_NAME_TO_ID = {v.upper(): k for k, v in CODEC_NAMES.items()}
@@ -646,6 +1092,43 @@ def get_codec_name(codec_id: int) -> str:
         Codec name or "Unknown" if not recognized
     """
     return CODEC_NAMES.get(codec_id, "Unknown")
+
+
+# Display names for the vendor codecs identify_vendor_codec() recognises. Single
+# source of truth shared by the observation-DB path (core/observations/_media.py)
+# and the live enumerate path (modes/media.py) so the two cannot drift.
+VENDOR_CODEC_DISPLAY_NAMES = {
+    "aptx": "aptX",
+    "aptx_hd": "aptX HD",
+    "aptx_ll": "aptX LL",
+    "aptx_adaptive": "aptX Adaptive",
+    "ldac": "LDAC",
+    "lhdc": "LHDC",
+}
+
+
+def resolve_codec_name(codec_id, blob=None) -> Optional[str]:
+    """Human-readable codec name, resolving a vendor codec to its specific name.
+
+    Standard codecs map directly via :func:`get_codec_name`. A vendor codec
+    (``VENDOR_SPECIFIC_CODEC_ID`` / 0xFF) is resolved from the negotiated
+    capabilities/configuration *blob*'s vendor + codec IDs to aptX / aptX HD /
+    LDAC / LHDC; when the blob is absent or unrecognised it falls back to the
+    generic ``get_codec_name`` value ("Vendor Specific"). Returns ``None`` only
+    for a ``None`` *codec_id*. Best-effort — never raises on a malformed blob.
+    """
+    if codec_id is None:
+        return None
+    if codec_id == VENDOR_SPECIFIC_CODEC_ID:
+        vc = identify_vendor_codec(blob) if blob else None
+        display = VENDOR_CODEC_DISPLAY_NAMES.get(vc, get_codec_name(codec_id))
+        # LHDC: append the specific version (V1/V2/V3/V5) when the blob identifies it.
+        if vc == "lhdc":
+            variant = lhdc_variant(blob)
+            if variant:
+                display = f"{display} {variant}"
+        return display
+    return get_codec_name(codec_id)
 
 
 # ============================================================================

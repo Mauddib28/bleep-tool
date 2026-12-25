@@ -25,8 +25,6 @@ import re
 from typing import Dict, List, Any, Optional, Tuple
 
 from bleep.core.log import print_and_log, LOG__GENERAL, LOG__DEBUG
-from bleep.dbuslayer.adapter import system_dbus__bluez_adapter
-from bleep.dbuslayer.device_le import system_dbus__bluez_device__low_energy
 from bleep.ble_ops.le.scan import passive_scan
 from bleep.ble_ops.le.connect import connect_and_enumerate__bluetooth__low_energy as _connect_enum
 
@@ -229,7 +227,7 @@ def notification_handler(value):
     except UnicodeDecodeError:
         ascii_str = "".join([chr(b) if 32 <= b <= 126 else '.' for b in raw_bytes])
     
-    print(f"\n[NOTIFICATION] Value received:")
+    print("\n[NOTIFICATION] Value received:")
     print(f"  Hex: {hex_str}")
     print(f"  ASCII: {ascii_str}")
     print(f"  Raw bytes: {raw_bytes}")
@@ -245,7 +243,7 @@ def interactive_mode(picow: PicoWDevice) -> None:
     print("  led <on|off>               - Control onboard LED (if available)")
     print("  temp                       - Read temperature (if available)")
     print("  help                       - Show this help")
-    print("  quit                       - Exit interactive mode")
+    print("  quit | exit                - Exit interactive mode")
     print()
     
     while True:
@@ -274,7 +272,7 @@ def interactive_mode(picow: PicoWDevice) -> None:
             print("  led <on|off>               - Control onboard LED (if available)")
             print("  temp                       - Read temperature (if available)")
             print("  help                       - Show this help")
-            print("  quit                       - Exit interactive mode")
+            print("  quit | exit                - Exit interactive mode")
             print()
         
         elif command == "list":
@@ -378,7 +376,7 @@ def interactive_mode(picow: PicoWDevice) -> None:
                     temp = struct.unpack("<f", raw_bytes[:4])[0]
                     print(f"\nTemperature: {temp:.1f}°C")
                 else:
-                    print(f"\nTemperature value:")
+                    print("\nTemperature value:")
                     print(f"  Hex: {hex_str}")
                     print(f"  ASCII: {ascii_str}")
                     print(f"  Raw bytes: {raw_bytes}")

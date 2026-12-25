@@ -119,6 +119,20 @@ def _handle_start(args) -> int:
     unique_found: set = set()
     start_ts = time.monotonic()
 
+    # MA-1: optional presence tracking — route Found/Lost through PresenceMonitor so arrivals/
+    # departures land as structured events in the observation DB (last_seen), which the
+    # myrmecocystus attacker view reads. Backing-agnostic; replaces the raw FOUND/LOST print.
+    pm = None
+    if getattr(args, "presence", False) or getattr(args, "presence_alert", False):
+        from bleep.dbuslayer.presence import (PresenceMonitor, ARRIVAL, DEPARTURE,
+                                              build_presence_sinks)
+        sinks = build_presence_sinks(alert=getattr(args, "presence_alert", False))
+        pm = PresenceMonitor(args.adapter, sinks=sinks, bus=bus)
+        print_and_log(
+            f"[+] presence tracking on (backing={pm.backing}); arrivals/departures → log + "
+            f"observation DB last_seen (myrmecocystus attacker feed)"
+            f"{' + [ALERT] lines' if getattr(args, 'presence_alert', False) else ''}.", LOG__GENERAL)
+
     def _on_found(device_path: str) -> None:
         nonlocal found_count
         found_count += 1
@@ -126,7 +140,9 @@ def _handle_start(args) -> int:
         elapsed = time.monotonic() - start_ts
         first = mac not in unique_found
         unique_found.add(mac)
-        if first or not catch_all:
+        if pm is not None:
+            pm.emit(mac, ARRIVAL, pm._rssi_for(device_path))
+        elif first or not catch_all:
             print_and_log(f"[{elapsed:7.1f}s] FOUND  {mac}", LOG__GENERAL)
         if _output_ctx and _output_ctx.is_json:
             _output_ctx.emit_result({"event": "device_found", "mac": mac, "elapsed_s": round(elapsed, 1)})
@@ -136,7 +152,10 @@ def _handle_start(args) -> int:
         lost_count += 1
         mac = _device_path_to_mac(device_path)
         elapsed = time.monotonic() - start_ts
-        print_and_log(f"[{elapsed:7.1f}s] LOST   {mac}", LOG__GENERAL)
+        if pm is not None:
+            pm.emit(mac, DEPARTURE, None)
+        else:
+            print_and_log(f"[{elapsed:7.1f}s] LOST   {mac}", LOG__GENERAL)
         if _output_ctx and _output_ctx.is_json:
             _output_ctx.emit_result({"event": "device_lost", "mac": mac, "elapsed_s": round(elapsed, 1)})
 
@@ -197,10 +216,13 @@ def _handle_start(args) -> int:
     if args.duration:
         GLib.timeout_add_seconds(args.duration, loop.quit)
 
-    loop.run()
-
-    mgr.unregister(app)
-    app.remove_all()
+    # M-5: unregister the monitor in finally so a non-SIGINT exception can't leave it
+    # registered with BlueZ.
+    try:
+        loop.run()
+    finally:
+        mgr.unregister(app)
+        app.remove_all()
 
     elapsed = time.monotonic() - start_ts
     print_and_log(

@@ -1,0 +1,29 @@
+{
+  "name": "oneplus-15r",
+  "manufacturer": "OnePlus",
+  "model": "CPH2771",
+  "revision": "CPH2771",
+  "fallback": "ERROR",
+  "imei": "861000000000000",
+  "operator": "AT&T",
+  "subscriber_number": "+15555550199",
+  "hfp": {
+    "ag_features": [
+      "3way", "ecnr", "voice_recognition", "inband_ring", "reject",
+      "ecs", "extended_errors", "codec_neg", "hf_indicators", "esco_s4"
+    ],
+    "cind_test": "+CIND: (\"call\",(0,1)),(\"callsetup\",(0-3)),(\"service\",(0-1)),(\"signal\",(0-5)),(\"roam\",(0,1)),(\"battchg\",(0-5)),(\"callheld\",(0-2))",
+    "codecs": ["cvsd", "msbc"],
+    "cind_order": ["call", "callsetup", "service", "signal", "roam", "battchg", "callheld"],
+    "indicators": {"service": 1, "signal": 3, "roam": 0, "battchg": 2},
+    "chld": ["0", "1", "2", "3"],
+    "sim_present": true,
+    "unavailable": ["AT+CGMR", "AT+GCAP", "AT+CGSN"],
+    "responses": {
+      "AT+XAPL": "+XAPL=iPhone,2",
+      "AT+CGMI": "+CGMI: \"OnePlus\""
+    },
+    "tolerated": ["AT+IPHONEACCEV", "AT+XEVENT"],
+    "bind_read_empty": true
+  }
+}

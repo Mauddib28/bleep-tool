@@ -117,6 +117,8 @@ def store_security_maps(
     permission_map: Optional[Dict[str, Any]] = None,
     enumeration_annotations: Optional[List[Dict[str, Any]]] = None,
     source: Optional[str] = None,
+    write_results: Optional[Dict[str, Any]] = None,
+    service_rollup: Optional[Dict[str, Any]] = None,
 ) -> None:
     """Store per-enumeration security analysis maps for a device.
 
@@ -126,6 +128,8 @@ def store_security_maps(
         permission_map: Map of characteristic permissions (read/write/notify outcomes)
         enumeration_annotations: Typed error/annotation records from enumeration
         source: Origin of the security map (e.g., 'exploration', 'aoi', 'gatt-enum')
+        write_results: Brute write-acceptance map (per-characteristic / per-payload
+            OK/ERROR outcomes from ``enum-scan --mode brute``) — DB-2.
     """
     mac = _normalize_mac(mac)
     if mac is None:
@@ -136,14 +140,16 @@ def store_security_maps(
         _ensure_device_exists(cur, mac)
         cur.execute("""
             INSERT INTO security_maps
-            (mac, ts, landmine_map, permission_map, enumeration_annotations, source)
-            VALUES (?, ?, ?, ?, ?, ?)
+            (mac, ts, landmine_map, permission_map, enumeration_annotations, source, write_results, service_rollup)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """, (
             mac, now,
             json_dumps(landmine_map) if landmine_map else None,
             json_dumps(permission_map) if permission_map else None,
             json_dumps(enumeration_annotations) if enumeration_annotations else None,
             source,
+            json_dumps(write_results) if write_results else None,
+            json_dumps(service_rollup) if service_rollup else None,
         ))
 
 
@@ -169,7 +175,8 @@ def get_security_maps(mac: str) -> List[Dict[str, Any]]:
             results = []
             for row in cur.fetchall():
                 rec = dict(row)
-                for field in ("landmine_map", "permission_map", "enumeration_annotations"):
+                for field in ("landmine_map", "permission_map", "enumeration_annotations",
+                              "write_results", "service_rollup"):
                     if rec.get(field):
                         try:
                             rec[field] = json.loads(rec[field])

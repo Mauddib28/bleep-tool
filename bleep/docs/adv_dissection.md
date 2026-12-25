@@ -70,6 +70,16 @@ these decoders for scan/survey output (e.g. `[ibeacon_compact m=1/i=169 tx=-59]
 consumed by `bleep/ble_ops/le/scan.py` and by `beacon-identification`
 (see [Beacon identification](beacon_identification.md)).
 
+Beyond the per-frame beacon tags it also surfaces **service-data protocol
+owners** (W-ID4) — advertisers that identify their vendor/protocol through the
+service-data 16-bit UUID key but carry no beacon frame: `[google-nearby]`
+(0xFCF1/0xFE9F/0xFEF3), `[fast-pair]` (0xFE2C), and `[exposure-notif]` (0xFD6F).
+The mapping is `_SD_PROTOCOL_DISPLAY`, keyed by the `SERVICE_DATA_PROTOCOL_LABELS`
+token (`bt_ref/constants.py`) stored on each decoded service-data entry. This is
+what makes a rotating privacy handset advertising only under 0xFCF1 recognisable
+in a plain `scan` (paired, in the scan row, with its `[random/nrpa]` address
+sub-type — see [BLE scan variants](ble_scan_modes.md)).
+
 ## Vendor/community spec updater
 
 `bt_ref/update_vendor_specs.py` mirrors the BT SIG updater and produces the

@@ -1,0 +1,17 @@
+{
+  "role": "ble_peripheral",
+  "source": "vendor-app reverse engineering (androguard) of Govee Home 7.6.21 (com.govee.home), accepted research export Govee_BLEEP_Export.zip; KATs in tests/menagerie/test_govee_codec.py. NOT a live on-device GATT enumeration. See bleep/menagerie/govee/ORIGIN.md and bleep/docs/menura/profiles/govee.menura_facets.md.",
+  "captured": false,
+  "note": "captured:false = app-RE-derived, not live-confirmed from a device. No identity facet is authored: Govee advertises a family of GAP name prefixes (govee_/ihoment_/gvh/minger/gbk_/goveelife_) and/or service ...1910, not a single captured device identity. Control values are not encoded here (the plaintext frame codec lives in menagerie/govee/codec.py). 2b12 (crypto capability) is Phase-5 deferred.",
+  "services": [
+    {
+      "uuid": "00010203-0405-0607-0809-0a0b0c0d1910",
+      "primary": true,
+      "characteristics": [
+        {"uuid": "00010203-0405-0607-0809-0a0b0c0d2b11", "flags": ["write-without-response"]},
+        {"uuid": "00010203-0405-0607-0809-0a0b0c0d2b10", "flags": ["notify"]},
+        {"uuid": "00010203-0405-0607-0809-0a0b0c0d2b12", "flags": ["read"]}
+      ]
+    }
+  ]
+}

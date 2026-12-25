@@ -67,7 +67,7 @@ def monitor_device_presence():
         try:
             # Perform passive scan via the adapter
             adapter = system_dbus__bluez_adapter()
-            adapter.run_discovery(timeout=10)
+            adapter.run_scan__timed(duration=10)
             devices = adapter.get_discovered_devices()
             print(f"[+] Discovered {len(devices)} devices")
             
@@ -156,11 +156,12 @@ def analyze_device_behavior(mac_address: str, days: int = 7):
     print(f"[*] Time period: Last {days} days")
     print("="*60)
     
-    # Get device detail
-    device = get_device_detail(mac_address)
-    if not device:
+    # Get device detail (get_device_detail returns {device, services, characteristics, ...})
+    detail = get_device_detail(mac_address)
+    if not detail:
         print(f"[-] Device {mac_address} not found in database")
         return
+    device = detail.get('device', {})
     
     print(f"\n[*] Device: {device.get('name', 'Unknown')}")
     print(f"[*] Type: {device.get('device_type', 'unknown')}")
@@ -467,8 +468,9 @@ class CorporateAssetTracker:
         if not row:
             return None
         
-        # Get current device status from observation database
-        device = get_device_detail(row['mac'])
+        # Get current device status (get_device_detail returns {device, ...})
+        detail = get_device_detail(row['mac'])
+        device = (detail or {}).get('device')
         
         return {
             "asset_tag": row['asset_tag'],
@@ -503,7 +505,8 @@ class CorporateAssetTracker:
         
         assets = []
         for row in rows:
-            device = get_device_detail(row['mac'])
+            detail = get_device_detail(row['mac'])
+            device = (detail or {}).get('device')
             assets.append({
                 "asset_tag": row['asset_tag'],
                 "mac": row['mac'],
@@ -771,10 +774,9 @@ class SecurityAuditor:
                 "info": []
             },
             "summary": {
-                "insecure_characteristics": 0,
-                "unusual_services": 0,
-                "missing_encryption": 0,
-                "excessive_permissions": 0
+                "high_risk_concerns": 0,
+                "medium_risk_concerns": 0,
+                "low_risk_concerns": 0
             }
         }
         
@@ -786,55 +788,42 @@ class SecurityAuditor:
                 audit_results["devices_without_analysis"] += 1
                 continue
             
-            concerns = aoi.get('security_concerns', {})
+            concerns = aoi.get('summary', {}).get('security_concerns', [])
             if concerns:
                 audit_results["devices_with_concerns"] += 1
                 
-                # Categorize by risk level
+                # Categorize by the device's highest-severity concern
                 risk_level = self._assess_risk_level(concerns)
                 finding = {
                     "mac": mac,
                     "name": device.get('name'),
                     "type": device.get('device_type'),
                     "concerns": concerns,
-                    "recommendations": aoi.get('recommendations', [])
+                    "recommendations": aoi.get('summary', {}).get('recommendations', [])
                 }
                 
                 audit_results["findings"][risk_level].append(finding)
                 
-                # Update summary statistics
-                if concerns.get('insecure_characteristics'):
-                    audit_results["summary"]["insecure_characteristics"] += len(concerns['insecure_characteristics'])
-                if concerns.get('unusual_services'):
-                    audit_results["summary"]["unusual_services"] += len(concerns['unusual_services'])
-                if concerns.get('missing_encryption'):
-                    audit_results["summary"]["missing_encryption"] += 1
-                if concerns.get('excessive_permissions'):
-                    audit_results["summary"]["excessive_permissions"] += 1
+                # Tally each concern by its per-concern `risk` level
+                for concern in concerns:
+                    risk = concern.get('risk', 'low')
+                    key = f"{risk}_risk_concerns"
+                    if key in audit_results["summary"]:
+                        audit_results["summary"][key] += 1
         
         return audit_results
     
-    def _assess_risk_level(self, concerns: Dict) -> str:
-        """Assess overall risk level based on concerns."""
-        high_risk_indicators = [
-            'insecure_characteristics',
-            'missing_encryption',
-            'authentication_bypass'
-        ]
-        
-        medium_risk_indicators = [
-            'excessive_permissions',
-            'unusual_services'
-        ]
-        
-        for indicator in high_risk_indicators:
-            if concerns.get(indicator):
-                return "high_risk"
-        
-        for indicator in medium_risk_indicators:
-            if concerns.get(indicator):
-                return "medium_risk"
-        
+    def _assess_risk_level(self, concerns: List[Dict]) -> str:
+        """Map the highest per-concern ``risk`` to a findings bucket.
+
+        Each concern is a dict ``{name, reason, source, risk}`` where ``risk``
+        is ``high`` / ``medium`` / ``low`` (see ``bleep/analysis/aoi_analyser.py``).
+        """
+        risks = {c.get('risk', 'low') for c in concerns}
+        if 'high' in risks:
+            return "high_risk"
+        if 'medium' in risks:
+            return "medium_risk"
         return "low_risk" if concerns else "info"
     
     def generate_audit_report(self, audit_results: Dict = None) -> Path:
@@ -858,11 +847,10 @@ class SecurityAuditor:
             f.write(f"Devices with Concerns: {audit_results['devices_with_concerns']}\n")
             f.write(f"Devices without Analysis: {audit_results['devices_without_analysis']}\n\n")
             
-            f.write("Summary:\n")
-            f.write(f"  Insecure Characteristics: {audit_results['summary']['insecure_characteristics']}\n")
-            f.write(f"  Unusual Services: {audit_results['summary']['unusual_services']}\n")
-            f.write(f"  Missing Encryption: {audit_results['summary']['missing_encryption']}\n")
-            f.write(f"  Excessive Permissions: {audit_results['summary']['excessive_permissions']}\n\n")
+            f.write("Summary (security concerns by risk level):\n")
+            f.write(f"  High-risk concerns: {audit_results['summary']['high_risk_concerns']}\n")
+            f.write(f"  Medium-risk concerns: {audit_results['summary']['medium_risk_concerns']}\n")
+            f.write(f"  Low-risk concerns: {audit_results['summary']['low_risk_concerns']}\n\n")
             
             f.write("High Risk Devices:\n")
             for finding in audit_results['findings']['high_risk']:
@@ -883,7 +871,7 @@ class SecurityAuditor:
         """Find characteristics with security vulnerabilities."""
         query = """
             SELECT DISTINCT
-                c.mac,
+                d.mac,
                 d.name as device_name,
                 s.uuid as service_uuid,
                 c.uuid as char_uuid,
@@ -1208,18 +1196,21 @@ class SIEMExporter:
             mac = device['mac']
             aoi = get_aoi_analysis(mac)
             
-            if aoi and aoi.get('security_concerns'):
+            summary = aoi.get('summary', {}) if aoi else {}
+            concerns = summary.get('security_concerns', [])
+            
+            if concerns:
                 event = {
                     "timestamp": datetime.now().isoformat(),
                     "event_type": "bluetooth_security_concern",
                     "source": "bleep",
-                    "severity": "high" if aoi['security_concerns'].get('insecure_characteristics') else "medium",
+                    "severity": "high" if any(c.get('risk') == 'high' for c in concerns) else "medium",
                     "device": {
                         "mac": mac,
                         "name": device.get('name')
                     },
-                    "concerns": aoi['security_concerns'],
-                    "recommendations": aoi.get('recommendations', [])
+                    "concerns": concerns,
+                    "recommendations": summary.get('recommendations', [])
                 }
                 events.append(event)
         

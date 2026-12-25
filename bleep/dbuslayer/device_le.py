@@ -33,7 +33,7 @@ from bleep.bt_ref.constants import (
     RESULT_ERR_BAD_ARGS,
 )
 from bleep.bt_ref.utils import dbus_to_python, device_address_to_path, handle_int_to_hex, handle_hex_to_int
-from bleep.core.log import print_and_log, LOG__GENERAL, LOG__DEBUG, LOG__USER
+from bleep.core.log import print_and_log, LOG__GENERAL, LOG__DEBUG, LOG__USER, logging__enumeration_timeline
 from bleep.core import errors
 from bleep.core.errors import map_dbus_error, BLEEPError
 from bleep.core.error_handling import BlueZErrorHandler
@@ -42,7 +42,7 @@ from bleep.dbuslayer.service import Service
 from bleep.dbuslayer.characteristic import Characteristic
 from bleep.dbuslayer.descriptor import Descriptor
 from bleep.dbuslayer.signals import system_dbus__bluez_signals as _SignalsRegistry
-from bleep.dbuslayer.media import MediaControl, MediaEndpoint, MediaTransport, MediaPlayer, find_media_devices
+from bleep.dbuslayer.media import MediaControl, MediaEndpoint, MediaTransport, MediaPlayer, find_media_devices, get_managed_objects
 from bleep.ble_ops.common.uuid_utils import identify_uuid
 
 __all__ = [
@@ -51,6 +51,22 @@ __all__ = [
 
 # Lazy singleton – defer D-Bus SystemBus() call until first real use.
 _signals_manager = None
+
+# When set, ``on_disconnected`` logs at DEBUG instead of GENERAL. Used to silence a
+# *self-inflicted* teardown during an intentional forced reconnect: BlueZ delivers the
+# stale link's Disconnected signal asynchronously (often dispatched into the next
+# phase), which otherwise prints a confusing "[*] Disconnected …" line right after the
+# fresh "[+] Connected". The reason is still captured in debug.log. Genuine, unexpected
+# disconnects keep their GENERAL-level line.
+_suppress_disconnect_log = False
+
+
+def set_disconnect_log_suppressed(value: bool) -> None:
+    """Toggle whether ``on_disconnected`` logs at DEBUG (suppressed) or GENERAL.
+
+    Returns nothing; callers should restore the prior value (use try/finally)."""
+    global _suppress_disconnect_log
+    _suppress_disconnect_log = bool(value)
 
 
 def _get_signals_manager():
@@ -256,8 +272,10 @@ class system_dbus__bluez_device__low_energy:  # noqa: N802 – preserve legacy n
                         self._connection_state = "connected"
                         self._last_connection_check = time.time()
                     current_state = "connected"
-            except Exception:
-                pass
+            except Exception as exc:
+                print_and_log(
+                    f"[device_le] {self.mac_address}: connection-state probe failed "
+                    f"(cached state left as '{current_state}'): {exc}", LOG__DEBUG)
 
         # If already connected, verify with D-Bus and return early
         if current_state == "connected":
@@ -301,7 +319,7 @@ class system_dbus__bluez_device__low_energy:  # noqa: N802 – preserve legacy n
                         with self._connection_state_lock:
                             self._connection_state = "connected"
                         print_and_log(
-                            f"[+] Connection completed while waiting",
+                            "[+] Connection completed while waiting",
                             LOG__GENERAL
                         )
                         return True
@@ -312,7 +330,7 @@ class system_dbus__bluez_device__low_energy:  # noqa: N802 – preserve legacy n
         dbus_healthy = self._check_dbus_health()
         if not dbus_healthy:
             print_and_log(
-                f"[!] D-Bus health issues detected, performing soft-reset via disconnect",
+                "[!] D-Bus health issues detected, performing soft-reset via disconnect",
                 LOG__GENERAL
             )
             # Soft-reset: disconnect to clear any stale state
@@ -629,16 +647,26 @@ class system_dbus__bluez_device__low_energy:  # noqa: N802 – preserve legacy n
                 self._dbus_health_issues = False
                 self._dbus_error_count = 0
             return True
-        except (dbus.exceptions.DBusException, AttributeError, Exception) as e:
+        except dbus.exceptions.DBusException as e:
+            # P17d: classify only genuine D-Bus *daemon* health errors here. The
+            # previous catch tuple (DBusException, AttributeError, Exception) was
+            # redundant (Exception subsumes the others) and silently reported a
+            # non-D-Bus bug as "healthy".
             error_name = getattr(e, 'get_dbus_name', lambda: None)()
-            if error_name in ("org.freedesktop.DBus.Error.NoReply", 
+            if error_name in ("org.freedesktop.DBus.Error.NoReply",
                               "org.freedesktop.DBus.Error.ServiceUnknown",
                               "org.freedesktop.DBus.Error.NameHasNoOwner"):
                 with self._connection_state_lock:
                     self._dbus_health_issues = True
                     self._dbus_error_count += 1
                 return False
-            return True  # Other errors don't indicate D-Bus health issues
+            return True  # a device-level D-Bus error is not a daemon-health issue
+        except Exception as e:  # noqa: BLE001 — surface, don't mask, an unexpected probe error
+            # Not a D-Bus daemon health signal; log it (the caller soft-resets on
+            # False, so returning True avoids a spurious disconnect) instead of
+            # silently reporting healthy.
+            print_and_log(f"_check_dbus_health: unexpected probe error: {e}", LOG__DEBUG)
+            return True
 
     def get_connection_state(self) -> str:
         """Get the current connection state.
@@ -672,12 +700,6 @@ class system_dbus__bluez_device__low_energy:  # noqa: N802 – preserve legacy n
     def is_blocked(self) -> bool:
         try:
             return bool(self._props_iface.Get(DEVICE_INTERFACE, "Blocked"))
-        except dbus.exceptions.DBusException as e:
-            raise map_dbus_error(e)
-        
-    def is_services_resolved(self) -> bool:
-        try:
-            return bool(self._props_iface.Get(DEVICE_INTERFACE, "ServicesResolved"))
         except dbus.exceptions.DBusException as e:
             raise map_dbus_error(e)
         
@@ -915,8 +937,11 @@ class system_dbus__bluez_device__low_energy:  # noqa: N802 – preserve legacy n
     def services_resolved(self, *, deep: bool = False, skip_device_type_check: bool = False):
         """Return a list of services and characteristics for this device.
 
-        This is a blocking call that will wait for services to be resolved.
-        
+        NOTE: despite older docs, this does NOT wait — it checks ``is_services_resolved()`` once and
+        returns ``[]`` (logging a warning) if services are not yet resolved. The actual resolution
+        wait is ``bleep.ble_ops.le.connect._wait_for_services`` (called at connect time) and, at ATT-op
+        time, ``VendorGattSession._ensure_resolved`` (F1). Call one of those first on a slow link.
+
         Parameters
         ----------
         deep : bool
@@ -1038,14 +1063,21 @@ class system_dbus__bluez_device__low_energy:  # noqa: N802 – preserve legacy n
         perm_cat: str | None = None
         mine_cat: str | None = None
 
+        # Security-gate categories — aligned with the bearer-agnostic vocabulary in
+        # ``analysis/att_errors.py`` (W-BO3) so the LE reader and the BR/EDR-ATT reader agree.
+        # ATT 0x05 (authentication) and 0x08 (authorization) are DISTINCT gates from 0x0c/0x0f
+        # (encryption); they are only separable on the raw-ATT path (BlueZ's managed path collapses
+        # 0x05/0x0c/0x0f into "Not paired" → RESULT_ERR_INSUFFICIENT_ENCRYPTION → requires_encryption).
         if _C.RESULT_ERR_INSUFFICIENT_ENCRYPTION in err_list:
             perm_cat = "requires_encryption"
+        elif _C.RESULT_ERR_INSUFFICIENT_AUTHENTICATION in err_list:
+            perm_cat = "requires_authentication"
         elif _C.RESULT_ERR_READ_NOT_PERMITTED in err_list:
             perm_cat = "read_not_permitted"
         elif _C.RESULT_ERR_NOT_AUTHORIZED in err_list:
-            perm_cat = "requires_authentication"
+            perm_cat = "requires_authorization"   # ATT 0x08 — per-attribute authorization (was mislabeled requires_authentication)
         elif _C.RESULT_ERR_NOT_SUPPORTED in err_list:
-            perm_cat = "not_supported"
+            perm_cat = "request_not_supported"    # aligned name (ATT 0x06); legacy "not_supported" still described
         elif _C.RESULT_ERR_WRITE_NOT_PERMITTED in err_list:
             perm_cat = "write_not_permitted"
         elif _C.RESULT_ERR_NOTIFY_NOT_PERMITTED in err_list:
@@ -1097,6 +1129,33 @@ class system_dbus__bluez_device__low_energy:  # noqa: N802 – preserve legacy n
             self.ble_device__mine_mapping
         )
 
+    def _reconnect_during_enum(self, budget: list) -> bool:
+        """C2: after a read drops the ACL (a gated
+        read that triggers a failed auto-pair, or a flaky link), reconnect so enumeration **continues**
+        past the offending characteristic — its error is still tracked, but every attribute *after* it is
+        no longer lost to the disconnect. Restores the long-standing resilient-enumeration path.
+
+        **Reuses** ``ble_ops.le.reconnect.reconnect_check`` — the monolith's ``Reconnect_Check()`` (which
+        already reconnects with retry + backoff and waits for ServicesResolved) — adding only a
+        per-enumeration *budget* (a 1-element mutable counter) so a persistently dead link can't churn.
+        Best-effort — never raises."""
+        try:
+            if self.is_connected():
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        if not budget or budget[0] <= 0:
+            return False
+        budget[0] -= 1
+        print_and_log("[enum] link dropped mid-read — reconnecting to continue enumeration "
+                      f"({budget[0]} reconnect(s) left)…", LOG__GENERAL)
+        try:
+            from bleep.ble_ops.le.reconnect import reconnect_check  # local import: avoid circular
+            return bool(reconnect_check(self, max_attempts=2))
+        except Exception as exc:  # noqa: BLE001
+            print_and_log(f"[enum] reconnect-during-enum failed: {exc}", LOG__DEBUG)
+            return False
+
     def _enumerate_gatt_values(self, *, deep: bool = True) -> None:
         """Read characteristic and descriptor values from the connected device.
 
@@ -1115,6 +1174,15 @@ class system_dbus__bluez_device__low_energy:  # noqa: N802 – preserve legacy n
         self.ble_device__mine_mapping = {"in_review": {"uncategorized": []}}
         self.ble_device__permission_mapping = {"in_review": {"uncategorized": []}}
         agg_errors: dict[str, list[int]] = {}
+
+        # C2: error codes that mean "the link went away" — on these, reconnect and CONTINUE the
+        # enumeration (bounded) instead of letting every later attribute fail to the same disconnect.
+        _DISCONNECT_CLASS = {
+            _C.RESULT_ERR_REMOTE_DISCONNECT, _C.RESULT_ERR_NOT_CONNECTED,
+            _C.RESULT_ERR_UNKNOWN_CONNECT_FAILURE, _C.RESULT_ERR_CONNECTION_ABORTED_REMOTE,
+            _C.RESULT_ERR_CONNECTION_ABORTED_LOCAL,
+        }
+        _reconnect_budget = [3]   # mutable counter shared with _reconnect_during_enum
 
         if deep:
             # ---- Deep mode: rebuild mapping with uppercase keys ----------
@@ -1153,6 +1221,10 @@ class system_dbus__bluez_device__low_energy:  # noqa: N802 – preserve legacy n
                             char_map["Raw"] = list(value)
                         elif err_code is not None:
                             agg_errors.setdefault(char.uuid, []).append(err_code)
+                            if err_code in _DISCONNECT_CLASS:
+                                # C2: the read dropped the link — reconnect so the remaining
+                                # characteristics are still enumerated (this one stays tracked).
+                                self._reconnect_during_enum(_reconnect_budget)
 
                     svc_entry["Characteristics"][char.uuid] = char_map
 
@@ -1161,8 +1233,10 @@ class system_dbus__bluez_device__low_energy:  # noqa: N802 – preserve legacy n
                         desc_entry: dict[str, Any] = {
                             "Handle": handle_int_to_hex(desc.handle) if desc.handle is not None else None,
                             "Flags": getattr(desc, "flags", []),
-                            "Value": convert__hex_to_ascii(d_val) if d_val else None,
-                            "Raw": list(d_val) if d_val else None,
+                            # T-ENUM-2: distinguish a validly-read empty descriptor (b"") from
+                            # not-read (d_val is None) — matches the characteristic path's semantics.
+                            "Value": convert__hex_to_ascii(d_val) if d_val is not None else None,
+                            "Raw": list(d_val) if d_val is not None else None,
                         }
                         char_map["Descriptors"][desc.uuid] = desc_entry
                         if d_err is not None:
@@ -1193,26 +1267,39 @@ class system_dbus__bluez_device__low_energy:  # noqa: N802 – preserve legacy n
                             char_data["value"] = None
                             mapped = classify_gatt_read_error(exc)
                             agg_errors.setdefault(char.uuid, []).append(mapped)
+                            if mapped in _DISCONNECT_CLASS:
+                                # C2: reconnect so enumeration continues past the dropped link.
+                                self._reconnect_during_enum(_reconnect_budget)
 
                     # Read descriptors
                     descs: dict[str, Any] = {}
                     for desc in getattr(char, "descriptors", []) or []:
-                        d_val = desc.read_value()
+                        # T-ENUM-1: classify descriptor read failures (gated / mid-link) instead
+                        # of swallowing them — safe_read_with_retry returns (value, err_code) so a
+                        # failure is added to agg_errors (landmine/permission map) exactly like the
+                        # deep path and the characteristic path, rather than rendering identically
+                        # to an empty-valued descriptor.
+                        d_val, d_err = desc.safe_read_with_retry()
                         descs[desc.uuid] = {
                             "handle": handle_int_to_hex(desc.handle) if desc.handle is not None else None,
-                            "value": convert__hex_to_ascii(d_val) if d_val else None,
-                            "raw": list(d_val) if d_val else None,
+                            # T-ENUM-2: empty-but-read (b"") is distinct from not-read (None).
+                            "value": convert__hex_to_ascii(d_val) if d_val is not None else None,
+                            "raw": list(d_val) if d_val is not None else None,
                         }
+                        if d_err is not None:
+                            agg_errors.setdefault(desc.uuid, []).append(d_err)
                     if descs:
                         char_data["descriptors"] = descs
 
         self._apply_error_classification(agg_errors)
 
         label = "Deep" if deep else "Standard"
-        print_and_log(
+        # F6: central GATT enumeration-completion milestone → the dedicated enumeration.log
+        # timeline, teeing the verbose detail to DEBUG (file-only, kept off the console).
+        logging__enumeration_timeline(
             f"[*] {label} enumeration completed. Landmine map: {self.ble_device__mine_mapping}; "
             f"Permission map: {self.ble_device__permission_mapping}",
-            LOG__DEBUG,
+            primary=LOG__DEBUG,
         )
 
     # ------------------------------------------------------------------
@@ -1647,7 +1734,8 @@ class system_dbus__bluez_device__low_energy:  # noqa: N802 – preserve legacy n
             "write_not_permitted",
             "notify_not_permitted",
             "indicate_not_permitted",
-            "not_supported",
+            "request_not_supported",   # [3.7.28] aligned ATT-0x06 name (att_errors vocabulary)
+            "not_supported",           # legacy alias retained for back-compat
         }
         if requirement not in valid_reqs:
             requirement = "access_rejected"
@@ -1791,9 +1879,13 @@ class system_dbus__bluez_device__low_energy:  # noqa: N802 – preserve legacy n
     def on_disconnected(self, reason: str, message: str) -> None:
         """Called by signals subsystem with disconnect reason (BZ-8f)."""
         human = f" ({message})" if message else ""
+        # Demote to DEBUG while an intentional forced reconnect is tearing the stale
+        # link down — its Disconnected signal is dispatched asynchronously and would
+        # otherwise print a contradictory "Disconnected" line mid-next-phase.
+        level = LOG__DEBUG if _suppress_disconnect_log else LOG__GENERAL
         print_and_log(
             f"[*] Disconnected from {self.mac_address}: {reason}{human}",
-            LOG__GENERAL,
+            level,
         )
 
     def disconnect_succeeded(self):
@@ -2023,6 +2115,45 @@ class system_dbus__bluez_device__low_energy:  # noqa: N802 – preserve legacy n
             # Rethrow the exception
             raise map_dbus_error(e)
 
+    def write_characteristic_long(
+        self,
+        uuid: str,
+        value: bytes | bytearray | list[int],
+        without_response: bool = False,
+    ) -> int:
+        """Write an arbitrary-length value, chunking into ATT-MTU-sized writes when it
+        exceeds a single write (GATT *Write Long*). Returns the number of bytes written.
+
+        Delegates to :meth:`Characteristic.write_long_value`; use this for payloads
+        that may exceed the negotiated ATT MTU (e.g. a 256-byte RSA/commissioning
+        block). For small payloads it behaves exactly like :meth:`write_characteristic`.
+        """
+        char = self._find_characteristic(uuid)
+        if not char:
+            raise ValueError(f"Characteristic {uuid} not found")
+        if isinstance(value, list):
+            value = bytes(value)
+        elif not isinstance(value, (bytes, bytearray)):
+            raise TypeError("Value must be bytes, bytearray, or list of integers")
+        try:
+            written = char.write_long_value(value, without_response=without_response)
+            try:
+                from bleep.core.device_management import _get_global_signals
+                _get_global_signals().handle_write_event(char.path, bytes(value))
+            except (ImportError, AttributeError):
+                mgr = _get_signals_manager()
+                if mgr:
+                    mgr.handle_write_event(char.path, bytes(value))
+            return written
+        except dbus.exceptions.DBusException as e:
+            from bleep.core.error_handling import BlueZErrorHandler
+            BlueZErrorHandler.handle_dbus_error(
+                e, operation="write_characteristic_long", device=self.mac_address
+            )
+            friendly_message = BlueZErrorHandler.get_user_friendly_message(e)
+            self.record_landmine(uuid, "write_error", friendly_message)
+            raise map_dbus_error(e)
+
     def enable_notifications(self, uuid: str, callback) -> None:
         """Enable notifications for a characteristic.
         
@@ -2223,21 +2354,47 @@ class system_dbus__bluez_device__low_energy:  # noqa: N802 – preserve legacy n
             MediaPlayer interface or None if not available
         """
         if player_path is None:
-            # Try to get player path from MediaControl interface
+            # Try to get the player path from the (deprecated) MediaControl1 interface.
             media_control = self.get_media_control()
             if media_control:
                 player_path = media_control.get_player()
-            
-            # If still None, try to find player by pattern
+
+            # Otherwise resolve a *real* MediaPlayer1 object under this device from
+            # BlueZ's ObjectManager. Do NOT fabricate "{device}/player0": BlueZ names
+            # players player0/player1/… (or exposes none), and Introspect() succeeds on
+            # an unknown path, so a guessed path yields a wrapper whose first GetAll
+            # raises UnknownObject and aborts enumeration (review finding F11). Using
+            # GetManagedObjects is version-agnostic (standard ObjectManager, no
+            # BlueZ-version-specific property).
             if player_path is None:
-                # Look for player0 under the device path
-                player_path = f"{self._device_path}/player0"
-        
+                player_path = self._find_media_player_path()
+
         if player_path:
             try:
                 return MediaPlayer(player_path)
             except BLEEPError:
                 return None
+        return None
+
+    def _find_media_player_path(self) -> Optional[str]:
+        """Return the first ``org.bluez.MediaPlayer1`` object path under this device
+        from BlueZ's ObjectManager, or ``None`` if the device exposes no player.
+
+        Replaces the previous ``{device}/player0`` guess (finding F11). Mirrors the
+        working pattern in ``media_stream._resume_device_playback`` and relies only on
+        the standard ``org.freedesktop.DBus.ObjectManager`` so it is correct across
+        BlueZ versions and device implementations.
+        """
+        from bleep.bt_ref.constants import MEDIA_PLAYER_INTERFACE
+        try:
+            objs = get_managed_objects()
+        except Exception:  # noqa: BLE001 — absence of a player is not an error
+            return None
+        prefix = self._device_path + "/"
+        for path, ifaces in objs.items():
+            sp = str(path)
+            if sp.startswith(prefix) and MEDIA_PLAYER_INTERFACE in ifaces:
+                return sp
         return None
     
     def get_media_endpoints(self) -> List[MediaEndpoint]:
@@ -2358,70 +2515,54 @@ class system_dbus__bluez_device__low_energy:  # noqa: N802 – preserve legacy n
         """True if the device has PAN capability (Network1 iface or PAN UUIDs)."""
         return self.has_network_interface() or self.has_network_uuids()
 
+    def _media_command(self, op: str) -> bool:
+        """Run an AVRCP transport-control *op* across BlueZ variants.
+
+        Prefers the modern ``MediaPlayer1`` interface and falls back to the
+        deprecated ``MediaControl1`` (present on older BlueZ, or when no
+        ``MediaPlayer1`` object is exposed) so basic play/pause/stop/next/
+        previous control keeps working. Both interfaces expose identically-named
+        methods. The chosen path is logged for transparent diagnostics.
+
+        *op* is one of ``play``/``pause``/``stop``/``next``/``previous``.
+        """
+        player = self.get_media_player()
+        if player is not None:
+            return getattr(player, op)()
+        control = self.get_media_control()
+        if control is not None:
+            print_and_log(
+                f"[media] MediaPlayer1 unavailable on {self._device_path}; "
+                f"falling back to deprecated MediaControl1.{op}()",
+                LOG__DEBUG,
+            )
+            return getattr(control, op)()
+        print_and_log(
+            f"[media] no MediaPlayer1/MediaControl1 interface for '{op}' on "
+            f"{self._device_path}",
+            LOG__DEBUG,
+        )
+        return False
+
     def play_media(self) -> bool:
-        """Start media playback.
-        
-        Returns
-        -------
-        bool
-            True if successful, False otherwise
-        """
-        player = self.get_media_player()
-        if player:
-            return player.play()
-        return False
-    
+        """Start media playback (MediaPlayer1, falling back to MediaControl1)."""
+        return self._media_command("play")
+
     def pause_media(self) -> bool:
-        """Pause media playback.
-        
-        Returns
-        -------
-        bool
-            True if successful, False otherwise
-        """
-        player = self.get_media_player()
-        if player:
-            return player.pause()
-        return False
-    
+        """Pause media playback (MediaPlayer1, falling back to MediaControl1)."""
+        return self._media_command("pause")
+
     def stop_media(self) -> bool:
-        """Stop media playback.
-        
-        Returns
-        -------
-        bool
-            True if successful, False otherwise
-        """
-        player = self.get_media_player()
-        if player:
-            return player.stop()
-        return False
-    
+        """Stop media playback (MediaPlayer1, falling back to MediaControl1)."""
+        return self._media_command("stop")
+
     def next_track(self) -> bool:
-        """Skip to the next track.
-        
-        Returns
-        -------
-        bool
-            True if successful, False otherwise
-        """
-        player = self.get_media_player()
-        if player:
-            return player.next()
-        return False
-    
+        """Skip to the next track (MediaPlayer1, falling back to MediaControl1)."""
+        return self._media_command("next")
+
     def previous_track(self) -> bool:
-        """Skip to the previous track.
-        
-        Returns
-        -------
-        bool
-            True if successful, False otherwise
-        """
-        player = self.get_media_player()
-        if player:
-            return player.previous()
-        return False
+        """Skip to the previous track (MediaPlayer1, falling back to MediaControl1)."""
+        return self._media_command("previous")
     
     def get_track_info(self) -> Dict[str, Any]:
         """Get information about the current track.
@@ -2540,7 +2681,7 @@ class system_dbus__bluez_device__low_energy:  # noqa: N802 – preserve legacy n
             waited = 0.0
             while waited < timeout:
                 if self.is_services_resolved():
-                    print_and_log("[+] Services successfully re-resolved", LOG__GENERAL)
+                    logging__enumeration_timeline("[+] Services successfully re-resolved")
                     # Force a refresh of our internal service cache
                     self.services_resolved(skip_device_type_check=True)
                     return True
@@ -2567,9 +2708,16 @@ class system_dbus__bluez_device__low_energy:  # noqa: N802 – preserve legacy n
         """
         try:
             return bool(self._props_iface.Get(DEVICE_INTERFACE, "ServicesResolved"))
-        except (dbus.exceptions.DBusException, KeyError):
+        except (dbus.exceptions.DBusException, KeyError) as exc:
+            # Transparency (T-DBUS-1): never fully silent. The False return is defensive
+            # (callers poll this in tight loops and must not crash on a transient read),
+            # but the swallowed cause is surfaced at DEBUG so "not resolved" can be told
+            # apart from "could not read ServicesResolved".
+            print_and_log(
+                f"[device_le] {self.mac_address}: ServicesResolved read failed, "
+                f"reporting not-resolved ({type(exc).__name__}: {exc})", LOG__DEBUG)
             return False
-    
+
     # ------------------------------------------------------------------
     # Device type detection
     # ------------------------------------------------------------------
@@ -2791,28 +2939,34 @@ class system_dbus__bluez_device__low_energy:  # noqa: N802 – preserve legacy n
         except (dbus.exceptions.DBusException, KeyError):
             info["blocked"] = None
 
-        # BZ-14a: AdminPolicyStatus1.IsAffectedByPolicy (experimental)
-        try:
-            info["is_affected_by_policy"] = bool(
-                self._props_iface.Get(ADMIN_POLICY_STATUS_INTERFACE, "IsAffectedByPolicy")
-            )
-        except (dbus.exceptions.DBusException, KeyError):
-            info["is_affected_by_policy"] = None
+        # BZ-14a: AdminPolicyStatus1.IsAffectedByPolicy (experimental) — T1-8: gate on the
+        # capability (cached introspect) before the read; try/except stays as the backstop.
+        from bleep.core import compat as _compat
+        info["is_affected_by_policy"] = None
+        if _compat.supports("admin_policy", adapter=self.adapter_name):
+            try:
+                info["is_affected_by_policy"] = bool(
+                    self._props_iface.Get(ADMIN_POLICY_STATUS_INTERFACE, "IsAffectedByPolicy")
+                )
+            except (dbus.exceptions.DBusException, KeyError):
+                info["is_affected_by_policy"] = None
 
-        # BZ-16a: Bearer.LE1 per-transport properties (experimental)
-        bearer_le: dict[str, Any] = {}
-        try:
-            bearer_le["paired"] = bool(
-                self._props_iface.Get(BEARER_LE_INTERFACE, "Paired")
-            )
-            bearer_le["bonded"] = bool(
-                self._props_iface.Get(BEARER_LE_INTERFACE, "Bonded")
-            )
-            bearer_le["connected"] = bool(
-                self._props_iface.Get(BEARER_LE_INTERFACE, "Connected")
-            )
-        except (dbus.exceptions.DBusException, KeyError):
-            bearer_le = None
+        # BZ-16a: Bearer.LE1 per-transport properties (experimental) — T1-8: gated on `bearer`.
+        bearer_le = None
+        if _compat.supports("bearer"):
+            bearer_le = {}
+            try:
+                bearer_le["paired"] = bool(
+                    self._props_iface.Get(BEARER_LE_INTERFACE, "Paired")
+                )
+                bearer_le["bonded"] = bool(
+                    self._props_iface.Get(BEARER_LE_INTERFACE, "Bonded")
+                )
+                bearer_le["connected"] = bool(
+                    self._props_iface.Get(BEARER_LE_INTERFACE, "Connected")
+                )
+            except (dbus.exceptions.DBusException, KeyError):
+                bearer_le = None
         info["bearer_le"] = bearer_le
 
         try:

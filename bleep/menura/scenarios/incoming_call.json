@@ -1,0 +1,7 @@
+{
+  "number": "+15551234567",
+  "ring_interval_s": 3,
+  "auto_answer_after_s": null,
+  "connected_hold_s": 20,
+  "then": "remote_hangup"
+}

@@ -161,7 +161,7 @@ class MediaItem:
     def add_to_now_playing(self) -> bool:
         try:
             self._interface.AddtoNowPlaying()
-            print_and_log(f"[+] Added MediaItem to now playing", LOG__GENERAL)
+            print_and_log("[+] Added MediaItem to now playing", LOG__GENERAL)
             return True
         except dbus.exceptions.DBusException as e:
             print_and_log(

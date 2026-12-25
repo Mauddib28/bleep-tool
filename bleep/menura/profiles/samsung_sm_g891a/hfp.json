@@ -1,0 +1,34 @@
+{
+  "name": "samsung-sm-g891a",
+  "manufacturer": "samsung",
+  "model": "SAMSUNG-SM-G891A",
+  "revision": "G891A",
+  "fallback": "ERROR",
+  "imei": "351713080000000",
+  "operator": "Emergency calls",
+  "subscriber_number": "",
+  "hfp": {
+    "ag_features": [
+      "3way", "ecnr", "voice_recognition", "inband_ring", "reject",
+      "ecs", "ecc", "extended_errors", "codec_neg", "hf_indicators", "esco_s4"
+    ],
+    "codecs": ["cvsd", "msbc"],
+    "cind_order": ["call", "callsetup", "service", "signal", "roam", "battchg", "callheld"],
+    "cind_ranges": {
+      "call": [0, 1], "callsetup": [0, 3], "service": [0, 1], "signal": [0, 5],
+      "roam": [0, 1], "battchg": [0, 5], "callheld": [0, 2]
+    },
+    "cind_test": "+CIND: (\"call\",(0,1)),(\"callsetup\",(0-3)),(\"service\",(0-1)),(\"signal\",(0-5)),(\"roam\",(0,1)),(\"battchg\",(0-5)),(\"callheld\",(0-2))",
+    "indicators": {"service": 0, "signal": 0, "roam": 0, "battchg": 4},
+    "chld": ["0", "1", "2", "3"],
+    "sim_present": false,
+    "unavailable": ["AT+CGMR", "AT+GCAP", "AT+XAPL"],
+    "tolerated": ["AT+IPHONEACCEV", "AT+XEVENT"],
+    "bind_read_empty": true
+  },
+  "responses": {
+    "AT+CGMI": "+CGMI: samsung",
+    "AT+CGMM": "+CGMM: SAMSUNG-SM-G891A",
+    "AT+CSCS=?": "+CSCS: \"UTF-8\",\"IRA\",\"GSM\""
+  }
+}

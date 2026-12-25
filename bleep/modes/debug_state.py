@@ -62,6 +62,14 @@ class DebugState:
     survey_elapsed: float = 0.0
     survey_duration: int = 0
     survey_output: Optional[str] = None
+    # AT / HFP recon. hfp_sock is the RFCOMM socket chfp opened and OWNS (closed by
+    # chfp; distinct from the user-opened rfcomm_sock, which chfp reuses but never closes — D-ATDBG-1).
+    # hfp_report accumulates the session AT transcript (persisted in I4). hfp_record toggles raw
+    # csend/crecv capture (D-ATDBG-2; wired in I4).
+    hfp_sock: Any = None
+    hfp_report: Any = None
+    hfp_record: bool = False
+    hfp_adapter: Optional[str] = None   # sticky controller (hciX) chfp opens/probes on (I6)
 
 
 # ---------------------------------------------------------------------------

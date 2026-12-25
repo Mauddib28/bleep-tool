@@ -3,7 +3,7 @@
 The Network1 interface lives at ``/org/bluez/mesh`` and manages the lifecycle
 of mesh nodes — join, attach, leave, create, and import.
 
-Reference: ``workDir/bluez/doc/mesh-api.txt`` lines 4–224.
+Reference: ``bluez/doc/mesh-api.txt`` lines 4–224.
 """
 
 from __future__ import annotations

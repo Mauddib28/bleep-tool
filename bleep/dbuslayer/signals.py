@@ -40,10 +40,25 @@ from bleep.core.constants import (
 from bleep.core.log import print_and_log, LOG__DEBUG, LOG__AGENT
 
 
+# SIG-1 (D-SIG-1): explicit, dataclass-native signal auto-routing replaces the former
+# import-time monkey-patch of ``SignalCapture.__init__`` (bleep.signals.integration).
+# When enabled (default), each new SignalCapture publishes itself to the SignalRouter via
+# its ``__post_init__`` below. Controlled by this module flag so routing is explicit and
+# testable; ``set_signal_autoroute()`` toggles it and the legacy
+# ``patch_signal_capture_class()`` shim just re-enables it.
+_SIGNAL_AUTOROUTE = True
+
+
+def set_signal_autoroute(enabled: bool) -> None:
+    """Enable/disable SignalCapture → SignalRouter auto-routing (SIG-1)."""
+    global _SIGNAL_AUTOROUTE
+    _SIGNAL_AUTOROUTE = bool(enabled)
+
+
 @dataclass
 class SignalCapture:
     """Container for captured signal information.
-    
+
     **DEPRECATED**: Use `DBusEventCapture` for new code. This class is retained
     for backward compatibility with existing signal correlation code.
     """
@@ -53,6 +68,17 @@ class SignalCapture:
     args: Tuple[Any, ...]
     timestamp: float
     source: str = ""  # 'read', 'write', 'notification', 'property_change', etc.
+
+    def __post_init__(self):
+        # SIG-1: route this capture through the signal engine (explicit, in-class —
+        # not an import-time monkey-patch). Lazy import avoids a router import cycle;
+        # routing must never break capture creation.
+        if _SIGNAL_AUTOROUTE:
+            try:
+                from bleep.signals.router import process_signal_capture
+                process_signal_capture(self)
+            except Exception:  # noqa: BLE001
+                pass
 
 
 @dataclass
@@ -507,14 +533,22 @@ class system_dbus__bluez_signals:  # noqa: N801 – keep legacy-friendly name
     # ------------------------------------------------------------------
     def register_device(self, device):
         """Register *system_dbus__bluez_device__low_energy* instance for callbacks."""
-        self._devices[device._device_path] = device  # type: ignore[attr-defined]
-        if not self._matches:
+        # H-3: guard the shared dict. Worker threads register/unregister while the
+        # GLib loop thread iterates _devices in the signal handlers; an unlocked
+        # mutation raises "dictionary changed size during iteration" there (dropping
+        # that notification). The handlers snapshot under this same lock.
+        with self._lock:
+            self._devices[device._device_path] = device  # type: ignore[attr-defined]
+            _need_attach = not self._matches
+        if _need_attach:
             self._attach_bus_listeners()
 
     def unregister_device(self, device):
         """Unregister a device from signal handling."""
-        self._devices.pop(device._device_path, None)  # type: ignore[attr-defined]
-        if not self._devices:
+        with self._lock:
+            self._devices.pop(device._device_path, None)  # type: ignore[attr-defined]
+            _need_detach = not self._devices
+        if _need_detach:
             self._detach_bus_listeners()
 
     def register_device_manager(self, device_manager: Any) -> None:
@@ -1633,7 +1667,7 @@ class system_dbus__bluez_signals:  # noqa: N801 – keep legacy-friendly name
             timestamp_str_cancel = time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(cancel_event.timestamp))
             
             print_and_log(
-                f"[!] PIN CODE REQUEST → CANCEL SEQUENCE DETECTED:",
+                "[!] PIN CODE REQUEST → CANCEL SEQUENCE DETECTED:",
                 LOG__AGENT
             )
             print_and_log(
@@ -1670,12 +1704,12 @@ class system_dbus__bluez_signals:  # noqa: N801 – keep legacy-friendly name
                 
                 if not pincode_invoked:
                     print_and_log(
-                        f"    Root cause: Agent method RequestPinCode was NOT invoked (capability mismatch or agent not registered)",
+                        "    Root cause: Agent method RequestPinCode was NOT invoked (capability mismatch or agent not registered)",
                         LOG__AGENT
                     )
                 elif cancel_invoked:
                     print_and_log(
-                        f"    Both RequestPinCode and Cancel methods were invoked by agent",
+                        "    Both RequestPinCode and Cancel methods were invoked by agent",
                         LOG__AGENT
                     )
             
@@ -1693,7 +1727,7 @@ class system_dbus__bluez_signals:  # noqa: N801 – keep legacy-friendly name
         else:
             # No recent RequestPinCode found
             print_and_log(
-                f"[*] Cancel called but no recent RequestPinCode found in correlation window",
+                "[*] Cancel called but no recent RequestPinCode found in correlation window",
                 LOG__DEBUG
             )
     
@@ -1752,7 +1786,7 @@ class system_dbus__bluez_signals:  # noqa: N801 – keep legacy-friendly name
         time_delta = cancel_event.timestamp - pincode_event.timestamp
         
         print_and_log(
-            f"[!] ========== PIN CODE REQUEST FAILURE ANALYSIS ==========",
+            "[!] ========== PIN CODE REQUEST FAILURE ANALYSIS ==========",
             LOG__AGENT
         )
         
@@ -1817,7 +1851,7 @@ class system_dbus__bluez_signals:  # noqa: N801 – keep legacy-friendly name
         
         if root_causes:
             print_and_log(
-                f"    ROOT CAUSES:",
+                "    ROOT CAUSES:",
                 LOG__AGENT
             )
             for i, cause in enumerate(root_causes, 1):
@@ -1827,7 +1861,7 @@ class system_dbus__bluez_signals:  # noqa: N801 – keep legacy-friendly name
                 )
         else:
             print_and_log(
-                f"    ROOT CAUSE: Unknown (agent invoked but pairing failed)",
+                "    ROOT CAUSE: Unknown (agent invoked but pairing failed)",
                 LOG__AGENT
             )
         
@@ -1842,7 +1876,7 @@ class system_dbus__bluez_signals:  # noqa: N801 – keep legacy-friendly name
         
         if recommendations:
             print_and_log(
-                f"    RECOMMENDATIONS:",
+                "    RECOMMENDATIONS:",
                 LOG__AGENT
             )
             for i, rec in enumerate(recommendations, 1):
@@ -1852,7 +1886,7 @@ class system_dbus__bluez_signals:  # noqa: N801 – keep legacy-friendly name
                 )
         
         print_and_log(
-            f"[!] ======================================================",
+            "[!] ======================================================",
             LOG__AGENT
         )
 
@@ -2318,7 +2352,9 @@ class system_dbus__bluez_signals:  # noqa: N801 – keep legacy-friendly name
             
         # Route GattService1 property changes to the owning Service object
         if interface == GATT_SERVICE_INTERFACE:
-            for dev_path, device in self._devices.items():
+            with self._lock:                               # H-3: snapshot, don't iterate live
+                _devs = list(self._devices.items())
+            for dev_path, device in _devs:
                 if not path.startswith(dev_path):
                     continue
                 if hasattr(device, "_services"):
@@ -2350,7 +2386,9 @@ class system_dbus__bluez_signals:  # noqa: N801 – keep legacy-friendly name
                         print_and_log(f"[ERROR] Notification callback error: {e}", LOG__DEBUG)
             
             # Find owning device (device path is prefix of characteristic path)
-            for dev_path, device in self._devices.items():
+            with self._lock:                               # H-3: snapshot, don't iterate live
+                _devs = list(self._devices.items())
+            for dev_path, device in _devs:
                 if not path.startswith(dev_path):
                     continue
                 try:
@@ -2424,8 +2462,11 @@ class system_dbus__bluez_signals:  # noqa: N801 – keep legacy-friendly name
             return
         try:
             dm.upsert_session_device_properties(path, props)
-        except Exception:  # noqa: BLE001 - never disrupt signal dispatch
-            pass
+        except Exception as exc:  # noqa: BLE001 - never disrupt signal dispatch
+            # Data-safe: log the path + error only, never the raw props payload.
+            print_and_log(
+                f"[signals] session property upsert dropped for {path} "
+                f"(update lost): {exc}", LOG__DEBUG)
 
     def _capture_device_adv_fingerprint(self, path: str, props: dict) -> None:
         """Forward advertisement-fingerprint payloads to the owning DeviceManager.
@@ -2506,14 +2547,20 @@ class system_dbus__bluez_signals:  # noqa: N801 – keep legacy-friendly name
                 self._capture_device_session_props(object_path, dev_props)
 
         # Fast-path: check device registry by prefix match
-        for dev_path, device in self._devices.items():
+        with self._lock:                                   # H-3: snapshot, don't iterate live
+            _devs = list(self._devices.items())
+        for dev_path, device in _devs:
             if not object_path.startswith(dev_path):
                 continue
             if hasattr(device, "interfaces_added"):
                 try:
                     device.interfaces_added(object_path, interfaces)  # type: ignore[attr-defined]
-                except Exception:  # noqa: BLE001 – device code decides
-                    pass
+                except Exception as exc:  # noqa: BLE001 – device code decides
+                    # Data-safe: log path + interface count + error, not the payload.
+                    print_and_log(
+                        f"[signals] interfaces_added dispatch failed for {object_path} "
+                        f"({len(interfaces) if interfaces else 0} iface(s), not applied): {exc}",
+                        LOG__DEBUG)
             return  # there can be only one owning device
 
     def _interfaces_removed(self, object_path: str, interfaces: list[str]):  # noqa: D401
@@ -2539,14 +2586,20 @@ class system_dbus__bluez_signals:  # noqa: N801 – keep legacy-friendly name
                 except Exception:  # noqa: BLE001
                     pass
         
-        for dev_path, device in self._devices.items():
+        with self._lock:                                   # H-3: snapshot, don't iterate live
+            _devs = list(self._devices.items())
+        for dev_path, device in _devs:
             if not object_path.startswith(dev_path):
                 continue
             if hasattr(device, "interfaces_removed"):
                 try:
                     device.interfaces_removed(object_path, interfaces)  # type: ignore[attr-defined]
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001 – device code decides
+                    # Data-safe: log path + interface count + error, not the payload.
+                    print_and_log(
+                        f"[signals] interfaces_removed dispatch failed for {object_path} "
+                        f"({len(interfaces) if interfaces else 0} iface(s), not applied): {exc}",
+                        LOG__DEBUG)
             return
 
     # ------------------------------------------------------------------
@@ -2593,7 +2646,9 @@ class system_dbus__bluez_signals:  # noqa: N801 – keep legacy-friendly name
         self._signal_correlator.add_capture(capture)
 
         # Forward to registered device instance
-        for dev_path, device in self._devices.items():
+        with self._lock:                                   # H-3: snapshot, don't iterate live
+            _devs = list(self._devices.items())
+        for dev_path, device in _devs:
             if path != dev_path:
                 continue
             if hasattr(device, "on_disconnected"):

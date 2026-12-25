@@ -749,16 +749,20 @@ class system_dbus__bluez_device_manager:  # noqa: N802 – keep legacy naming
                             int(k): bytes(v)
                             for k, v in dict(props.get("ManufacturerData") or {}).items()
                         }
-                    except (TypeError, ValueError):
-                        pass
+                    except (TypeError, ValueError) as exc:
+                        print_and_log(
+                            f"[manager] ManufacturerData parse failed "
+                            f"(omitted from adv entry): {exc}", LOG__DEBUG)
                 if "ServiceData" in props:
                     try:
                         entry["service_data"] = {
                             str(k): bytes(v)
                             for k, v in dict(props.get("ServiceData") or {}).items()
                         }
-                    except (TypeError, ValueError):
-                        pass
+                    except (TypeError, ValueError) as exc:
+                        print_and_log(
+                            f"[manager] ServiceData parse failed "
+                            f"(omitted from adv entry): {exc}", LOG__DEBUG)
                 if "AdvertisingFlags" in props and props.get("AdvertisingFlags") is not None:
                     try:
                         entry["advertising_flags"] = bytes(props["AdvertisingFlags"])

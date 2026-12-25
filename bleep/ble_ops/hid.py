@@ -20,6 +20,8 @@ from __future__ import annotations
 
 from typing import Any, Dict, Optional
 
+from bleep.core.log import print_and_log, LOG__DEBUG
+
 
 _INPUT1_INTERFACE = "org.bluez.Input1"
 
@@ -124,8 +126,10 @@ def build_hid_context(
         try:
             if not device.is_connected():
                 device.connect()
-        except Exception:
-            pass
+        except Exception as exc:
+            print_and_log(
+                f"[hid] {mac}: connect for HID evidence failed "
+                f"(Input1 properties may be unavailable): {exc}", LOG__DEBUG)
 
     context = context_from_classic(device)
 
@@ -135,7 +139,9 @@ def build_hid_context(
             try:
                 reconnect = props_iface.Get(_INPUT1_INTERFACE, "ReconnectMode")
                 context["_Input1"] = {"ReconnectMode": str(reconnect)}
-            except Exception:
-                pass
+            except Exception as exc:
+                print_and_log(
+                    f"[hid] {mac}: Input1 ReconnectMode read failed "
+                    f"(omitted from HID evidence): {exc}", LOG__DEBUG)
 
     return context

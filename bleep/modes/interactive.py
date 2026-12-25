@@ -120,7 +120,7 @@ def main():  # entry point for CLI
         if cmd in {"quit", "exit"}:
             break
         if cmd == "help":
-            print("Available commands: scan | connect <MAC> | uuid <UUID> | quit")
+            print("Available commands: scan | connect <MAC> | uuid <UUID> | quit | exit")
             continue
         handler = _CMDS.get(cmd)
         if not handler:

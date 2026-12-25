@@ -1,0 +1,64 @@
+{
+ "synthetic": true,
+ "captured": false,
+ "services": [
+  {
+   "uuid": "00001850-0000-1000-8000-00805F9B34FB",
+   "primary": true,
+   "characteristics": [
+    {
+     "uuid": "00002BC9-0000-1000-8000-00805F9B34FB",
+     "flags": [
+      "read"
+     ],
+     "value_hex": "010600000000130301940002020302030105041a009b0002050100"
+    },
+    {
+     "uuid": "00002BCA-0000-1000-8000-00805F9B34FB",
+     "flags": [
+      "read"
+     ],
+     "value_hex": "03000000"
+    },
+    {
+     "uuid": "00002BCD-0000-1000-8000-00805F9B34FB",
+     "flags": [
+      "read",
+      "notify"
+     ],
+     "value_hex": "06000600"
+    },
+    {
+     "uuid": "00002BCE-0000-1000-8000-00805F9B34FB",
+     "flags": [
+      "read"
+     ],
+     "value_hex": "06000600"
+    }
+   ]
+  },
+  {
+   "uuid": "0000184E-0000-1000-8000-00805F9B34FB",
+   "primary": true,
+   "characteristics": [
+    {
+     "uuid": "00002BC4-0000-1000-8000-00805F9B34FB",
+     "flags": [
+      "read",
+      "notify"
+     ],
+     "value_hex": "0100"
+    },
+    {
+     "uuid": "00002BC6-0000-1000-8000-00805F9B34FB",
+     "flags": [
+      "write",
+      "write-without-response",
+      "notify"
+     ]
+    }
+   ]
+  }
+ ],
+ "notes": "Synthetic LE-Audio unicast SINK (rogue unicast-sink honeypot, T2-3 R5/3c). PACS (0x1850) advertises LC3 sink capability; ASCS (0x184E) exposes Sink ASE(s) at Idle + the ASE Control Point (0x2BC6) \u2014 a central's Config Codec/QoS/Enable writes are captured + decoded (ascs.parse_control_point_request / AseServer). The CIS audio capture is hardware-blocked on the RTL8761 bench (codec-cap HCI absent). Lab only."
+}

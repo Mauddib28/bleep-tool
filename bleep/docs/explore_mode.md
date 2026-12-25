@@ -7,7 +7,7 @@ The Explore mode in BLEEP scans and produces JSON mappings of Bluetooth Low Ener
 ## Command Syntax
 
 ```bash
-python -m bleep.cli explore <MAC_ADDRESS> [options]
+python -m bleep explore <MAC_ADDRESS> [options]
 ```
 
 ### Required Arguments
@@ -31,20 +31,20 @@ python -m bleep.cli explore <MAC_ADDRESS> [options]
 
 ```bash
 # Scan a device and save to a JSON file
-python -m bleep.cli explore AA:BB:CC:DD:EE:FF --out device_dump.json
+python -m bleep explore AA:BB:CC:DD:EE:FF --out device_dump.json
 ```
 
 ### Advanced Usage
 
 ```bash
 # Use naggy mode with more retries for unreliable connections
-python -m bleep.cli explore AA:BB:CC:DD:EE:FF --connection-mode naggy --retries 5 --out device_dump.json
+python -m bleep explore AA:BB:CC:DD:EE:FF --connection-mode naggy --retries 5 --out device_dump.json
 
 # Increase timeout for slow-responding devices
-python -m bleep.cli explore AA:BB:CC:DD:EE:FF --timeout 20 --out device_dump.json
+python -m bleep explore AA:BB:CC:DD:EE:FF --timeout 20 --out device_dump.json
 
 # Include verbose characteristic details
-python -m bleep.cli explore AA:BB:CC:DD:EE:FF --verbose --out device_dump.json
+python -m bleep explore AA:BB:CC:DD:EE:FF --verbose --out device_dump.json
 ```
 
 ## Output Format
@@ -69,7 +69,7 @@ The explore command produces a JSON file with the following structure:
             "descriptors": [
               {
                 "uuid": "00002902-0000-1000-8000-00805f9b34fb",
-                "path": "/org/bluez/hci0/dev_AA_BB_CC_DD_EE:FF/service000a/char002b/desc002d"
+                "path": "/org/bluez/hci0/dev_AA_BB_CC_DD_EE_FF/service000a/char002b/desc002d"
               }
             ]
           }

@@ -4,7 +4,7 @@ Maps ``org.bluez.mesh.Error.*`` D-Bus error names to BLEEP exception types.
 Follows the same pattern as ``bleep.core.error_handling`` for the core BlueZ
 stack.
 
-Reference: ``workDir/bluez/doc/mesh-api.txt`` error returns.
+Reference: ``bluez/doc/mesh-api.txt`` error returns.
 """
 
 from __future__ import annotations

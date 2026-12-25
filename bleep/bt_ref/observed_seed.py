@@ -26,6 +26,8 @@ from __future__ import annotations
 
 from typing import Dict, List
 
+from bleep.bt_ref.dfu_uuids import NORDIC_LEGACY_DFU, OTA_DFU_SERVICE_UUIDS
+
 # {canonical 128-bit UPPER-dashed UUID: {"names": [...], "note": "public origin"}}
 OBSERVED_UUID_SEED: Dict[str, Dict[str, object]] = {
     "6E400001-B5A3-F393-E0A9-E50E24DCCA9E": {
@@ -43,6 +45,22 @@ OBSERVED_UUID_SEED: Dict[str, Dict[str, object]] = {
     "A82EFA21-AE5C-3DDE-9BBC-F16DA7B16C5A": {
         "names": ["Google Nearby / Fast Pair (vendor base)"],
         "note": "Google Nearby Share / Fast Pair vendor-base UUID (non-SIG).",
+    },
+    # Nordic legacy DFU — UUID + label single-sourced from bt_ref.dfu_uuids (shared
+    # with analysis/aoi_analyser's DFU-capability map) so the global labeler resolves
+    # it too without a duplicate literal. Flock-you flags this as a BLE signature: a
+    # Penguin battery pack advertises this service (and the name "DfuTarg") while updating.
+    NORDIC_LEGACY_DFU: {
+        "names": [OTA_DFU_SERVICE_UUIDS[NORDIC_LEGACY_DFU]],
+        "note": "Nordic Semiconductor legacy (pre-SDK-12) DFU service base.",
+    },
+    # Flock Safety accessory service (Penguin external battery pack). Source:
+    # colonelpanichacks/flock-you firmware-derived signatures (dump 2026-09-16).
+    # Authoritative label is in constants.UUID_NAMES; seeded here so the observed
+    # catalogue also recognises it. See bleep/analysis/flock_id_ORIGIN.md.
+    "E8CCBB38-9532-46A8-9FE5-1814DF172E6F": {
+        "names": ["Flock Safety accessory service"],
+        "note": "Flock Safety Penguin battery-pack accessory GATT (flock-you dump).",
     },
 }
 

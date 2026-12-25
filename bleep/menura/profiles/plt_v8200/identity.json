@@ -1,0 +1,6 @@
+{
+  "bt_name": "PLT V8200 Series",
+  "class_of_device": null,
+  "modalias": "bluetooth:v0055p0151d0228",
+  "note": "Plantronics/Poly (SIG vendor 0x0055), product 0x0151, device 0x0228. Class-of-Device not exposed by BlueZ Device1 at capture time (left null rather than fabricated). Role: HF accessory (not a phone/AG)."
+}

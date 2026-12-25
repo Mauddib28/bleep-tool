@@ -25,7 +25,7 @@ Usage (equivalent — both supported):
 
 Options:
   device                  MAC address of device to connect to (positional)
-  -n, --no-connect        Start debug shell without connecting to a device
+  -n, --no-connect        Open the debug shell without connecting to a device
   -m, --monitor           Enable real-time property monitoring
   -d, --detailed          Show detailed information including decoded UUIDs
 """
@@ -79,6 +79,7 @@ from bleep.modes.debug_classic_data import (
 from bleep.modes.debug_classic_profiles import cmd_cprofiles, cmd_cprofile
 from bleep.modes.debug_hid import cmd_chid
 from bleep.modes.debug_classic_rfcomm import cmd_cbind
+from bleep.modes.debug_classic_hfp import cmd_chfp
 from bleep.modes.debug_pairing import cmd_agent, cmd_pair
 from bleep.modes.debug_scan import (
     cmd_scan, cmd_scann, cmd_scanp, cmd_scanb, cmd_dscan,
@@ -94,10 +95,12 @@ from bleep.modes.debug_survey import cmd_survey, cmd_survey_status
 from bleep.modes.debug_advmon import cmd_advertise_monitor
 from bleep.modes.debug_cli_adapters import (
     cmd_uuidtr, cmd_adaptercfg, cmd_netenum, cmd_cping, cmd_db,
+    cmd_l2listen, cmd_l2open,
 )
 from bleep.modes.debug_stateful_adapters import (
     cmd_explore, cmd_signal, cmd_gattserver, cmd_advertise,
     cmd_audiointercept, cmd_devicesets, cmd_mesh, cmd_ctf, cmd_cenum,
+    cmd_myrmecocystus,
 )
 
 
@@ -105,153 +108,178 @@ from bleep.modes.debug_stateful_adapters import (
 # Help command
 # ---------------------------------------------------------------------------
 
+# Surface-specific per-verb synopsis for the debug shell (help-redesign P3).
+# GROUPING, membership and group order now come from the capability registry
+# (the single source of truth, completeness-tested) — see `_debug_help_groups`.
+# This table carries only what is genuinely shell-specific and finer-grained than
+# the registry's per-*capability* `summary`: the per-*verb* usage synopsis and a
+# per-verb description (e.g. scan vs scann vs scanp vs scanb). A verb absent here
+# falls back to its capability `summary`, so the help still renders.
+#   verb -> (usage, description)
+_DEBUG_VERB_DETAIL = {
+    # Scanning
+    "scan":    ("scan [--timeout N]",                                             "Passive BLE scan (default 10 s)"),
+    "scann":   ("scann [--timeout N]",                                            "Naggy scan (DuplicateData on)"),
+    "scanp":   ("scanp <MAC> [--timeout N]",                                      "Pokey scan (spam active 1-s scans)"),
+    "scanb":   ("scanb [--timeout N]",                                            "Brute scan (BR/EDR + LE, default 20 s)"),
+    "dscan":   ("dscan [--timeout T]",                                            "Dual scan (LE + BR/EDR, single session)"),
+    "cscan":   ("cscan",                                                          "Classic (BR/EDR) passive scan"),
+    "advertise-monitor": ("advertise-monitor caps | start [-p OFF:AD:HEX] [--rssi-high N] [--duration N]", "Kernel-offloaded advertisement pattern monitor"),
+    "cping":   ("cping <MAC> [--count N] [--timeout N] [--adapter hciX]",         "L2CAP echo (l2ping) reachability test"),
+    "survey":        ("survey start [--duration N] [--round-time N] [-o FILE] | survey stop", "Start/stop background device survey"),
+    "survey-status": ("survey-status",                                            "Show survey progress and device counts"),
+    # Connection / device info
+    "connect":    ("connect <mac>",                                              "Connect to a device"),
+    "cconnect":   ("cconnect <mac>",                                             "Connect to a Classic device & enumerate RFCOMM"),
+    "disconnect": ("disconnect",                                                 "Disconnect from current device"),
+    "info":       ("info",                                                       "Show device information"),
+    "services":   ("services",                                                   "List GATT services"),
+    "chars":      ("chars [service_uuid]",                                       "List characteristics"),
+    "char":       ("char <char_uuid>",                                           "Show detailed characteristic info"),
+    "cservices":  ("cservices",                                                  "List RFCOMM service/channel map for Classic device"),
+    "mines":      ("mines",                                                      "Show landmine and permission maps from last enumeration"),
+    "detailed":   ("detailed [on|off]",                                          "Toggle detailed view mode with UUID decoding"),
+    # BLE enumeration
+    "enum":    ("enum <MAC>",                                                     "Passive enumeration (no writes)"),
+    "enumn":   ("enumn <MAC>",                                                    "Naggy enumeration (multi-read only)"),
+    "enump":   ("enump <MAC> [--rounds N] [--verify]",                            "Pokey enumeration with 0/1 write probes"),
+    "enumb":   ("enumb <MAC> <CHAR_UUID> [--range a-b] [--patterns ...] [--payload-file FILE] [--force] [--verify]", "Brute enumeration"),
+    "explore": ("explore [MAC] [--out F] [--conn-mode passive|naggy] [--timeout N]", "Scan & dump GATT DB to JSON (mirrors CLI 'explore'; MAC defaults to current device)"),
+    # BLE read/write
+    "read":    ("read <char_uuid|handle>",                                        "Read characteristic value"),
+    "write":   ("write <char_uuid|handle> <value>",                              "Write to characteristic"),
+    "notify":  ("notify <char_uuid|handle> [on|off]",                            "Subscribe/unsubscribe to notifications"),
+    "signal":  ("signal <char_uuid|handle> [--time N]",                          "Timed notification listener on the current device (mirrors CLI 'signal')"),
+    "multiread":     ("multiread <char_uuid|handle> [rounds=N]",                 "Read a characteristic multiple times (e.g., rounds=1000)"),
+    "multiread_all": ("multiread_all [rounds=3]",                                "Read all readable characteristics multiple times"),
+    "brutewrite":    ("brutewrite <char_uuid|handle> <pattern> [--range start-end] [--verify]", "Brute force write values"),
+    # Classic profiles
+    "csdp":  ("csdp <mac> [--connectionless] [--l2ping-count N] [--l2ping-timeout N]", "SDP discovery (raw socket browse)"),
+    "cenum": ("cenum [MAC] [--version-info] [--analyze] [--sdp-source S] [--connectionless]", "Rich SDP enumeration/analysis (mirrors CLI 'classic-enum'; MAC defaults to current device)"),
+    "pbap":  ("pbap [--repos PB,ICH] [--format vcard21] [--auto-auth] [--watchdog 30] [--out /path/to/file.vcf]", "Dump phonebook via PBAP"),
+    "ckeep": ("ckeep [--first|--svc NAME|CHANNEL]|--close",                       "Open/close keep-alive RFCOMM socket"),
+    "copen": ("copen [--first|--svc NAME|CHANNEL]|--close|--status",              "Open/close RFCOMM data socket"),
+    "csend": ("csend <hex:XX|str:XX|file:PATH|data>",                            "Send data over RFCOMM"),
+    "crecv": ("crecv [--timeout N] [--size N] [--hex] [--save FILE]",            "Receive from RFCOMM"),
+    "craw":  ("craw [channel|--svc NAME|--first] [--hex]",                       "Interactive RFCOMM send/recv session"),
+    "crfcomm": ("crfcomm [--probe] [--timeout N]",                              "List RFCOMM channels, optionally probe endpoints"),
+    "chfp":  ("chfp adapter|at <AT>|slc|probe|resolve|record|save|close [--adapter hciX]", "AT/HFP recon over RFCOMM (reuses the probe engine; 'chfp' for full usage)"),
+    "copp":  ("copp send <file> | pull [dest] | exchange <local> [dest]",        "Object Push Profile"),
+    "cmapinfo": ("cmapinfo",                                                     "MAP version, features & BlueZ compat info"),
+    "cmap":  ("cmap folders|list|get|push|inbox|props|read|delete",              "Message Access Profile"),
+    "cftp":  ("cftp ls|cd|get|put|mkdir|rm|cp|mv",                               "File Transfer Profile (browse/transfer)"),
+    "cpan":  ("cpan connect|disconnect|status|server-reg|server-unreg",          "Personal Area Networking (PAN)"),
+    "cprofiles": ("cprofiles",                                                   "List Device1.UUIDs (advertised profiles)"),
+    "cprofile":  ("cprofile connect|disconnect <UUID>",                          "Connect/disconnect a specific profile"),
+    "chid":  ("chid [MAC]",                                                      "HID classification (connected device, or connectionless with MAC)"),
+    "cspp":  ("cspp register [--auth|--no-auth]|unregister|status",              "SPP serial port profile"),
+    "csync": ("csync get|put [--location int|sim1]",                             "IrMC Synchronization (phonebook)"),
+    "cbip":  ("cbip props|get|thumb <handle>",                                   "Basic Imaging Profile [experimental]"),
+    "cbind": ("cbind <ch> [--device N] | release [N] | list",                    "Persistent RFCOMM /dev/rfcommN binding"),
+    "netenum": ("netenum [--adapter hciX] [--all-devices] [--json]",             "Enumerate PAN network capability (adapters + devices)"),
+    "l2listen": ("l2listen <PSM> [--duration N]",                               "Raw L2CAP listener: accept + capture first payload"),
+    "l2open": ("l2open <MAC> <PSM> [--data hex:..|text] [--security low|medium|high]", "Raw L2CAP client connect (optionally send data)"),
+    # Pairing & security
+    "agent": ("agent status|register|unregister",                               "Pairing agent visibility/control (debug)"),
+    "pair":  ("pair <MAC> [--pin CODE] [--cap CAP] [--timeout SEC] [--no-connect] [--no-trust] [--probe]", "Pair with device (--probe: discover auth method)"),
+    # D-Bus inspection / navigation
+    "interfaces": ("interfaces",                                                 "List available D-Bus interfaces"),
+    "props":      ("props [interface]",                                          "List properties for an interface"),
+    "methods":    ("methods <interface>",                                        "List methods for an interface"),
+    "signals":    ("signals <interface>",                                        "List signals for an interface"),
+    "call":       ("call <interface> <method> [args...]",                        "Call a method"),
+    "monitor":    ("monitor [start|stop]",                                       "Monitor device PropertiesChanged (not adv; see advertise-monitor)"),
+    "introspect": ("introspect [path]",                                          "Introspect a D-Bus object"),
+    "ls":   ("ls [path]",                                                        "List objects at current or specified path"),
+    "cd":   ("cd <path>",                                                        "Change to specified D-Bus path"),
+    "pwd":  ("pwd",                                                              "Show current D-Bus path"),
+    "back": ("back",                                                             "Go back to previous path"),
+    # Analysis & database
+    "aoi":      ("aoi [--save] [MAC]",                                           "Assets-of-Interest analysis and reporting"),
+    "dbsave":   ("dbsave [on|off]",                                              "Toggle database saving (session helper)"),
+    "dbexport": ("dbexport [--save]",                                            "Export current session's device data (session helper)"),
+    "db":       ("db <list|show|timeline|export|uuids|maintain> [MAC] [options]", "Full observation-DB query/maintenance (mirrors CLI 'bleep db')"),
+    # Utilities / host config
+    "uuidtr":     ("uuidtr <uuid...> [--json] [--verbose] [--include-unknown]",   "Translate UUID(s) to human-readable names"),
+    "adaptercfg": ("adaptercfg [show | get <prop> | set <prop> <val...>] [--adapter hciX]", "View/modify local adapter configuration"),
+    # Local roles & broadcast
+    "gattserver": ("gattserver start [--uuid U ...] [--name N] [--read-value HEX] [--duration N]", "Publish a local GATT server (Ctrl-C to stop)"),
+    "myrmecocystus": ("myrmecocystus <gatt|classic|events|attackers|summary|status|profiles> [options]", "Honeypot subsystem: serve a decoy + inspect captures (mirrors CLI)"),
+    "advertise":  ("advertise caps | start [options]",                           "Broadcast custom LE advertisements (Ctrl-C to stop)"),
+    "devicesets": ("devicesets [list | connect <path> | disconnect <path> | info <path>]", "DeviceSet1 coordinated sets (e.g. TWS earbuds)"),
+    "mesh":       ("mesh [join <uuid> | provision <uuid> | reprovision <unicast> --node-path P]", "Bluetooth Mesh provisioning (experimental)"),
+    "ctf":        ("ctf [--device MAC] [--discover] [--solve] [--visualize] [--interactive]", "BLE CTF solver/analyzer (secondary interaction path)"),
+    # Media & audio
+    "mediaenum":  ("mediaenum",                                                  "List media D-Bus objects for connected device"),
+    "mediactrl":  ("mediactrl <play|pause|stop|next|prev|volume|info|press> [val]", "AVRCP media player control"),
+    "mediaprops": ("mediaprops",                                                 "Show MediaControl/Player/Transport properties"),
+    "audiorecon": ("audiorecon [--mac MAC] [--file F] [--no-play] [--no-record]", "Audio reconnaissance (backend, cards, play/rec)"),
+    "audioplay":  ("audioplay <file> [--system] [--volume N] [--direct] [--codec C]", "Play audio file to connected BT device"),
+    "audiorec":   ("audiorec <output> [--system] [--duration N] [--direct] [--hfp] [--keep-profile]", "Record audio from connected BT device"),
+    "audiocfg":   ("audiocfg [--endpoints] | <show|add|remove|tunnel|backup|restore> [...]", "Audio backend diagnostics; or ALSA/BlueALSA config (mirrors CLI 'audio-config')"),
+    "audiointercept": ("audiointercept [MAC] [--duration N] [--engine whisper|vosk] [--no-transcribe]", "Capture/transcribe audio from a BT device (mirrors CLI 'audio-intercept')"),
+    # Session
+    "help": ("help",                                                             "Show this help"),
+    "quit": ("quit",                                                             "Exit debug mode"),
+    "exit": ("exit",                                                             "Alias for quit"),
+}
+
+
+def _debug_help_groups():
+    """Ordered ``[(group_label, [(verb, usage, desc), ...]), ...]`` for the debug-shell help.
+
+    Grouping, membership and group *order* come from the capability registry
+    (:func:`bleep.cli.capability_registry.capabilities_by_group` with the ``"debug"``
+    projection) — the single source of truth, which the parity/group tests lock — so the
+    old hand-maintained ``_GROUPS`` table and its *untested* membership are gone (a verb
+    can no longer be dispatchable yet invisible in ``help``).  Per-verb usage + description
+    stay surface-specific (:data:`_DEBUG_VERB_DETAIL`); a verb with no detail entry falls
+    back to its capability ``summary`` so the help always renders.
+    """
+    from bleep.cli.capability_registry import capabilities_by_group, GROUP_LABELS
+    out = []
+    for group, caps in capabilities_by_group("debug").items():
+        rows = []
+        for cap in caps:
+            for verb in cap.debug_command:
+                usage, desc = _DEBUG_VERB_DETAIL.get(verb, (verb, cap.summary))
+                rows.append((verb, usage, desc))
+        out.append((GROUP_LABELS.get(group, group), rows))
+    return out
+
+
+def _render_debug_help(verbose: bool) -> str:
+    """Render the debug-shell help, preserving BOTH views (help-redesign P3):
+
+    * *verbose* (``detailed on``) — grouped ``usage - description`` per verb;
+    * compact (default)           — grouped command **names** only.
+    """
+    groups = _debug_help_groups()
+    out = []
+    if verbose:
+        out.append("\nAvailable commands (detailed):")
+        for label, rows in groups:
+            out.append(f"\n{label}:")
+            for _verb, usage, desc in rows:
+                out.append(f"  {usage:<60s} - {desc}")
+    else:
+        out.append("\nAvailable commands (use 'detailed on' then 'help' for full usage):")
+        for label, rows in groups:
+            out.append(f"\n{label}:")
+            out.append("  " + ", ".join(verb for verb, _u, _d in rows))
+    out.append("")
+    return "\n".join(out)
+
+
 def _cmd_help(args, state):
-    """Display available commands, grouped by purpose.
+    """Display available commands, grouped by domain (registry-derived — P3).
 
     When ``state.detailed_view`` is *True* the full usage synopsis and
     description is shown for every command.  When *False* a compact
-    listing is printed instead.
+    listing is printed instead.  Grouping comes from the capability registry
+    (:func:`_debug_help_groups`); only the toggle lives here.
     """
-    verbose = state.detailed_view
-
-    _GROUPS = [
-        ("Scanning", [
-            ("scan",     "scan [--timeout N]",                                             "Passive BLE scan (default 10 s)"),
-            ("scann",    "scann [--timeout N]",                                            "Naggy scan (DuplicateData on)"),
-            ("scanp",    "scanp <MAC> [--timeout N]",                                      "Pokey scan (spam active 1-s scans)"),
-            ("scanb",    "scanb [--timeout N]",                                            "Brute scan (BR/EDR + LE, default 20 s)"),
-            ("dscan",    "dscan [--timeout T]",                                            "Dual scan (LE + BR/EDR, single session)"),
-            ("cscan",    "cscan",                                                          "Classic (BR/EDR) passive scan"),
-            ("advertise-monitor", "advertise-monitor caps | start [-p OFF:AD:HEX] [--rssi-high N] [--duration N]", "Kernel-offloaded advertisement pattern monitor"),
-        ]),
-        ("Connection", [
-            ("connect",    "connect <mac>",                                                "Connect to a device"),
-            ("cconnect",   "cconnect <mac>",                                               "Connect to a Classic device & enumerate RFCOMM"),
-            ("disconnect", "disconnect",                                                   "Disconnect from current device"),
-        ]),
-        ("Device Information", [
-            ("info",     "info",                                                           "Show device information"),
-            ("services", "services",                                                       "List GATT services"),
-            ("chars",    "chars [service_uuid]",                                           "List characteristics"),
-            ("char",     "char <char_uuid>",                                               "Show detailed characteristic info"),
-            ("cservices","cservices",                                                       "List RFCOMM service/channel map for Classic device"),
-            ("mines",    "mines",                                                          "Show landmine and permission maps from last enumeration"),
-            ("detailed", "detailed [on|off]",                                              "Toggle detailed view mode with UUID decoding"),
-        ]),
-        ("BLE Enumeration", [
-            ("enum",     "enum <MAC>",                                                     "Passive enumeration (no writes)"),
-            ("enumn",    "enumn <MAC>",                                                    "Naggy enumeration (multi-read only)"),
-            ("enump",    "enump <MAC> [--rounds N] [--verify]",                            "Pokey enumeration with 0/1 write probes"),
-            ("enumb",    "enumb <MAC> <CHAR_UUID> [--range a-b] [--patterns ...] [--payload-file FILE] [--force] [--verify]", "Brute enumeration"),
-            ("explore",  "explore [MAC] [--out F] [--conn-mode passive|naggy] [--timeout N]", "Scan & dump GATT DB to JSON (mirrors CLI 'explore'; MAC defaults to current device)"),
-        ]),
-        ("BLE Read/Write", [
-            ("read",     "read <char_uuid|handle>",                                        "Read characteristic value"),
-            ("write",    "write <char_uuid|handle> <value>",                               "Write to characteristic"),
-            ("notify",   "notify <char_uuid|handle> [on|off]",                             "Subscribe/unsubscribe to notifications"),
-            ("signal",   "signal <char_uuid|handle> [--time N]",                           "Timed notification listener on the current device (mirrors CLI 'signal')"),
-        ]),
-        ("Advanced BLE Read/Write", [
-            ("multiread",     "multiread <char_uuid|handle> [rounds=N]",                   "Read a characteristic multiple times (e.g., rounds=1000)"),
-            ("multiread_all", "multiread_all [rounds=3]",                                  "Read all readable characteristics multiple times"),
-            ("brutewrite",    "brutewrite <char_uuid|handle> <pattern> [--range start-end] [--verify]", "Brute force write values"),
-        ]),
-        ("BR/EDR Classic Profiles", [
-            ("csdp",  "csdp <mac> [--connectionless] [--l2ping-count N] [--l2ping-timeout N]", "SDP discovery (raw socket browse)"),
-            ("cenum", "cenum [MAC] [--version-info] [--analyze] [--sdp-source S] [--connectionless]", "Rich SDP enumeration/analysis (mirrors CLI 'classic-enum'; MAC defaults to current device)"),
-            ("pbap",  "pbap [--repos PB,ICH] [--format vcard21] [--auto-auth] [--watchdog 30] [--out /path/to/file.vcf]", "Dump phonebook via PBAP"),
-            ("ckeep", "ckeep [--first|--svc NAME|CHANNEL]|--close",                       "Open/close keep-alive RFCOMM socket"),
-            ("copen", "copen [--first|--svc NAME|CHANNEL]|--close|--status",               "Open/close RFCOMM data socket"),
-            ("csend", "csend <hex:XX|str:XX|file:PATH|data>",                              "Send data over RFCOMM"),
-            ("crecv", "crecv [--timeout N] [--size N] [--hex] [--save FILE]",              "Receive from RFCOMM"),
-            ("craw",  "craw [channel|--svc NAME|--first] [--hex]",                         "Interactive RFCOMM send/recv session"),
-            ("crfcomm","crfcomm [--probe] [--timeout N]",                                    "List RFCOMM channels, optionally probe endpoints"),
-            ("copp",  "copp send <file> | pull [dest] | exchange <local> [dest]",          "Object Push Profile"),
-            ("cmapinfo","cmapinfo",                                                        "MAP version, features & BlueZ compat info"),
-            ("cmap",  "cmap folders|list|get|push|inbox|props|read|delete",                "Message Access Profile"),
-            ("cftp",  "cftp ls|cd|get|put|mkdir|rm|cp|mv",                                 "File Transfer Profile (browse/transfer)"),
-            ("cpan",      "cpan connect|disconnect|status|server-reg|server-unreg",       "Personal Area Networking (PAN)"),
-            ("cprofiles", "cprofiles",                                                     "List Device1.UUIDs (advertised profiles)"),
-            ("cprofile",  "cprofile connect|disconnect <UUID>",                            "Connect/disconnect a specific profile"),
-            ("chid",      "chid [MAC]",                                                    "HID classification (connected device, or connectionless with MAC)"),
-            ("cspp",      "cspp register [--auth|--no-auth]|unregister|status",            "SPP serial port profile"),
-            ("csync", "csync get|put [--location int|sim1]",                               "IrMC Synchronization (phonebook)"),
-            ("cbip",  "cbip props|get|thumb <handle>",                                     "Basic Imaging Profile [experimental]"),
-            ("cbind", "cbind <ch> [--device N] | release [N] | list",                       "Persistent RFCOMM /dev/rfcommN binding"),
-            ("netenum","netenum [--adapter hciX] [--all-devices] [--json]",                 "Enumerate PAN network capability (adapters + devices)"),
-            ("cping", "cping <MAC> [--count N] [--timeout N] [--adapter hciX]",             "L2CAP echo (l2ping) reachability test"),
-        ]),
-        ("Pairing & Security", [
-            ("agent", "agent status|register|unregister",                                  "Pairing agent visibility/control (debug)"),
-            ("pair",  "pair <MAC> [--pin CODE] [--cap CAP] [--timeout SEC] [--no-connect] [--no-trust] [--probe]",     "Pair with device (--probe: discover auth method)"),
-        ]),
-        ("D-Bus Inspection", [
-            ("interfaces", "interfaces",                                                   "List available D-Bus interfaces"),
-            ("props",      "props [interface]",                                            "List properties for an interface"),
-            ("methods",    "methods <interface>",                                          "List methods for an interface"),
-            ("signals",    "signals <interface>",                                          "List signals for an interface"),
-            ("call",       "call <interface> <method> [args...]",                          "Call a method"),
-            ("monitor",    "monitor [start|stop]",                                        "Monitor device PropertiesChanged (not adv; see advertise-monitor)"),
-            ("introspect", "introspect [path]",                                           "Introspect a D-Bus object"),
-        ]),
-        ("Navigation", [
-            ("ls",   "ls [path]",                                                          "List objects at current or specified path"),
-            ("cd",   "cd <path>",                                                          "Change to specified D-Bus path"),
-            ("pwd",  "pwd",                                                                "Show current D-Bus path"),
-            ("back", "back",                                                               "Go back to previous path"),
-        ]),
-        ("Analysis & Database", [
-            ("aoi",      "aoi [--save] [MAC]",                                             "Assets-of-Interest analysis and reporting"),
-            ("dbsave",   "dbsave [on|off]",                                                "Toggle database saving (session helper)"),
-            ("dbexport", "dbexport [--save]",                                              "Export current session's device data (session helper)"),
-            ("db",       "db <list|show|timeline|export|uuids|maintain> [MAC] [options]",  "Full observation-DB query/maintenance (mirrors CLI 'bleep db')"),
-        ]),
-        ("Utilities", [
-            ("uuidtr",     "uuidtr <uuid...> [--json] [--verbose] [--include-unknown]",     "Translate UUID(s) to human-readable names"),
-            ("adaptercfg", "adaptercfg [show | get <prop> | set <prop> <val...>] [--adapter hciX]", "View/modify local adapter configuration"),
-        ]),
-        ("Local Roles & Broadcast", [
-            ("gattserver", "gattserver start [--uuid U ...] [--name N] [--read-value HEX] [--duration N]", "Publish a local GATT server (Ctrl-C to stop)"),
-            ("advertise",  "advertise caps | start [options]",                              "Broadcast custom LE advertisements (Ctrl-C to stop)"),
-        ]),
-        ("Sets / Mesh / CTF", [
-            ("devicesets", "devicesets [list | connect <path> | disconnect <path> | info <path>]", "DeviceSet1 coordinated sets (e.g. TWS earbuds)"),
-            ("mesh",       "mesh [join <uuid> | provision <uuid> | reprovision <unicast> --node-path P]", "Bluetooth Mesh provisioning (experimental)"),
-            ("ctf",        "ctf [--device MAC] [--discover] [--solve] [--visualize] [--interactive]", "BLE CTF solver/analyzer (secondary interaction path)"),
-        ]),
-        ("Media & Audio", [
-            ("mediaenum",  "mediaenum",                                                    "List media D-Bus objects for connected device"),
-            ("mediactrl",  "mediactrl <play|pause|stop|next|prev|volume|info|press> [val]","AVRCP media player control"),
-            ("mediaprops", "mediaprops",                                                   "Show MediaControl/Player/Transport properties"),
-            ("audiorecon", "audiorecon [--mac MAC] [--file F] [--no-play] [--no-record]",  "Audio reconnaissance (backend, cards, play/rec)"),
-            ("audioplay",  "audioplay <file> [--system] [--volume N] [--direct] [--codec C]", "Play audio file to connected BT device"),
-            ("audiorec",   "audiorec <output> [--system] [--duration N] [--direct] [--hfp] [--keep-profile]", "Record audio from connected BT device"),
-            ("audiocfg",   "audiocfg [--endpoints] | <show|add|remove|tunnel|backup|restore> [...]", "Audio backend diagnostics; or ALSA/BlueALSA config (mirrors CLI 'audio-config')"),
-            ("audiointercept", "audiointercept [MAC] [--duration N] [--engine whisper|vosk] [--no-transcribe]", "Capture/transcribe audio from a BT device (mirrors CLI 'audio-intercept')"),
-        ]),
-        ("Survey", [
-            ("survey",        "survey start [--duration N] [--round-time N] [-o FILE] | survey stop", "Start/stop background device survey"),
-            ("survey-status", "survey-status",                                              "Show survey progress and device counts"),
-        ]),
-        ("Session", [
-            ("help", "help",                                                               "Show this help"),
-            ("quit", "quit",                                                               "Exit debug mode"),
-        ]),
-    ]
-
-    if verbose:
-        print("\nAvailable commands (detailed):")
-        for group_name, commands in _GROUPS:
-            print(f"\n{group_name}:")
-            for _cmd_name, usage, desc in commands:
-                print(f"  {usage:<60s} - {desc}")
-    else:
-        print("\nAvailable commands (use 'detailed on' then 'help' for full usage):")
-        for group_name, commands in _GROUPS:
-            names = ", ".join(c[0] for c in commands)
-            print(f"\n{group_name}:")
-            print(f"  {names}")
-    print()
+    print(_render_debug_help(state.detailed_view))
 
 
 # ---------------------------------------------------------------------------
@@ -283,6 +311,7 @@ def _build_dispatch_table(state: DebugState):
         "crecv":         _wrap(cmd_crecv),
         "craw":          _wrap(cmd_craw),
         "crfcomm":       _wrap(cmd_crfcomm),
+        "chfp":          _wrap(cmd_chfp),
         "copp":          _wrap(cmd_copp),
         "cmapinfo":      _wrap(cmd_cmapinfo),
         "cmap":          _wrap(cmd_cmap),
@@ -343,11 +372,14 @@ def _build_dispatch_table(state: DebugState):
         "adaptercfg":    _wrap(cmd_adaptercfg),
         "netenum":       _wrap(cmd_netenum),
         "cping":         _wrap(cmd_cping),
+        "l2listen":      _wrap(cmd_l2listen),
+        "l2open":        _wrap(cmd_l2open),
         "db":            _wrap(cmd_db),
         "explore":       _wrap(cmd_explore),
         "cenum":         _wrap(cmd_cenum),
         "signal":        _wrap(cmd_signal),
         "gattserver":    _wrap(cmd_gattserver),
+        "myrmecocystus": _wrap(cmd_myrmecocystus),
         "advertise":     _wrap(cmd_advertise),
         "audiointercept": _wrap(cmd_audiointercept),
         "devicesets":    _wrap(cmd_devicesets),
@@ -432,22 +464,34 @@ def debug_shell(state: DebugState) -> None:
         except Exception as exc:
             print_and_log(f"[-] Command failed: {exc}", LOG__DEBUG)
 
+    # Persist any unsaved ad-hoc chfp AT session on shell exit (quit/EOF/Ctrl-C).
+    # Best-effort + no-op when there is nothing recorded; never blocks exit.
+    try:
+        from bleep.modes.debug_classic_hfp import flush_hfp_session
+        flush_hfp_session(state, reason="shell-exit")
+    except Exception:  # noqa: BLE001
+        pass
+
 
 # ---------------------------------------------------------------------------
 # CLI entry point
 # ---------------------------------------------------------------------------
 
+def _build_arg_parser():
+    """Build the standalone ``python -m bleep.modes.debug`` parser.
+
+    Shares the option definitions with the ``bleep debug`` subcommand via the single
+    ``add_debug_shell_arguments`` builder (P4a), so the two surfaces can't drift.
+    """
+    from bleep.cli.parsers.debug import add_debug_shell_arguments
+    parser = argparse.ArgumentParser(description="BLEEP Debug Mode")
+    add_debug_shell_arguments(parser)
+    return parser
+
+
 def parse_args(args=None):
     """Parse command line arguments."""
-    parser = argparse.ArgumentParser(description="BLEEP Debug Mode")
-    parser.add_argument("device", nargs="?", help="MAC address of device to connect to")
-    parser.add_argument("-m", "--monitor", action="store_true",
-                        help="Monitor device properties in real-time")
-    parser.add_argument("-n", "--no-connect", action="store_true",
-                        help="Don't connect to device (just scan)")
-    parser.add_argument("-d", "--detailed", action="store_true",
-                        help="Show detailed information including decoded UUIDs and handle information")
-    return parser.parse_args(args)
+    return _build_arg_parser().parse_args(args)
 
 
 def main(args=None) -> int:

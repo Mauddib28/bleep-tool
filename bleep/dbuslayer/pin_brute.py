@@ -135,7 +135,7 @@ class PinBruteForcer:
         Parameters
         ----------
         mac : str
-            Target device MAC address (e.g. ``D8:3A:DD:0B:69:B9``).
+            Target device MAC address (e.g. ``AA:BB:CC:DD:EE:FF``).
         pin_iterator : Iterator[str] | None
             Yields candidate PIN strings. Falls back to ``COMMON_PINS``
             from ``bleep.bt_ref.constants`` when ``None``.
@@ -315,6 +315,19 @@ class PinBruteForcer:
                             f"[+] BruteForce: SUCCESS — {label} accepted by {mac}",
                             LOG__GENERAL,
                         )
+                        # F4: persist the brute-discovered credential so it is reused next time
+                        # (brute success is an explicit operator-initiated discovery → auto-store).
+                        try:
+                            from bleep.core.observations import (
+                                upsert_device_pin_code, increment_pin_success,
+                                PIN_TYPE_LEGACY, PIN_TYPE_SSP_PASSKEY,
+                            )
+                            _ptype = PIN_TYPE_LEGACY if mode == "pin" else PIN_TYPE_SSP_PASSKEY
+                            upsert_device_pin_code(mac, str(candidate), pin_type=_ptype,
+                                                   source="brute")
+                            increment_pin_success(mac, str(candidate))
+                        except Exception:  # noqa: BLE001 — storage must never affect the brute
+                            pass
                         self._remove_stale_bond(
                             mac, device_path, adapter, discover_duration
                         )
@@ -435,8 +448,10 @@ class PinBruteForcer:
                 dev = ifaces.get(DEVICE_INTERFACE)
                 if dev and str(dev.get("Address", "")).upper() == mac:
                     return str(path)
-        except dbus.exceptions.DBusException:
-            pass
+        except dbus.exceptions.DBusException as exc:
+            print_and_log(
+                f"[pin-brute] {mac}: device-path lookup via ObjectManager failed "
+                f"(returning None): {exc}", LOG__DEBUG)
         return None
 
     def _remove_stale_bond(

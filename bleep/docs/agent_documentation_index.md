@@ -38,6 +38,7 @@ The BLEEP framework includes a comprehensive Bluetooth agent implementation for 
 | `ProgrammaticIOHandler` | Callback-based interaction for embedding in other tools |
 | `AutoAcceptIOHandler` | Auto-accept all requests (no user interaction) |
 | `BruteForceIOHandler` | Feeds candidate PINs/passkeys from a `PinBruteForcer` for brute-force pairing |
+| `DatabaseIOHandler` | DB-backed credentials — a thin front-end over a fallback handler that reuses PINs/passkeys the observation DB already knows |
 
 ### Brute-force PIN handling (`bleep/dbuslayer/pin_brute.py`)
 
@@ -73,4 +74,4 @@ The BLEEP framework includes a comprehensive Bluetooth agent implementation for 
 
 ---
 
-*Last updated: 2026-09-13 (added `BruteForceIOHandler`, the `pin_brute.py` brute-force API — `PinBruteForcer` / `BruteForceResult` / `pin_range()` / `passkey_range()` / `pins_from_file()` — `TrustManager`, and the `system_dbus__bluez_*` compatibility aliases)*
+*Last updated: 2026-10-26 (added `DatabaseIOHandler` — DB-backed PIN/passkey reuse layered over a fallback handler). Previously 2026-09-13: added `BruteForceIOHandler`, the `pin_brute.py` brute-force API — `PinBruteForcer` / `BruteForceResult` / `pin_range()` / `passkey_range()` / `pins_from_file()` — `TrustManager`, and the `system_dbus__bluez_*` compatibility aliases.*

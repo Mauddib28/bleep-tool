@@ -4,7 +4,7 @@ The provision agent handles OOB (Out-of-Band) authentication during the
 mesh provisioning process.  The daemon calls methods to request or display
 keys and numeric/string values.
 
-Reference: ``workDir/bluez/doc/mesh-api.txt`` lines 1240–1375.
+Reference: ``bluez/doc/mesh-api.txt`` lines 1240–1375.
 """
 
 from __future__ import annotations

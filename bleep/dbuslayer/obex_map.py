@@ -42,6 +42,7 @@ from bleep.dbuslayer._obex_common import (
     poll_obex_transfer as _poll_transfer_common,
     unwrap_dbus as _unwrap,
     obex_session_error as _obex_session_error,
+    build_session_args as _build_session_args,
 )
 from bleep.core.errors import (
     BLEEPError,
@@ -88,9 +89,13 @@ class MapSession:
                 RESULT_ERR_WRONG_STATE,
             ) from exc
 
-        session_args = dbus.Dictionary({"Target": "map"}, signature="sv")
-        if instance is not None:
-            session_args["Channel"] = dbus.Byte(instance)
+        # Modular interaction-path gate: confirm obexd/session-bus reachability
+        # before creating the MAP session (non-breaking — only hard-fails when
+        # obexd cannot be reached, which would fail CreateSession anyway).
+        from bleep.core.interaction import require_path
+        require_path("obex-map")
+
+        session_args = _build_session_args("map", channel=instance)
 
         label = f"[MAP] Creating session → {self.mac}"
         if instance is not None:
@@ -133,6 +138,54 @@ class MapSession:
             dbus.Dictionary({}, signature="sv"), timeout=self._timeout,
         )
         return [dict(item) for item in raw]
+
+    def goto_root(self, max_climb: int = 32) -> None:
+        """Reset the session's current folder to the MAP root.
+
+        Tries an absolute ``SetFolder('/')`` first (obexd/BlueZ accept it); falls
+        back to climbing with ``SetFolder('..')`` for stacks that reject the
+        absolute form. Bounded by *max_climb* to avoid a runaway loop.
+        """
+        try:
+            self._map.SetFolder("/")
+            return
+        except dbus.exceptions.DBusException as exc:
+            print_and_log(
+                f"[MAP] SetFolder('/') rejected ({exc}); climbing with '..'",
+                LOG__DEBUG,
+            )
+        for _ in range(max_climb):
+            try:
+                self._map.SetFolder("..")
+            except dbus.exceptions.DBusException:
+                break
+
+    def navigate_to(self, abs_path: str) -> None:
+        """Navigate to *abs_path* (e.g. ``telecom/msg/inbox``) portably.
+
+        Resets to root, then descends **one segment per ``SetFolder``** so the
+        result is identical whether or not a stack accepts multi-segment paths
+        in a single ``SetFolder`` (the OBEX-MAP spec does not guarantee it). On a
+        failed segment, raises :class:`BLEEPError` naming the segment and the
+        folders that *were* available at that level — actionable, not opaque.
+
+        An empty *abs_path* leaves the session at root.
+        """
+        self.goto_root()
+        segments = [s for s in (abs_path or "").strip("/").split("/") if s]
+        for depth, seg in enumerate(segments):
+            try:
+                self._map.SetFolder(seg)
+            except dbus.exceptions.DBusException as exc:
+                try:
+                    available = [e.get("Name", "") for e in self.list_folders()]
+                except dbus.exceptions.DBusException:
+                    available = []
+                so_far = "/".join(segments[:depth]) or "(root)"
+                raise BLEEPError(
+                    f"MAP navigation failed at '{seg}' (under {so_far}); "
+                    f"available here: {', '.join(p for p in available if p) or '(none)'}"
+                ) from exc
 
     def walk_folder_tree(self, max_depth: int = 10) -> List[Dict[str, Any]]:
         """Recursively enumerate the MAP folder hierarchy from the current position.
@@ -229,7 +282,10 @@ class MapSession:
         does this before every ``Get``, ``GetAll``, or ``SetProperty`` call.
         """
         if folder:
-            self.set_folder(folder)
+            # Portable navigation (M1): reset to root + descend one segment at a
+            # time, consistent with list_messages — works on stacks that reject a
+            # multi-segment SetFolder.
+            self.navigate_to(folder)
         self._map.ListMessages(
             "", dbus.Dictionary({}, signature="sv"),
             timeout=self._timeout * 4,
@@ -339,8 +395,10 @@ class MapSession:
                 props = {str(k): _unwrap(v) for k, v in changed.items()}
                 try:
                     self._mns_callback(str(path), props)
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001 — a bad notification must not kill the watch
+                    # P14: keep the watch alive (swallow) but log the fault so it
+                    # is diagnosable later rather than silently dropped.
+                    print_and_log(f"[MAP] MNS callback error: {exc}", LOG__DEBUG)
 
         self._mns_signal_match = self._bus.add_signal_receiver(
             _on_props_changed,

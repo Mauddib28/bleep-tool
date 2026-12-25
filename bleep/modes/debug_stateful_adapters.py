@@ -118,11 +118,13 @@ def cmd_cenum(args: List[str], state: DebugState) -> None:
 # ---------------------------------------------------------------------------
 
 def cmd_gattserver(args: List[str], state: DebugState) -> None:
-    """``gattserver start [--uuid U ...] [--name N] [--read-value HEX] [--duration N]``."""
+    """``gattserver start [--uuid U ...] [--name N] [--read-value HEX] [--duration N]
+    [--personality C] [--spoof-address MAC] [--mimic-bdaddr]``."""
     if not args:
         print_and_log(
             "Usage: gattserver start [--uuid U ...] [--name N] [--read-value HEX] "
-            "[--duration N] [--adapter hciX]",
+            "[--duration N] [--personality C] [--spoof-address MAC] [--mimic-bdaddr] "
+            "[--adapter hciX]",
             LOG__GENERAL,
         )
         return
@@ -133,6 +135,33 @@ def cmd_gattserver(args: List[str], state: DebugState) -> None:
 
     with foreground_loop_handoff(state):
         _gs_run(ns)
+
+
+def cmd_myrmecocystus(args: List[str], state: DebugState) -> None:
+    """``myrmecocystus <gatt|classic|events|attackers|summary|status|profiles> [...]``.
+
+    Debug twin of the CLI ``bleep myrmecocystus`` honeypot subsystem (mirrors the whole
+    subcommand, like ``db``). Serving sub-actions (``gatt``/``classic``) run inside
+    ``foreground_loop_handoff`` (the delegate engines run their own GLib loop); the read-only
+    sub-actions (``events``/``attackers``/``summary``/``status``/``profiles``) run directly.
+    """
+    if not args:
+        print_and_log(
+            "Usage: myrmecocystus <gatt|classic|auracast|orchestrate|events|attackers|summary|"
+            "status|profiles> [options]", LOG__GENERAL)
+        return
+    ns = parse_as_cli("myrmecocystus", args)
+    if ns is None:
+        return
+    from bleep.modes.myrmecocystus import run as _myr_run
+
+    # No OutputContext → the mode builds the default terminal one from ns (JSON path is only
+    # taken for is_json/is_quiet), matching the cmd_db twin — no shim needed.
+    if getattr(ns, "myr_action", None) in ("gatt", "classic", "auracast"):
+        with foreground_loop_handoff(state):   # serving: delegate runs its own GLib/block loop
+            _myr_run(ns)
+    else:
+        _myr_run(ns)
 
 
 def cmd_advertise(args: List[str], state: DebugState) -> None:

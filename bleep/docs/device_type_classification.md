@@ -32,7 +32,7 @@ BLEEP uses an evidence-based classification system to determine whether a Blueto
 3. **Database Integration**:
    - `device_type_evidence` table for audit/debugging (NOT used for classification)
    - Signature caching for performance optimization
-   - Current schema: **v20** (see [observation_db_schema.md](observation_db_schema.md) for migration history)
+   - Current schema: **v30** (see [observation_db_schema.md](observation_db_schema.md) for migration history)
 
 ## Device Types
 
@@ -166,6 +166,16 @@ BLEEP uses an evidence-based classification system to determine whether a Blueto
       `SERVICE_DATA_PROTOCOL_LABELS` map in `bt_ref/constants.py`).
     - `FE05` in advertised UUIDs (CORE Transport Technologies NZ; LE-only indicator).
     - Vendor UART UUIDs (`FFE0`/`FFE1`/`FFF0`/`FFF1`/Nordic UART).
+    - **Community vendor services (Item E)** — curated non-SIG, **LE-only** vendor GATT
+      services (Nordic UART/DFU, Apple ANCS/AMS) in the `_COMMUNITY_LE_SERVICE_UUIDS`
+      set, which is **derived from the single catalogue** `bt_ref.community_uuids`
+      (`load_community_uuids()`), so this feed and the UUID-name resolver cannot drift.
+      An advertised/resolved match emits STRONG `LE_ADVERTISING_DATA` tagged
+      `source="community_le_service"`, `evidence_source="community_catalogue"` — curated +
+      authoritative, so STRONG and **not** promotion-gated (unlike the observed feed below).
+      Lets a Nordic dev-kit or an iOS peripheral exposing ANCS/AMS classify as `le` from the
+      advertisement alone. UUIDs already matched by the vendor-UART set (e.g. Nordic UART)
+      are skipped here to avoid a duplicate evidence item.
     - **`ManufacturerData`/`ServiceData` BLE protocols (G-7.4)** — the collector
       feeds **both** `ManufacturerData` and `ServiceData` through the shared
       `dissect_advertisement()` and emits evidence when a **BLE-only** protocol is
@@ -208,7 +218,7 @@ BLEEP uses an evidence-based classification system to determine whether a Blueto
 > `evidence_source` and `cached` flags on a **Device Type** line so an
 > advertised or cached guess is never mistaken for a measured capability.
 
-#### HID Evidence (added in package v2.8.0; current package 3.1.0)
+#### HID Evidence (added in package v2.8.0; current package 3.2.1)
 
 - **`HID_CLASSIFICATION`** (STRONG):
   - Source: Combined analysis of Appearance, Class of Device, HID Service UUID (0x1124), and `Input1.ReconnectMode` D-Bus property
@@ -435,7 +445,7 @@ class CustomCollector(EvidenceCollector):
 
 # Register collector
 classifier = DeviceTypeClassifier()
-classifier.add_collector(CustomCollector())
+classifier.register_collector(CustomCollector())
 ```
 
 ## Evidence Table Schema
@@ -691,5 +701,5 @@ dispatch and the debug `chid` command both delegate to it.
 
 - **Database Schema**: [observation_db_schema.md](observation_db_schema.md) (device_type_evidence table, schema v6)
 - **Source Code**: `bleep/analysis/device_type_classifier.py`, `bleep/ble_ops/hid.py`
-- **Changelog**: [changelog.md](changelog.md) (device-type classification landed in package v2.4.4; current package 3.0.0)
+- **Changelog**: [changelog.md](changelog.md) (device-type classification landed in package v2.4.4; current package 3.2.1)
 

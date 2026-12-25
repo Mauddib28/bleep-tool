@@ -1,0 +1,35 @@
+{
+  "name": "oneplus-15r",
+  "source": "live media-enum --verbose + media-ctrl info 2026-10-08 (OnePlus 15R, CPH2771, 78:ED:BC:23:67:96) while actively A2DP-streaming to this host (BlueALSA sink); see bleep/docs/menura/profiles/oneplus_15r.enumeration_2026-10-08.md section 7",
+  "role": "a2dp_source",
+  "advertised_profiles": ["A2DP Source", "AVRCP Target", "AVRCP Controller", "HSP Audio Gateway", "HFP Audio Gateway"],
+  "a2dp": {
+    "role": "source",
+    "endpoints": [
+      {"sep": "sep1", "codec": "SBC", "codec_id": 0, "vendor_id": null, "vendor": null, "capabilities": [47, 255, 2, 53], "captured": true},
+      {"sep": "sep3", "codec": "aptX", "codec_id": "0x0001", "vendor_id": "0x0000004F", "vendor": "APT Ltd / Qualcomm", "capabilities": [79, 0, 0, 0, 1, 0, 50], "captured": true},
+      {"sep": "sep4", "codec": "aptX HD", "codec_id": "0x0024", "vendor_id": "0x000000D7", "vendor": "Qualcomm Technologies Intl", "capabilities": [215, 0, 0, 0, 36, 0, 50, 0, 0, 0, 0], "captured": true},
+      {"sep": "sep5", "codec": "LDAC", "codec_id": "0x00AA", "vendor_id": "0x0000012D", "vendor": "Sony", "capabilities": [45, 1, 0, 0, 170, 0, 60, 3], "captured": true},
+      {"sep": "sep8", "codec": "LHDC", "codec_id": "0x4C35", "vendor_id": "0x0000053A", "vendor": "Savitech", "capabilities": [58, 5, 0, 0, 53, 76, 21, 70, 17, 64, 0], "captured": true}
+    ],
+    "negotiated_transport": {
+      "codec": "SBC",
+      "configuration": [33, 21, 2, 53],
+      "state": "active",
+      "direction": "phone(source) -> host(sink)",
+      "note": "SBC was negotiated because the host sink (BlueALSA) advertised only SBC; the phone supports the higher codecs listed above"
+    }
+  },
+  "avrcp": {
+    "target": true,
+    "controller": true,
+    "player": {
+      "present": true,
+      "name": "Bluetooth Player",
+      "type": "Audio",
+      "fields_observed": ["Status", "Position", "Equalizer", "Repeat", "Shuffle", "Scan", "TrackMetadata"],
+      "note": "TrackMetadata values are user content (PII) and are intentionally NOT captured; field presence only"
+    }
+  },
+  "notes": "Capture-driven. Endpoints/codecs captured while A2DP was active. The register-time consumer (honeypot media-endpoint presentation) is future functional work; see enumeration doc section 7 for the audio-acquisition capability review and environment gaps."
+}

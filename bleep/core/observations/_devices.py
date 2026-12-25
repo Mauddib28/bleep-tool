@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import json as _json
 import traceback
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from bleep.core.log import print_and_log, LOG__DEBUG
 from bleep.core.time_utils import utc_now_iso
@@ -18,9 +18,29 @@ from ._connection import (
 )
 
 
-def upsert_device(mac: str, **cols):
+# O-UPSERT-1 Fix C1: stable identity columns whose change is intelligence worth journaling into the
+# append-only signal_events log (so an overwrite of previously-observed identity data is never silent).
+# Restricted to PLAIN-OVERWRITE columns — the specially-merged ones (name=CASE, rssi_min/max=MIN/MAX,
+# seen_by=union, first_seen=preserved) have an *effective* stored value != the raw incoming value, so a
+# raw incoming-vs-old diff would misreport them; they are deliberately excluded. Volatile plain-overwrite
+# columns (last_seen, rssi_last, paired/trusted/bonded, sighting_count, device_type, …) are also excluded
+# as a change there is expected, not lost intelligence. Future work: C2 (dedicated device_field_history
+# table) / C3 (log sink) — see bleep/docs/todo_tracker.md.
+_TRACKED_IDENTITY_COLS = (
+    "device_class", "bt_spec_version", "bt_manufacturer", "appearance",
+    "manufacturer_id", "modalias", "firmware_revision", "software_revision",
+    "model_number", "dis_manufacturer_name", "pnp_vendor_id", "pnp_product_id",
+    "pnp_product_version", "uuids",
+)
+
+
+def upsert_device(mac: str, *, source=None, **cols):
     """
     Update or insert a device record in the database with enhanced device type classification.
+
+    *source* (keyword-only, optional) tags any identity-field change journaled this call into
+    ``device_field_history`` (C2) — e.g. ``'scan'`` / ``'gatt-enum'`` / ``'classic-enum'``; ``None``
+    stores a NULL source. It is NOT a device column and never reaches the ``devices`` row.
     
     Args:
         mac: Device MAC address
@@ -34,7 +54,11 @@ def upsert_device(mac: str, **cols):
     """
     mac = _normalize_mac(mac)
     if mac is None:
-        print_and_log(f"upsert_device: rejected invalid MAC", LOG__DEBUG)
+        print_and_log("upsert_device: rejected invalid MAC", LOG__DEBUG)
+        return
+    # A-11: an ignored MAC is dropped before it can reach the DB (any surface).
+    from bleep.core import filters as _filters
+    if _filters.is_ignored(mac):
         return
     now = utc_now_iso()
     
@@ -43,11 +67,16 @@ def upsert_device(mac: str, **cols):
     
     # Check if device already exists and get current device info
     with _DB_LOCK, _db_cursor() as cur:
+        # Select device_type/device_class/addr_type/seen_by for the classification + seen_by merge,
+        # plus the _TRACKED_IDENTITY_COLS so Fix C1 can diff old-vs-new for the change journal.
         device_row = cur.execute(
             """SELECT device_type, device_class, addr_type, seen_by,
+                  bt_spec_version, bt_manufacturer, appearance, manufacturer_id, modalias,
+                  firmware_revision, software_revision, model_number, dis_manufacturer_name,
+                  pnp_vendor_id, pnp_product_id, pnp_product_version, uuids,
                   (SELECT COUNT(*) FROM services WHERE mac=?) as gatt_services,
-                  (SELECT COUNT(*) FROM classic_services WHERE mac=?) as classic_services 
-               FROM devices WHERE mac=?""", 
+                  (SELECT COUNT(*) FROM classic_services WHERE mac=?) as classic_services
+               FROM devices WHERE mac=?""",
             (mac, mac, mac)
         ).fetchone()
         
@@ -100,7 +129,39 @@ def upsert_device(mac: str, **cols):
                 cols["device_type"] = "unknown"
         
         if "uuids" in cols and isinstance(cols["uuids"], list):
-            cols["uuids"] = [u.strip().upper() if isinstance(u, str) else u for u in cols["uuids"]]
+            # A.3: MONOTONIC UNION of the advertised-UUID set (NOT overwrite). The devices.uuids
+            # column feeds the W-ID6 rotation-invariant fingerprint (`adv_uuid_hash`), which must stay
+            # stable across NRPA rotation; a partial/empty scan overwriting it would churn the hash and
+            # break re-identification. Union(stored, incoming) never shrinks (Option 4) and is a no-op
+            # for an empty incoming (Option 3) — the set only grows toward the most-complete observed
+            # set. Canonicalise both sides to ONE form (via the observed-catalogue canonicaliser) so
+            # 16-/128-bit forms of the same UUID dedup instead of bloating the set. C1 then journals the
+            # growth as a `device_field_change`. Clear the accumulation with `db fingerprint <mac>
+            # --reset-uuids` (R1) when a device genuinely changed; `db show` labels the set CUMULATIVE
+            # advertised (R2). seen_by/service_data etc. are unchanged.
+            from bleep.core.observations._uuids import _canonical_uuid as _canon
+            _merged = {_canon(u) for u in cols["uuids"] if isinstance(u, str) and _canon(u)}
+            if device_exists and ("uuids" in device_row.keys()) and device_row["uuids"]:
+                try:
+                    _merged |= {_canon(u) for u in _json.loads(device_row["uuids"])
+                                if isinstance(u, str) and _canon(u)}
+                except (TypeError, ValueError):
+                    pass
+            cols["uuids"] = sorted(_merged)
+
+        # Address sub-type (schema v24): classify public / static-random / rpa /
+        # nrpa from the address bits, so retention can treat ephemeral rotating
+        # addresses differently from stable ones. Recomputed when addr_type is
+        # (re)set, or on first insert.
+        if "addr_subtype" not in cols:
+            _at = cols.get("addr_type",
+                           device_row["addr_type"] if device_exists else None)
+            if _at is not None or not device_exists:
+                try:
+                    from bleep.analysis.identity import classify_ble_address
+                    cols["addr_subtype"] = classify_ble_address(mac, _at)
+                except Exception:  # noqa: BLE001 - never block a write on classification
+                    pass
 
         # Union-merge seen_by so a second antenna adds to the set rather than
         # replacing the first (schema v19). Last-writer-wins would drop
@@ -149,8 +210,18 @@ def upsert_device(mac: str, **cols):
             "dis_manufacturer_name", "pnp_vendor_source", "pnp_vendor_id",
             "pnp_product_id", "pnp_product_version",
             "seen_by", "enumerated_by", "enumerated_at",
+            "addr_subtype", "identity_key", "discoverable_mode",
+            "adv_uuid_hash", "gatt_uuid_hash", "product_hint",
+            "preferred_bearer",
         })
         cols = {k: v for k, v in cols.items() if k in _DEVICE_COLS}
+        # O-UPSERT-1 Fix A: drop None-valued columns so an *incomplete* observation never overwrites
+        # existing data with NULL (gap-fill semantics). The devices table is preserve/union/gap-fill by
+        # design (name=CASE, rssi=MIN/MAX, seen_by=union, first_seen preserved) and no caller passes a
+        # literal col=None intending to clear a column, so dropping None is safe and systemic — it fixes
+        # every present and future caller, not just the one (classic_enum version block) proven reachable.
+        # last_seen is always set (non-None) above, so cols is never emptied.
+        cols = {k: v for k, v in cols.items() if v is not None}
 
         # Prepare SQL statement
         cols_keys = ",".join(cols.keys())
@@ -196,6 +267,136 @@ def upsert_device(mac: str, **cols):
             (mac, *cols.values()),
         )
 
+        # C1+C2: journal a change to a stable identity column into the append-only device_field_history
+        # table (structured old/new + source provenance; queryable via get_device_field_history). Only on
+        # an EXISTING row (an insert has no prior value to lose), only for _TRACKED_IDENTITY_COLS actually
+        # written this call, and only when the stored value was non-NULL and genuinely differs (uuids
+        # compared as a set to ignore ordering + the A.3 monotonic-union growth). Written on the same
+        # cursor as the upsert (atomic; _DB_LOCK is re-entrant). Best-effort: a journal failure must never
+        # fail the write.
+        if device_exists:
+            try:
+                for _col in _TRACKED_IDENTITY_COLS:
+                    if _col not in cols:
+                        continue
+                    _old = device_row[_col] if _col in device_row.keys() else None
+                    if _old is None:
+                        continue
+                    _new = cols[_col]
+                    if _col == "uuids":
+                        try:
+                            _changed = (sorted(set(_json.loads(_old or "[]")))
+                                        != sorted(set(_json.loads(_new or "[]"))))
+                        except Exception:  # noqa: BLE001 — fall back to a literal compare
+                            _changed = _old != _new
+                    else:
+                        _changed = _old != _new
+                    if _changed:
+                        cur.execute(
+                            "INSERT INTO device_field_history(mac, field, old_value, new_value, source) "
+                            "VALUES (?, ?, ?, ?, ?)",
+                            (mac, _col, str(_old), str(_new), source),
+                        )
+            except Exception as _jx:  # noqa: BLE001 — change journaling must never fail a write
+                print_and_log(
+                    f"[observations] device_field_history journal failed for {mac}: {_jx}", LOG__DEBUG)
+
+
+def reset_device_uuids(mac: str) -> Dict[str, Any]:
+    """A.3 R1: clear the ACCUMULATED advertised-UUID set for *mac* (and its stale `adv_uuid_hash`).
+
+    ``devices.uuids`` is a MONOTONIC UNION (it only grows), so a device that *genuinely* changed its
+    advertised services keeps stale "ghost" UUIDs forever. This operator-driven reset clears the set so
+    the next scan re-establishes a fresh baseline — use it only when you know a device truly changed.
+    Returns ``{"mac", "reset": bool, "previous_count": int}``. Never raises for a normal miss.
+    """
+    mac = _normalize_mac(mac)
+    if mac is None:
+        return {"mac": None, "reset": False, "previous_count": 0}
+    with _DB_LOCK, _db_cursor() as cur:
+        row = cur.execute("SELECT uuids FROM devices WHERE mac=?", (mac,)).fetchone()
+        if row is None:
+            return {"mac": mac, "reset": False, "previous_count": 0}
+        prev = 0
+        if row["uuids"]:
+            try:
+                prev = len(_json.loads(row["uuids"]))
+            except (TypeError, ValueError):
+                prev = 0
+        # NULL the cumulative set + the derived fingerprint hash (recomputed on the next
+        # `db fingerprint`/scan); record the reset in device_field_history (C2) with source='reset'.
+        cur.execute("UPDATE devices SET uuids=NULL, adv_uuid_hash=NULL WHERE mac=?", (mac,))
+        if prev:
+            cur.execute(
+                "INSERT INTO device_field_history(mac, field, old_value, new_value, source) "
+                "VALUES (?, 'uuids', ?, NULL, 'reset')",
+                (mac, f"<{prev} cumulative UUID(s)>"),
+            )
+    print_and_log(f"[observations] reset cumulative advertised UUIDs for {mac} ({prev} cleared)",
+                  LOG__DEBUG)
+    return {"mac": mac, "reset": True, "previous_count": prev}
+
+
+def get_device_field_history(mac: str, field: Optional[str] = None,
+                             limit: int = 100) -> List[Dict[str, Any]]:
+    """C2: return a device's identity-field change history, newest-first.
+
+    Each row: ``{"field", "old_value", "new_value", "ts", "source"}``. Optionally restrict to one
+    *field* (a ``devices`` column name, e.g. ``"device_class"`` / ``"uuids"``). Returns ``[]`` for an
+    unknown MAC or an empty history; never raises (tolerates a pre-v35 DB missing the table).
+    """
+    mac = _normalize_mac(mac)
+    if mac is None:
+        return []
+    sql = ("SELECT field, old_value, new_value, ts, source FROM device_field_history "
+           "WHERE mac=?")
+    params: List[Any] = [mac]
+    if field:
+        sql += " AND field=?"
+        params.append(field)
+    sql += " ORDER BY id DESC LIMIT ?"
+    params.append(int(limit) if limit else 100)
+    try:
+        with _DB_LOCK, _db_cursor() as cur:
+            return [dict(r) for r in cur.execute(sql, tuple(params)).fetchall()]
+    except Exception as exc:  # noqa: BLE001 — tolerate a very old DB without the table
+        print_and_log(f"[observations] get_device_field_history({mac}) failed ({exc})", LOG__DEBUG)
+        return []
+
+
+def promote_inferred_bt_version(mac: str, version: str) -> bool:
+    """Persist an *inferred* minimum BT spec version (RV-FUTURE-2), gap-fill only.
+
+    The value originates from the LE Supported Features AD structure (type 0x27)
+    observed **passively** during a scan — a *lower bound*, not an authoritative
+    Read-Remote-Version result. To keep provenance clean it is written only when
+    the device has no ``bt_spec_version`` yet, and it never sets
+    ``version_queried_at`` (the authoritative path always does), so an exact
+    LMP-queried value is never overwritten and the two tiers stay distinguishable.
+    The stored string is explicitly marked (``>= … (inferred from LE features)``).
+
+    Returns ``True`` when an existing row was updated, ``False`` otherwise. Never
+    raises — advertisement enrichment must never break a scan.
+    """
+    mac = _normalize_mac(mac)
+    if mac is None or not version:
+        return False
+    from bleep.core import filters as _filters
+    if _filters.is_ignored(mac):
+        return False
+    label = f"\u2265 {version} (inferred from LE features)"
+    try:
+        with _DB_LOCK, _db_cursor() as cur:
+            cur.execute(
+                "UPDATE devices SET bt_spec_version=? "
+                "WHERE mac=? AND (bt_spec_version IS NULL OR bt_spec_version='')",
+                (label, mac),
+            )
+            return cur.rowcount > 0
+    except Exception as exc:  # noqa: BLE001 - enrichment must never break scanning
+        print_and_log(f"promote_inferred_bt_version: {exc}", LOG__DEBUG)
+        return False
+
 
 def get_enumeration_stamp(mac: str) -> tuple:
     """Return ``(enumerated_by, enumerated_at)`` for *mac*, or ``(None, None)``."""
@@ -214,6 +415,74 @@ def get_enumeration_stamp(mac: str) -> tuple:
     except Exception as exc:
         print_and_log(f"get_enumeration_stamp: {exc}", LOG__DEBUG)
         return None, None
+
+
+_BEARER_PREF_VALUES = ("le", "bredr")
+
+
+def set_device_bearer_pref(mac: str, bearer):
+    """W-BR4: persist an opt-in BLEEP-side per-device bearer preference.
+
+    ``bearer`` is ``"le"`` / ``"bredr"`` to set, or ``None``/``"auto"``/``"clear"`` to clear
+    (store NULL). Returns True on a stored change, False on bad input / failure. The preference
+    is honoured only on an *auto* ``gatt-enum``/``connect`` (see :func:`get_device_bearer_pref`);
+    it never changes default behaviour while unset, and an explicit ``--transport``/``--bearer``
+    always overrides it.
+    """
+    mac = _normalize_mac(mac)
+    if mac is None:
+        return False
+    if bearer in (None, "auto", "clear", ""):
+        value = None
+    elif bearer in _BEARER_PREF_VALUES:
+        value = bearer
+    else:
+        print_and_log(f"[bearer] set_device_bearer_pref: invalid bearer {bearer!r} "
+                      "(use le|bredr|auto|clear)", LOG__DEBUG)
+        return False
+    try:
+        with _DB_LOCK, _db_cursor() as cur:
+            _ensure_device_exists(cur, mac)
+            cur.execute("UPDATE devices SET preferred_bearer=? WHERE mac=?", (value, mac))
+        return True
+    except Exception as exc:  # noqa: BLE001
+        print_and_log(f"[bearer] set_device_bearer_pref failed for {mac}: {exc}", LOG__DEBUG)
+        return False
+
+
+def get_device_bearer_pref(mac: str):
+    """W-BR4: the effective BLEEP-side bearer preference for *mac* (``"le"``/``"bredr"``), or
+    ``None`` when none is set. **Identity-aware:** if the *mac* row has no preference of its own
+    but shares an ``identity_key`` (RPA/NRPA rotation collapse, schema v24), the most-recent
+    identity member's preference is returned — so a preference set once follows a rotating
+    handset across its address changes. Never raises (best-effort; returns ``None`` on error).
+    """
+    mac = _normalize_mac(mac)
+    if mac is None:
+        return None
+    try:
+        with _db_cursor() as cur:
+            row = cur.execute(
+                "SELECT preferred_bearer, identity_key FROM devices WHERE mac=?",
+                (mac,)).fetchone()
+            if row is None:
+                return None
+            pref = row["preferred_bearer"]
+            if pref in _BEARER_PREF_VALUES:
+                return pref
+            # Identity fallback: any sibling sighting of the same physical device.
+            ident = row["identity_key"]
+            if ident:
+                sib = cur.execute(
+                    "SELECT preferred_bearer FROM devices WHERE identity_key=? "
+                    "AND preferred_bearer IS NOT NULL ORDER BY last_seen DESC LIMIT 1",
+                    (ident,)).fetchone()
+                if sib and sib["preferred_bearer"] in _BEARER_PREF_VALUES:
+                    return sib["preferred_bearer"]
+        return None
+    except Exception as exc:  # noqa: BLE001
+        print_and_log(f"[bearer] get_device_bearer_pref failed for {mac}: {exc}", LOG__DEBUG)
+        return None
 
 
 _SEEN_BASIS_COLUMN = {"first": "first_seen", "last": "last_seen"}
@@ -341,10 +610,33 @@ def get_devices(status: str = None, limit: int = 100, offset: int = 0,
                     
             return result
     except Exception as e:
-        print(f"Error in get_devices: {e}")
+        # F3: record the failure to debug.log instead of bare stdout. Previously this
+        # swallowed a query error to stdout (corrupting --json) and returned an empty
+        # list, so a *failed read* was indistinguishable downstream from "no devices" —
+        # an anomaly that looked like data. The DEBUG channel is file-only, so the console
+        # /--json contract is unchanged while the error (and its stack) is now recoverable.
         import traceback
-        print(traceback.format_exc())
+        print_and_log(
+            f"[_devices] get_devices query failed: {type(e).__name__}: {e}\n"
+            f"{traceback.format_exc()}", LOG__DEBUG)
         return []  # Return empty list instead of None to prevent TypeErrors
+
+
+def count_devices() -> int:
+    """Return the total number of device rows, or ``0`` on error.
+
+    A single ``SELECT COUNT(*)`` — cheap enough to poll each tracking cycle
+    (A-8) without loading rows via :func:`get_devices`.  Never raises so a
+    long-running daemon cannot be killed by a transient DB hiccup.
+    """
+    try:
+        with _DB_LOCK, _db_cursor() as cur:
+            cur.execute("SELECT COUNT(*) FROM devices")
+            row = cur.fetchone()
+            return int(row[0]) if row else 0
+    except Exception as exc:  # noqa: BLE001 - count is best-effort telemetry
+        print_and_log(f"count_devices error: {exc}", LOG__DEBUG)
+        return 0
 
 
 def get_device_detail(mac: str) -> Dict[str, Any]:

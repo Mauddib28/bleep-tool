@@ -1,9 +1,16 @@
 # BLE Scan Variants in **BLEEP**
 
+> **Address privacy note:** many BLE devices advertise under rotating Resolvable
+> (RPA) or Non-resolvable (NRPA) private addresses, so a single physical device shows
+> up as many `devices` rows across scans. See the
+> [Bluetooth addressing reference](bluetooth_addressing.md) for the address sub-types
+> and how BLEEP classifies (`addr_subtype`), collapses (`identity_key`), and retains
+> them.
+
 BLEEP offers four discovery-scan presets that balance radio footprint versus information gain. All are implemented in `bleep.ble_ops.le.scan` and available through:
 
 ```bash
-python -m bleep.cli scan --variant <passive|naggy|pokey|brute> [--timeout 15] [--target AA:BB:CC:DD:EE:FF] [--adapter hciN] [--transport auto|le|bredr]
+python -m bleep scan --variant <passive|naggy|pokey|brute> [--timeout 15] [--target AA:BB:CC:DD:EE:FF] [--adapter hciN] [--transport auto|le|bredr]
 ```
 
 | Variant | Behaviour | When to use |
@@ -12,6 +19,46 @@ python -m bleep.cli scan --variant <passive|naggy|pokey|brute> [--timeout 15] [-
 | **naggy** | One merged filter with `DuplicateData=true` → BlueZ emits ManufacturerData/ServiceData changes when the controller allows. | Collect RSSI graph, see peri-connection adverts, capture rotating beacons. |
 | **pokey** | Repeats 1-second **naggy** scans for *N* seconds. Optional `--target <MAC>` merges a colonized BlueZ `Pattern` (client-side MAC filter remains authoritative). | Force a *specific* device to emit transient adverts (privacy MACs, button-press beacons). |
 | **brute** | Two-phase: BR/EDR inquiry (half timeout) + naggy LE (half timeout). | Maximum coverage, noisy. |
+
+### Scan output: identity surfacing & display filters (W-ID4 / W-ID5)
+
+Each discovered row prints as:
+
+```
+<MAC> (<name>) [<addr_type>/<subtype>] [identity; adv/RPA …] - RSSI: <n> dBm [<beacon/vendor tags>] [menagerie: …]
+```
+
+* **Address sub-type (W-ID4).** When BlueZ reports a `random` address type, the
+  row appends the finer sub-classification from the top two bits of the MSB
+  (Core Vol 6 Part B §1.3): `[random/nrpa]` (non-resolvable private — rotates,
+  unlinkable without payload), `[random/rpa]` (resolvable private — rotates,
+  resolvable with the IRK), or `[random/static-random]`. A `public` address
+  prints plain (`[public]`). This makes a **rotating privacy advertiser**
+  (e.g. a Fast Pair/Nearby handset) identifiable at a glance without a separate
+  lookup. The underlying classifier is `analysis.identity.classify_ble_address`
+  (the same one that drives `addr_subtype` retention).
+
+* **Beacon / vendor tags (W-ID4).** `analysis.adv_dissect.format_beacon_summary`
+  appends compact tags for recognised advertisement protocols. Alongside the
+  existing `[ibeacon …]` / `[eddystone …]` / `[auracast …]` / `[feaa-pending]`
+  tags, a **service-data owner** is surfaced from its 16-bit UUID key:
+  `[google-nearby]` (0xFCF1/0xFE9F/0xFEF3), `[fast-pair]` (0xFE2C), and
+  `[exposure-notif]` (0xFD6F). Together with `[random/nrpa]` this is what makes
+  the 0xFCF1 privacy-rotating handset legible in a plain `scan`.
+
+* **Display filters (W-ID5).** `scan` honours the shared device-filter flags
+  (`--filter-mac` / `--exclude-mac` / `--ignore-mac` / `--filter-uuid`, A-11) for
+  its **displayed and returned** set, matching `survey`/`db`. `--filter-uuid`
+  now matches a device by its **service-data UUID** (e.g. `--filter-uuid FCF1`)
+  as well as its service-UUID list and iBeacon proximity UUID; 16-bit and
+  128-bit SIG forms are treated as equivalent, so `FCF1` and
+  `0000fcf1-0000-1000-8000-00805f9b34fb` match either way. With no filter flag
+  the scan is unfiltered (unchanged default). Persistence to the observation DB
+  remains governed solely by the ignore-list write chokepoint, so the recorded
+  set is unaffected by `--filter-mac`/`--exclude-mac`/`--filter-uuid`. For a
+  one-command *connect-and-enumerate* against such a target instead of a scan,
+  see `acquire --by-service-data FCF1 --prefer-nrpa` in
+  [gatt_enumeration.md](gatt_enumeration.md).
 
 ### Adapter selection (`--adapter`, F5)
 
@@ -121,7 +168,7 @@ pokey_scan_and_connect()            ──►  _connect_enum(scan_timeout=10,
 
 bruteforce_scan_and_connect()
   ├► pokey_scan_and_connect()       ──►  (same as pokey)
-  ├► handle sweep (local)
+  ├► [opt-in] read-availability sweep (brute_read_all)
   └► _classify_device()
 ```
 
@@ -139,8 +186,8 @@ database.
 | `connect_wait_timeout` | `timeout//4` (min 5) | 5.0 s | 10.0 s | (via pokey) |
 | `timeout_services` | `timeout` (min 15) | 20 s | 30 s | (via pokey) |
 | `max_attempts` (outer retry) | 2 | `max_retries` (10) | 1 | (via pokey) |
-| Backoff (base / max / jitter) | n/a | 0.5 / 30.0 / 0.5 | n/a | n/a |
-| Post-connect | classify (log flags) | classify | deep read + classify | pokey + handle sweep + classify |
+| Backoff (base / max / jitter) | 0.5 / 5.0 / 0.5 | 0.5 / 30.0 / 0.5 | n/a | n/a |
+| Post-connect | classify (log flags) | classify | deep read + classify | pokey + [opt-in] read sweep + classify |
 
 ### Key Behavioural Notes
 
@@ -150,9 +197,33 @@ database.
 - **Pokey mode** uses `deep_enumeration=False` for the initial connect
   (standard GATT resolution only), then runs `_pokey_deep_read()` to
   individually read every characteristic value, property, and descriptor.
-- **Bruteforce mode** delegates its initial connect/enumerate to pokey, then
-  performs an exhaustive handle sweep (0x0001–0x00FF) trying to read and write
-  handles not discovered by standard GATT resolution.
+- **Bruteforce mode** is the loudest LE mode: it delegates connect/enumerate to
+  pokey (which faithfully captures every characteristic — incl. write-only /
+  notify / indicate — with its properties and descriptors, incl. CCCD), then
+  classifies. With the opt-in **`--read-sweep`** flag it additionally bulk-reads
+  every *readable* enumerated characteristic (`brute_read_all`) as a
+  value-availability report (`device.read_sweep_results`), kept **separate** from
+  the GATT mapping and never persisted as characteristics.
+  - Earlier builds attempted an exhaustive handle sweep that **fabricated**
+    null-UUID characteristics at synthetic object paths and was dead code
+    besides (F5, fixed `[3.7.25]`); it has been removed.
+  - **`--raw-att` (F5 B-Ext, `[3.7.26]`)** reads the handles BlueZ never
+    enumerates — the *unadvertised* landscape — via raw-ATT GATT discovery.
+    After enumeration is captured and persisted it **disconnects** (a raw L2CAP
+    ATT channel cannot share the managed ACL — the same disconnect-first pattern
+    as the `gatt-enum` masked-gate / MTU-recon passes), then walks Read-By-Group-
+    Type (0x10) → Read-By-Type on the 0x2803 declaration (0x08) → Find-Information
+    (0x04) to reconstruct the services/characteristics/descriptors tree. Each
+    attribute is typed from its **declaration** (the characteristic properties
+    bitfield), so write-only / notify / indicate are faithful **without any value
+    read**; CCCD (0x2902) is flagged. The tree is attached to the **output only**
+    as `raw_att_map` (bearer `unadvertised`) and is **never persisted** as managed
+    characteristics. Needs **Python 3.14+** (native L2CAP CID sockets) or falls
+    back to external **`gatttool`** (`--primary`/`--characteristics`/`--char-desc`);
+    on an unsupported host it reports the gate and skips — never fabricates. With
+    `--read-sweep` it also blind-reads the whole `--start-handle/--end-handle`
+    range over raw ATT (`probe_handles` → `raw_att_read_sweep`), distinct from the
+    advertised `brute_read_all` sweep. (`att_raw.discover_gatt`.)
 
 ---
 
@@ -213,4 +284,10 @@ Allowed pattern keywords now include:
 
 Logs are written to `LOG__ENUM` for post-analysis (diffs, errors, landmine hits).
 
-*Last updated: 2026-05-21*
+*Last updated: 2026-11-27 (W-ID4 scan identity surfacing + W-ID5 service-data `--filter-uuid`)*
+
+## Reused by HFP/HSP AT enumeration
+
+The same `passive→naggy→pokey→brute` ladder drives **AT-command enumeration** of a target Audio
+Gateway (`classic-hfp probe --variant …`, and survey/AoI `--hfp-enum`). See
+[AT-command enumeration](at_enumeration.md) for the per-tier AT behaviour.

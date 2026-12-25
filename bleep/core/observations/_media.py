@@ -57,12 +57,14 @@ def snapshot_media_transport(transport):  # type: ignore[valid-type]
         norm_mac = _normalize_mac(raw_mac)
         if norm_mac is None:
             return
+        codec = transport.get_codec()
         row = {
             "path": transport.transport_path,
             "mac": norm_mac,
             "transport_state": transport.get_state(),
             "volume": transport.get_volume(),
-            "codec": transport.get_codec(),
+            "codec": codec,
+            "codec_name": _resolve_codec_name(transport, codec),
             "ts": utc_now_iso(),
         }
     except Exception:
@@ -77,6 +79,91 @@ def snapshot_media_transport(transport):  # type: ignore[valid-type]
             f"INSERT INTO media_transports({cols}) VALUES ({ph}) ON CONFLICT(path) DO UPDATE SET {updates}",
             tuple(row.values()),
         )
+
+
+def _resolve_codec_name(transport, codec) -> Optional[str]:
+    """Human-readable codec for a media transport. Standard codecs map directly;
+    a vendor codec (0xFF) is resolved from the negotiated configuration's vendor +
+    codec IDs (aptX / aptX HD / LDAC / LHDC). Best-effort.
+
+    Delegates the id+blob → name mapping to the shared
+    :func:`bleep.bt_ref.constants.resolve_codec_name` (single source of truth with
+    the live enumerate path); this wrapper only pulls the configuration blob off
+    the transport object."""
+    try:
+        from bleep.bt_ref.constants import resolve_codec_name
+        cfg = None
+        for getter in ("get_configuration", "configuration"):
+            fn = getattr(transport, getter, None)
+            cfg = fn() if callable(fn) else fn
+            if cfg:
+                break
+        return resolve_codec_name(codec, cfg)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def store_audio_capture(mac: str, path: str, quality: Dict[str, Any],
+                        codec: Optional[str] = None,
+                        adapter: Optional[str] = None) -> None:
+    """Persist a post-capture quality record (schema v23).
+
+    *quality* is the dict from ``audio_tools.summarize_capture_quality``. Best-effort.
+    """
+    import json
+    norm = _normalize_mac(mac)
+    if norm is None:
+        return
+    fmt = (quality or {}).get("format") or {}
+    row = {
+        "mac": norm,
+        "ts": utc_now_iso(),
+        "path": path,
+        "codec": codec,
+        "duration_s": fmt.get("duration_s"),
+        "sample_rate": fmt.get("sample_rate"),
+        "channels": fmt.get("channels"),
+        "bit_depth": (quality or {}).get("bit_depth") or (
+            f"{fmt.get('sample_width_bits')}bit" if fmt.get("sample_width_bits") else None),
+        "peak_dbfs": (quality or {}).get("peak_dbfs"),
+        "rms_dbfs": (quality or {}).get("rms_dbfs"),
+        "verdict": (quality or {}).get("verdict"),
+        "issues": json.dumps((quality or {}).get("issues") or []),
+        "adapter": adapter,
+    }
+    try:
+        with _DB_LOCK, _db_cursor() as cur:
+            _ensure_device_exists(cur, norm)
+            cols = ",".join(row.keys())
+            ph = ",".join("?" for _ in row)
+            cur.execute(
+                f"INSERT INTO audio_captures({cols}) VALUES ({ph})",
+                tuple(row.values()),
+            )
+    except Exception as exc:  # noqa: BLE001
+        print_and_log(f"store_audio_capture: skipped ({exc})", LOG__DEBUG)
+
+
+def get_audio_captures(mac: str, limit: int = 20) -> List[Dict[str, Any]]:
+    """Return recent audio-capture quality rows for *mac*, newest first."""
+    import json
+    norm = _normalize_mac(mac)
+    out: List[Dict[str, Any]] = []
+    with _DB_LOCK, _db_cursor() as cur:
+        rows = cur.execute(
+            "SELECT ts,path,codec,duration_s,sample_rate,channels,bit_depth,"
+            "peak_dbfs,rms_dbfs,verdict,issues,adapter FROM audio_captures "
+            "WHERE mac=? ORDER BY ts DESC LIMIT ?",
+            (norm, limit),
+        ).fetchall()
+    for r in rows:
+        out.append({
+            "ts": r[0], "path": r[1], "codec": r[2], "duration_s": r[3],
+            "sample_rate": r[4], "channels": r[5], "bit_depth": r[6],
+            "peak_dbfs": r[7], "rms_dbfs": r[8], "verdict": r[9],
+            "issues": json.loads(r[10]) if r[10] else [], "adapter": r[11],
+        })
+    return out
 
 
 def store_media_enumeration(

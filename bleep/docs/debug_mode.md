@@ -66,6 +66,13 @@ All four scan verbs accept an optional `--timeout`/`-t` (parity with `bleep scan
 | `mines` | Display current landmine/permission maps |
 | `explore [MAC] [--out F] [--conn-mode passive\|naggy] [--timeout N]` | Scan & dump GATT DB to JSON (mirrors CLI `explore`; MAC defaults to current device) |
 
+> **Connection lifecycle (`[3.7.28]`/`[3.7.30]`):** the `enum*` verbs **preserve an already-open
+> connection to the same device** — if you `connect <MAC>` first (or re-`enum` the same MAC), the live
+> link is kept, so `services` / `chars` / `read` work immediately afterward. Enumerating a *different*
+> device disconnects the previous one (resource hygiene). A cold `enum` (no prior device) leaves the
+> device connected. (Before `[3.7.28]`, a same-peer `enum` dropped the link, so a following `services`
+> reported "No GATT services found".)
+
 **GATT Interaction**
 
 | Command | Purpose |
@@ -100,7 +107,7 @@ All four scan verbs accept an optional `--timeout`/`-t` (parity with `bleep scan
 | `csync <get\|put>` | IrMC Sync operations |
 | `cbip <props\|get\|thumb>` | Basic Imaging Profile operations |
 | `netenum [--adapter hciX] [--all-devices] [--json]` | Enumerate PAN network capability across adapters/devices (mirrors CLI `network-enum`) |
-| `cping <MAC> [--count N] [--timeout N]` | L2CAP echo (l2ping) reachability test (mirrors CLI `classic-ping`) |
+| `cping <MAC> [--count N] [--timeout N] [--backend native\|l2ping] [--echo]` | Native L2CAP reachability test (unprivileged connect-probe by default; `--echo` raw echo, `--backend l2ping` for the binary; mirrors CLI `classic-ping`) |
 | `cpan <subcommand>` | Personal Area Networking: `connect` / `disconnect` / `status` / `server-reg` / `server-unreg` (alias: `server register`/`server unregister`) |
 | `cprofiles` | List Device1.UUIDs (advertised profiles) with resolved names |
 | `cprofile connect\|disconnect <UUID>` | Connect/disconnect a specific profile by UUID |
@@ -108,7 +115,14 @@ All four scan verbs accept an optional `--timeout`/`-t` (parity with `bleep scan
 | `cspp <subcommand>` | Serial Port Profile operations (`--auth`/`--no-auth`) |
 | `crfcomm [--probe] [--timeout N]` | List RFCOMM channels via SDP, optionally probe endpoints (mirrors CLI `classic-rfcomm`) |
 | `cbind <ch> [--device N] \| release [N] \| list` | Persistent RFCOMM `/dev/rfcommN` binding |
-| `copen / csend / crecv / craw` | Raw RFCOMM channel operations |
+| `copen / csend / crecv / craw` | Raw RFCOMM channel operations (`csend at:AT+CGSN` frames an AT line with a trailing CR via the `at:` value format) |
+| `chfp adapter [hciX\|none]` | View/set the sticky controller `chfp` opens/probes on (default: BlueZ default). Use on a multi-adapter host where the bond is on a non-default radio, e.g. `chfp adapter hci1`. |
+| `chfp at <AT line> \| slc [--adapter hciX] \| close` | AT/HFP recon over RFCOMM: send one AT command and show the response (`chfp slc` runs the minimal SLC handshake first so identity queries answer). Opens on the sticky `chfp adapter`; reuses an open `copen` socket if present, else opens its own HFP-AG channel with profile release; `chfp close` closes only the chfp-owned socket. The raw `copen`+`csend at:…`+`crecv` path does the same manually. |
+| `chfp probe [MAC] [--adapter hciX] [--variant …] [--authorized] [--profile …] [--phonebook-limit N] [--channel N]` | Full HFP AT enumeration from the shell — reuses the CLI `classic-hfp probe` engine (`probe_ag`): SLC + tiered AT recon (identity/network/calls; `brute` adds the AT sweep + phonebook, requires `--authorized`). `--channel N` overrides SDP discovery and connects to RFCOMM channel N directly (for a BlueZ/oFono-held AG channel that returns `EBUSY`, or an AT surface on a different, SPP-labelled channel). Persists the variant-tagged fingerprint to the observation DB, identical to the CLI. |
+| `chfp resolve [MAC] [--limit N]` | Re-read a device's persisted HFP AT transcripts + findings from the observation DB (no phone needed). |
+| `chfp record on\|off\|status \| chfp save` | `record` toggles capturing raw `copen` `csend`/`crecv` bytes into the session transcript (default **off** — `csend`/`crecv` behavior is otherwise unchanged); `save` persists the current ad-hoc `chfp at`/`slc` session to the observation DB. Ad-hoc sessions also **auto-persist on `chfp close` and on shell exit**. `chfp probe` self-persists via the probe engine. |
+| `l2listen <psm> [--duration N]` | Listen on a local L2CAP PSM and capture the first inbound payload (mirrors CLI `l2cap-listen`; `0` = kernel-assigned PSM) |
+| `l2open <MAC> <psm> [--data hex:..] [--security low\|medium\|high]` | Open a raw L2CAP socket to a peer PSM, optionally sending data (mirrors CLI `l2cap-connect`) |
 
 **Media & Audio**
 
@@ -154,24 +168,25 @@ All four scan verbs accept an optional `--timeout`/`-t` (parity with `bleep scan
 | `aoi <scan\|analyze\|list\|report\|export\|db> [...]` | Full AoI pipeline — delegates to the shared `aoi.run` (mirrors CLI `bleep aoi <subcommand>`) |
 | `dbsave` | Save current session data to observation database (session helper) |
 | `dbexport [--save]` | Print the observation-DB summary for the **currently connected** device; `--save` also writes `bleep_debug_export_<MAC>.json` (requires a connected device; no MAC argument) |
-| `db <list\|show\|timeline\|export\|report\|uuids\|maintain> [MAC] [opts]` | Full observation-DB query/maintenance surface (mirrors CLI `bleep db`, incl. `db report`, via `parse_as_cli`; terminal output) |
+| `db <list\|show\|timeline\|export\|report\|uuids\|maintain\|identities\|retention\|honeypot\|pin-codes\|pin-code> [MAC] [opts]` | Full observation-DB query/maintenance surface (mirrors CLI `bleep db`, incl. `db report`/`db honeypot [--summary]`/`db pin-code(s)`, via `parse_as_cli`; terminal output) |
 
 **Utilities**
 
 | Command | Purpose |
 |---------|---------|
 | `uuidtr <uuid...> [--json] [--verbose] [--include-unknown]` | Translate UUID(s) to human-readable names (mirrors CLI `uuid-translate`) |
-| `adaptercfg [show \| get <prop> \| set <prop> <val...>] [--adapter hciX]` | View/modify local adapter configuration (mirrors CLI `adapter-config`) |
+| `adaptercfg [show \| get <prop> \| set <prop> <val...>] [--adapter hciX]` | View/modify local adapter configuration (mirrors CLI `adapter-config`). Settable properties include `alias`, `class`, and `address` (BD_ADDR spoof via `set address <MAC> [--method auto\|mgmt\|btmgmt\|csr]` / `--revert`; root). |
 | `audiocfg [--endpoints]` | Host audio-backend + BT audio-stack readiness diagnostics (read-only) |
 | `audiocfg <show\|add\|remove\|tunnel\|backup\|restore> [...]` | Manage ALSA/BlueALSA config (mirrors CLI `audio-config`) |
 
 **Local Roles, Broadcast & Advanced**
 
-Each mirrors the corresponding CLI subcommand (`bleep gatt-server` / `advertise` / `audio-intercept` / `device-sets` / `mesh` / `ctf`). `gattserver`/`advertise` run the shared core's own foreground GLib loop — the debug shell hands the loop off and restores Ctrl-C on exit (same handoff as `advertise-monitor start`).
+Each mirrors the corresponding CLI subcommand (`bleep gatt-server` / `myrmecocystus` / `advertise` / `audio-intercept` / `device-sets` / `mesh` / `ctf`). `gattserver`/`advertise` and the serving sub-actions of `myrmecocystus` (`gatt`/`classic`/`auracast`/`orchestrate`) run the shared core's own foreground GLib loop — the debug shell hands the loop off and restores Ctrl-C on exit (same handoff as `advertise-monitor start`); `myrmecocystus`'s read-only sub-actions run directly.
 
 | Command | Purpose |
 |---------|---------|
-| `gattserver start [--uuid U ...] [--name N] [--read-value HEX] [--duration N]` | Publish a local GATT server until Ctrl-C |
+| `gattserver start [--uuid U ...] [--name N] [--read-value HEX] [--duration N] [--personality C] [--spoof-address MAC] [--mimic-bdaddr]` | Publish a local GATT server until Ctrl-C. `--spoof-address`/`--mimic-bdaddr` also present the honeypot as a spoofed BD_ADDR (mgmt/btmgmt/CSR-BCCMD; volatile, root; reverted on exit). |
+| `myrmecocystus <gatt\|classic\|auracast\|orchestrate\|events\|attackers\|summary\|status\|profiles> [options]` | Honeypot subsystem (mirrors CLI `bleep myrmecocystus`): serve a decoy (`gatt`/`classic`/`auracast` rogue-source, or `orchestrate` multiple roles across adapters — run inside the loop handoff) or inspect captures (`events`/`attackers`/`summary`/`status`/`profiles`). |
 | `advertise caps \| start [options]` | Broadcast custom LE advertisements until Ctrl-C |
 | `audiointercept [MAC] [--duration N] [--engine whisper\|vosk] [--no-transcribe]` | Capture/optionally transcribe audio from a BT device (MAC defaults to current device) |
 | `devicesets [list \| connect <path> \| disconnect <path> \| info <path>]` | Manage `DeviceSet1` coordinated sets (e.g. TWS earbuds) |
@@ -187,6 +202,23 @@ Each mirrors the corresponding CLI subcommand (`bleep gatt-server` / `advertise`
 
 Exit with `Ctrl-D` or `quit`.
 
+### AT / HFP recon (`chfp` + raw path)
+
+AT commands can be driven two ways from the shell — **both supported, neither replaces the other**:
+
+- **High-level `chfp`** (reuses the `classic-hfp probe` engine): `chfp adapter hciX` (pick the controller
+  — needed where the bond is on a non-default radio), `chfp slc` (bring up the SLC), `chfp at <AT line>`
+  (send one command, CR framed + recorded), `chfp probe [--adapter hciX]` (the full enumeration, identical
+  to the CLI), `chfp resolve` (re-read persisted transcripts), `chfp record on|off`, `chfp save`/`close`.
+- **Low-level raw** (unchanged): `crfcomm --probe` → `cprofile disconnect <HFP-UUID>` → `copen <ch>` →
+  `csend at:AT+CGSN` (the `at:` value format appends the trailing CR; `hex:…0d` also works) → `crecv`.
+
+Recording follows BLEEP's observation methodology: `chfp at`/`slc` persist to `hfp_observations` on
+`chfp save`/`close`/shell-exit; `chfp probe` self-persists; `chfp record on` additionally captures the
+raw `csend`/`crecv` path. **Close an open `copen`/`chfp` socket before switching the current device**
+(`cconnect`) — like `csend`, `chfp at` sends over whatever socket is open. Full AT vocabulary + the
+per-device communication requirements are in [AT enumeration](at_enumeration.md) §8–§9.
+
 ### Pairing with the `pair` Command
 
 The `pair` command registers a BlueZ agent, initiates pairing, and handles PIN/passkey exchange.  After pairing, it **connects the device and returns to the shell** so you can explore with `info`, `interfaces`, `props`, etc.
@@ -195,21 +227,27 @@ Use `--test` for the legacy PoC behaviour (pair + auto-disconnect monitor).
 
 #### Operational Mode (default)
 
-After pairing succeeds the command auto-detects the device transport and attempts to maintain a persistent connection:
+After pairing succeeds the command auto-detects the device transport (`get_device_transport`) and attempts to maintain a persistent connection:
 
 - **BR/EDR Classic**: SDP enumeration + RFCOMM keepalive socket
 - **BLE**: standard GATT connect + service enumeration
 
+> **Transport detection (`[3.7.29]`):** a **public-addressed LE-only** peripheral (e.g. an ESP32 that has
+> not yet resolved GATT) is detected as **BLE**, not Classic — `AdvertisingFlags` / GAP-GATT UUIDs are
+> treated as LE evidence and a Class-of-Device as BR/EDR evidence, so a failed BLE `connect` no longer
+> mis-advises `cconnect`. This mirrors the richer evidence model in
+> [device type classification](device_type_classification.md) (a public address alone is *inconclusive*).
+
 ```bash
-pair D8:3A:DD:0B:69:B9                           # default PIN 0000, connect after
-pair D8:3A:DD:0B:69:B9 --pin 12345               # custom PIN
-pair D8:3A:DD:0B:69:B9 --passkey 123456          # LE passkey (uint32)
-pair D8:3A:DD:0B:69:B9 --pin 12345 --timeout 90  # extend timeout
-pair D8:3A:DD:0B:69:B9 --cap DisplayYesNo        # override capability
-pair D8:3A:DD:0B:69:B9 --interactive              # prompt for PIN/passkey
-pair D8:3A:DD:0B:69:B9 --check                    # check pairing state only
-pair D8:3A:DD:0B:69:B9 --reset                    # remove existing bond, then re-pair
-pair D8:3A:DD:0B:69:B9 --reset --pin 12345        # force re-pair with PIN
+pair AA:BB:CC:DD:EE:FF                           # default PIN 0000, connect after
+pair AA:BB:CC:DD:EE:FF --pin 12345               # custom PIN
+pair AA:BB:CC:DD:EE:FF --passkey 123456          # LE passkey (uint32)
+pair AA:BB:CC:DD:EE:FF --pin 12345 --timeout 90  # extend timeout
+pair AA:BB:CC:DD:EE:FF --cap DisplayYesNo        # override capability
+pair AA:BB:CC:DD:EE:FF --interactive              # prompt for PIN/passkey
+pair AA:BB:CC:DD:EE:FF --check                    # check pairing state only
+pair AA:BB:CC:DD:EE:FF --reset                    # remove existing bond, then re-pair
+pair AA:BB:CC:DD:EE:FF --reset --pin 12345        # force re-pair with PIN
 ```
 
 After pairing the shell shows connection status and returns to the prompt.  Use `info` to inspect the device, `cservices` to list RFCOMM services, or `interfaces` / `props` for D-Bus exploration.
@@ -219,20 +257,20 @@ After pairing the shell shows connection status and returns to the prompt.  Use 
 Replicates the original PoC behaviour: pair, then monitor for auto-disconnect without connecting.  Useful for diagnosing pairing parameters and timing.
 
 ```bash
-pair D8:3A:DD:0B:69:B9 --pin 12345 --test        # pair + disconnect monitor
+pair AA:BB:CC:DD:EE:FF --pin 12345 --test        # pair + disconnect monitor
 ```
 
 #### Brute-Force Discovery
 
 ```bash
-pair D8:3A:DD:0B:69:B9 --brute                         # PIN 0000-9999
-pair D8:3A:DD:0B:69:B9 --brute --range 00000-99999     # custom range
-pair D8:3A:DD:0B:69:B9 --brute --passkey-brute          # passkey 000000-999999
-pair D8:3A:DD:0B:69:B9 --brute --pin-list pins.txt     # dictionary attack
-pair D8:3A:DD:0B:69:B9 --brute --delay 1.0              # rate limiting
-pair D8:3A:DD:0B:69:B9 --brute --max-attempts 500       # cap attempts
-pair D8:3A:DD:0B:69:B9 --brute --lockout-cooldown 90    # 90s lockout pause
-pair D8:3A:DD:0B:69:B9 --brute --max-lockout-retries 5  # up to 5 cooldowns
+pair AA:BB:CC:DD:EE:FF --brute                         # PIN 0000-9999
+pair AA:BB:CC:DD:EE:FF --brute --range 00000-99999     # custom range
+pair AA:BB:CC:DD:EE:FF --brute --passkey-brute          # passkey 000000-999999
+pair AA:BB:CC:DD:EE:FF --brute --pin-list pins.txt     # dictionary attack
+pair AA:BB:CC:DD:EE:FF --brute --delay 1.0              # rate limiting
+pair AA:BB:CC:DD:EE:FF --brute --max-attempts 500       # cap attempts
+pair AA:BB:CC:DD:EE:FF --brute --lockout-cooldown 90    # 90s lockout pause
+pair AA:BB:CC:DD:EE:FF --brute --max-lockout-retries 5  # up to 5 cooldowns
 ```
 
 Iterates through candidate PINs or passkeys, performing a full pair/remove/re-pair cycle for each attempt until the correct value is found.
@@ -280,7 +318,7 @@ It always calls `connect_and_enumerate__bluetooth__low_energy` to perform
 GATT service enumeration, regardless of the target device's transport type.
 
 ```bash
-connect D8:3A:DD:0B:69:B9    # BLE GATT connect + enumerate
+connect AA:BB:CC:DD:EE:FF    # BLE GATT connect + enumerate
 ```
 
 For Bluetooth Classic targets use `cconnect`, which performs SDP discovery
@@ -302,7 +340,7 @@ most Classic devices.
 ### Tips
 
 - Use `detailed` to toggle verbose output (hex dumps, decoded appearances, etc.)
-- All printouts also go to the log files set up in `/tmp/bti__logging__*.txt` for later analysis.
+- All printouts also go to the per-subsystem log files under `~/.local/share/bleep/logs/` (e.g. `debug.log`; legacy `/tmp/bti__logging__*.txt` back-compat symlinks are still created) for later analysis.
 
 ### Known Issues and Fixes
 
@@ -769,7 +807,7 @@ Debug mode is organised into focused submodules under `bleep/modes/`:
 | `debug_classic_obex.py` | OBEX profiles: `copp`/`cmapinfo`/`cmap`/`cftp`/`csync`/`cbip` |
 | `debug_media.py` | `mediaenum`/`mediactrl`/`mediaprops`/`audiorecon`/`audioplay`/`audiorec`/`audiocfg` |
 | `debug_survey.py` | `survey`/`survey-status` (background census thread) |
-| `debug_stateful_adapters.py` | `explore`/`signal`/`cenum`/`gattserver`/`advertise`/`audiointercept`/`devicesets`/`mesh`/`ctf` (thin CLI-core twins) |
+| `debug_stateful_adapters.py` | `explore`/`signal`/`cenum`/`gattserver`/`myrmecocystus`/`advertise`/`audiointercept`/`devicesets`/`mesh`/`ctf` (thin CLI-core twins) |
 | `debug_cli_adapters.py` | `parse_as_cli` anti-drift helper + stateless CLI twins (`uuidtr`/`adaptercfg`/`netenum`/`cping`/`db`) |
 | `debug_advmon.py` | `advertise-monitor` (kernel-offloaded Advertisement Monitor, foreground-loop handoff) |
 | `debug_classic_profiles.py` | `cprofiles`/`cprofile` (connect/disconnect profiles), `cspp --auth` |
@@ -783,7 +821,7 @@ All command handlers share a single `DebugState` instance that replaces the 16 m
 
 ---
 
-All debug mode operations are logged to `/tmp/bti__logging__debug.txt` for later analysis. This includes:
+All debug mode operations are logged to `~/.local/share/bleep/logs/debug.log` (a back-compat `/tmp/bti__logging__debug.txt` symlink still points at it) for later analysis. This includes:
 
 - All D-Bus introspection operations
 - All method calls and their results
@@ -792,5 +830,5 @@ All debug mode operations are logged to `/tmp/bti__logging__debug.txt` for later
 
 View logs in real-time:
 ```bash
-tail -f /tmp/bti__logging__debug.txt
+tail -f ~/.local/share/bleep/logs/debug.log
 ```

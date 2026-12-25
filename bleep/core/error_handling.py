@@ -95,7 +95,7 @@ _DBUS_ERROR_NAME_MAP = {
 # Fallback substring search when name not present (BlueZ mixes English strings).
 # Checked in order; more specific substrings must precede generic ones.
 _DBUS_MESSAGE_MAP = {
-    # BR/EDR connection errors (from workDir/BlueZDocs/errors.txt)
+    # BR/EDR connection errors (from BlueZDocs/errors.txt)
     "br-connection-profile unavailable": RESULT_ERR_PROFILE_UNAVAILABLE,
     "br-connection-page timeout": RESULT_ERR_PAGE_TIMEOUT,
     "br-connection-already connected": RESULT_ERR_ALREADY_CONNECTED,
@@ -110,7 +110,7 @@ _DBUS_MESSAGE_MAP = {
     "br-connection-bad socket": RESULT_ERR_SOCKET_ERROR,
     "br-connection-lmp protocol error": RESULT_ERR_PROTOCOL_ERROR,
     "br-connection-busy": RESULT_ERR_ACTION_IN_PROGRESS,
-    # LE connection errors (from workDir/BlueZDocs/errors.txt)
+    # LE connection errors (from BlueZDocs/errors.txt)
     "le-connection-already connected": RESULT_ERR_ALREADY_CONNECTED,
     "le-connection-concurrent connection limit": RESULT_ERR_CONNECTION_LIMIT,
     "le-connection-refused": RESULT_ERR_CONNECTION_REFUSED,
@@ -170,14 +170,14 @@ def decode_dbus_error(exc: dbus.exceptions.DBusException) -> int:
 
 # ATT error code → RESULT_ERR_* for the codes BlueZ leaves in the message text
 # of `org.bluez.Error.Failed` ("Operation failed with ATT error: 0x%02x", see
-# workDir/bluez/src/gatt-client.c:create_gatt_dbus_error default branch, and
-# workDir/bluez/src/shared/att-types.h for the code values). BlueZ already maps
+# bluez/src/gatt-client.c:create_gatt_dbus_error default branch, and
+# bluez/src/shared/att-types.h for the code values). BlueZ already maps
 # 0x02/0x03/0x05/0x06/0x08/0x0c/0x0f to dedicated D-Bus errors, so those rarely
 # reach here; they are included defensively for stacks that surface raw ecodes.
 _ATT_ECODE_TO_RESULT = {
     0x02: RESULT_ERR_READ_NOT_PERMITTED,
     0x03: RESULT_ERR_WRITE_NOT_PERMITTED,
-    0x05: RESULT_ERR_INSUFFICIENT_ENCRYPTION,   # Authentication
+    0x05: RESULT_ERR_INSUFFICIENT_AUTHENTICATION,  # Authentication (MITM bond) — raw-ATT only
     0x08: RESULT_ERR_NOT_AUTHORIZED,            # Authorization
     0x0C: RESULT_ERR_INSUFFICIENT_ENCRYPTION,   # Encryption key size
     0x0F: RESULT_ERR_INSUFFICIENT_ENCRYPTION,   # Insufficient encryption
@@ -192,7 +192,7 @@ def classify_gatt_read_error(exc: "dbus.exceptions.DBusException") -> int:
 
     Message-aware layer on top of :func:`decode_dbus_error` for the two cases
     BlueZ encodes in the *message* rather than the error *name*
-    (validated against ``workDir/bluez/src/gatt-client.c`` v5.83):
+    (validated against ``bluez/src/gatt-client.c`` v5.83):
 
     * ``org.bluez.Error.NotPermitted`` + "Not paired"  → encryption required
       (ATT 0x05/0x0c/0x0f). Plain "read/write not permitted" keep their codes.
@@ -249,6 +249,8 @@ class system_dbus__error_handling_service:
             RESULT_ERR_INDICATE_NOT_PERMITTED: "Indicate operation not permitted",
             RESULT_ERR_NOT_PERMITTED: "Operation not permitted",
             RESULT_ERR_NOT_AUTHORIZED: "Not authorized to perform operation",
+            RESULT_ERR_INSUFFICIENT_ENCRYPTION: "Requires an encrypted/bonded link (ATT 0x0c/0x0f or 'Not paired')",
+            RESULT_ERR_INSUFFICIENT_AUTHENTICATION: "Requires an authenticated (MITM) bond (ATT 0x05)",
             RESULT_ERR_NO_REPLY: "No reply received",
             RESULT_ERR_DEVICE_FORGOTTEN: "Device has been forgotten",
             RESULT_ERR_ACTION_IN_PROGRESS: "Action already in progress",
@@ -539,14 +541,14 @@ class BlueZErrorHandler:
                 return func(self, *args, **kwargs)
             except dbus.exceptions.DBusException as e:
                 if "org.bluez.Error.NotConnected" in str(e):
-                    logger.warning(f"Device not connected - attempting to reconnect")
+                    logger.warning("Device not connected - attempting to reconnect")
                     try:
                         if hasattr(self, 'connect') and callable(self.connect):
                             self.connect()
                             # Retry the original function
                             return func(self, *args, **kwargs)
                         else:
-                            logger.error(f"Cannot reconnect - object doesn't have connect method")
+                            logger.error("Cannot reconnect - object doesn't have connect method")
                     except Exception as reconnect_error:
                         cls.handle_dbus_error(
                             reconnect_error, 
@@ -582,7 +584,7 @@ class BlueZErrorHandler:
         @functools.wraps(func)
         def wrapper(self, *args, **kwargs):
             if not hasattr(self, '_obj') or self._obj is None:
-                logger.warning(f"Cannot access properties - device object is None")
+                logger.warning("Cannot access properties - device object is None")
                 return None
                 
             try:
@@ -639,3 +641,20 @@ class BlueZErrorHandler:
         
         # Generic fallback
         return f"An error occurred: {error_message}"
+
+
+def dbus_error_code(error) -> Optional[str]:
+    """Best-effort stable error code for *error* (P11/S-B helper).
+
+    Returns the D-Bus error name (e.g. ``org.bluez.Error.NotConnected``) when
+    *error* is a ``DBusException`` that carries one, else ``None``. Used as the
+    ``code`` on ``OutputContext.emit_error`` so JSON consumers get a machine-stable
+    identifier alongside the human-friendly message.
+    """
+    try:
+        if isinstance(error, dbus.exceptions.DBusException):
+            name = error.get_dbus_name()
+            return name or None
+    except Exception:  # noqa: BLE001
+        pass
+    return None

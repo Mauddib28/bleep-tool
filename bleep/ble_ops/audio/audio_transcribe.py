@@ -124,11 +124,19 @@ def _transcribe_whisper(wav_path: str) -> Optional[Dict[str, Any]]:
     if not whisper:
         return None
     try:
+        # The whisper CLI defaults to --output_dir '.' (the current working directory)
+        # and names outputs by the input basename. Without --output_dir it writes
+        # <basename>.txt into CWD, but we read it from the wav's own directory, so the
+        # transcript is silently lost whenever CWD != that directory. Pin --output_dir
+        # to the wav's directory so the write and the read agree.
+        out_dir = os.path.dirname(wav_path) or "."
         result = subprocess.run(
-            [whisper, wav_path, "--model", "base", "--output_format", "txt"],
+            [whisper, wav_path, "--model", "base", "--output_format", "txt",
+             "--output_dir", out_dir],
             capture_output=True, text=True, timeout=120,
         )
-        txt_path = wav_path.rsplit(".", 1)[0] + ".txt"
+        txt_path = os.path.join(
+            out_dir, os.path.splitext(os.path.basename(wav_path))[0] + ".txt")
         if os.path.isfile(txt_path):
             text = Path(txt_path).read_text().strip()
             return {"text": text, "engine": "whisper"}
@@ -182,6 +190,7 @@ def run_audio_intercept(
     pcm_device: Optional[str] = None,
     transcribe: bool = True,
     engine: Optional[str] = None,
+    profile: str = "a2dp",
 ) -> AudioInterceptResult:
     """Execute the full 7-step audio intercept pipeline.
 
@@ -208,19 +217,38 @@ def run_audio_intercept(
         result.error = f"Missing tools: {', '.join(missing)}"
         return result
 
-    # Step 2 — derive PCM device
-    if pcm_device is None:
-        pcm_device = f"bluealsa:DEV={mac},PROFILE=a2dp"
-    result.metadata["pcm_device"] = pcm_device
-
-    # Step 3+4 — capture
+    # Step 2 — resolve the capture route in a backend-aware way, reusing the
+    # existing audio framework instead of hardcoding a BlueALSA A2DP PCM.
     safe_mac = mac.replace(":", "_")
     ts = int(time.time())
     wav_path = os.path.join(output_dir, f"intercept_{safe_mac}_{ts}.wav")
     result.wav_path = wav_path
     result.duration_seconds = float(duration)
+    want_sco = str(profile).lower() in ("sco", "hfp", "hsp", "mic")
 
-    ok = _capture_audio(pcm_device, wav_path, duration=duration)
+    from bleep.ble_ops.audio.audio_tools import AudioToolsHelper
+    helper = AudioToolsHelper()
+
+    # Step 3+4 — capture (explicit device overrides; else pick per detected backend)
+    if pcm_device is not None:
+        result.metadata["pcm_device"] = pcm_device
+        ok = _capture_audio(pcm_device, wav_path, duration=duration)
+    elif helper.is_bluealsa_running():
+        from bleep.ble_ops.audio.audio_system import (
+            _find_bluealsa_sco_source, _find_bluealsa_source,
+        )
+        dev = (_find_bluealsa_sco_source(helper, mac) if want_sco
+               else _find_bluealsa_source(helper, mac)) \
+            or f"bluealsa:DEV={mac},PROFILE={'sco' if want_sco else 'a2dp'}"
+        result.metadata["pcm_device"] = dev
+        # record_from_bluealsa_pcm is SCO-aware (8 kHz/mono) vs A2DP (cd).
+        ok = helper.record_from_bluealsa_pcm(dev, wav_path, duration_sec=duration)
+    else:
+        # PulseAudio / PipeWire: reuse the daemon capture path.
+        from bleep.ble_ops.audio.audio_system import system_record, system_record_hfp
+        result.metadata["pcm_device"] = f"<{helper.get_audio_backend()} daemon capture>"
+        ok = (system_record_hfp(mac, wav_path, duration_sec=duration) if want_sco
+              else system_record(mac, wav_path, duration_sec=duration))
     if not ok:
         result.error = "Audio capture failed"
         return result

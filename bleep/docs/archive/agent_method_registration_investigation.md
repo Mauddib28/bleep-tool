@@ -107,7 +107,7 @@ print(intro.Introspect())
 Run the working BlueZ script and test its introspection:
 ```bash
 # Run simple-agent
-python3 workDir/BlueZScripts/simple-agent --capability=KeyboardDisplay
+python3 BlueZScripts/simple-agent --capability=KeyboardDisplay
 
 # In another terminal, get its bus unique name and introspect
 # (Need to find its bus unique name first)

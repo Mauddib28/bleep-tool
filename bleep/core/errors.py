@@ -159,6 +159,24 @@ class NotAuthorizedError(BLEEPError):
         self.reason = reason
 
 
+class NotAvailableError(BLEEPError):
+    """Raised for org.bluez.Error.NotAvailable.
+
+    For ``MediaTransport1.TryAcquire()`` this means the transport was **not** in
+    the ``pending`` state (i.e. nothing is streaming-but-unacquired to attach to),
+    so BlueZ sent no request to the remote and the fd was not granted. See
+    BlueZ ``doc/org.bluez.MediaTransport.rst`` (TryAcquire).
+    """
+
+    def __init__(self, operation: str = "Bluetooth operation", reason: str | None = None):
+        msg = f"{operation} not available"
+        if reason:
+            msg += f" ({reason})"
+        super().__init__(msg, RESULT_ERR_WRONG_STATE)
+        self.operation = operation
+        self.reason = reason
+
+
 class ProfileUnavailableError(ConnectionError):
     """BR/EDR connection failed: no connectable services or target service."""
 
@@ -226,6 +244,7 @@ DBUS_ERROR_MAP = {
     "org.bluez.Error.NotSupported": NotSupportedError,
     "org.bluez.Error.NotPermitted": PermissionError,
     "org.bluez.Error.NotAuthorized": NotAuthorizedError,
+    "org.bluez.Error.NotAvailable": NotAvailableError,
     "org.bluez.Error.InvalidValueLength": InvalidArgumentError,
     "org.bluez.Error.Failed": BLEEPError,
 }
@@ -260,6 +279,8 @@ def map_dbus_error(exc: dbus.exceptions.DBusException) -> BLEEPError:
         return PermissionError("D-Bus operation", msg or str(exc))
     if name == "org.bluez.Error.NotAuthorized":
         return NotAuthorizedError("D-Bus operation", reason=msg or None)
+    if name == "org.bluez.Error.NotAvailable":
+        return NotAvailableError("D-Bus operation", reason=msg or None)
     if name == "org.bluez.Error.BREDR.ProfileUnavailable":
         return ProfileUnavailableError("D-Bus operation", msg or None)
     if name == "org.bluez.Error.NotReady":
@@ -294,7 +315,7 @@ def map_dbus_error(exc: dbus.exceptions.DBusException) -> BLEEPError:
             return ConnectionLimitError("D-Bus operation", msg)
         if "connection refused" in msg_lower or "-refused" in msg_lower:
             return ConnectionRefusedError("D-Bus operation", msg)
-        # #9: transient BR/EDR & LE connection failures (workDir/bluez/src/error.h:
+        # #9: transient BR/EDR & LE connection failures (bluez/src/error.h:
         # ERR_*_CONN_CANCELED / _TIMEOUT / _BUSY / _ABORT_BY_* / _UNKNOWN). These
         # are worth retrying — notably br-connection-canceled from the dual-mode
         # BR/EDR-before-LE race. Returning ConnectionError (a BLEEPError subclass)

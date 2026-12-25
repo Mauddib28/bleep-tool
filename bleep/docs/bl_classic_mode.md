@@ -4,8 +4,17 @@ description: User-level guide for Bluetooth Classic features (scan, SDP, PBAP, R
 
 # Bluetooth Classic Support in **BLEEP**
 
+> Examples below use the `bleep <command>` entry point. If BLEEP is not pip-installed, the
+> equivalent `python -m bleep <command>` form also works.
+
 BLEEP started as a Bluetooth Low Energy (BLE) toolkit.  Since v0.6 the same
 modular infrastructure also covers **Bluetooth Classic / BR-EDR** operations.
+
+> **Addressing note:** BR/EDR uses a fixed public `BD_ADDR` (NAP/UAP/LAP; OUI =
+> NAP+UAP) with **no address privacy** — unlike BLE's rotating RPAs/NRPAs, a classic
+> device is permanently trackable by its address. See the
+> [Bluetooth addressing reference](bluetooth_addressing.md) for the `BD_ADDR`
+> structure, Inquiry Access Codes (GIAC/LIAC), and the BLE-vs-classic privacy asymmetry.
 This document explains prerequisites, commands, typical flows, logging, and
 troubleshooting for Classic devices.
 
@@ -17,7 +26,11 @@ troubleshooting for Classic devices.
 ## 1  Requirements
 
 * BlueZ ≥ 5.55 (tested 5.66)
-* `bluetooth-obexd` service **enabled & running** – required for PBAP, OPP, and MAP
+* `bluetooth-obexd` service **enabled & running** – required for OPP, FTP, and the
+  default (obexd) PBAP/MAP transport. **PBAP and MAP can also run without obexd**
+  via `--transport rfcomm` (raw OBEX over RFCOMM — see below), which is the fix
+  when obexd is broken/absent (e.g. it exits at init with "No transport driver
+  registered").
 * Adapter must be powered, discoverable / pairable as usual (`bluetoothctl`)
 * The target phone/head-unit **paired & trusted** – OBEX profiles typically reject
   anonymous connections.
@@ -27,6 +40,143 @@ troubleshooting for Classic devices.
 sudo systemctl enable --now bluetooth-obexd.service
 ```
 
+### PBAP/MAP transport selection (`--transport`)
+
+`classic-pbap`, `classic-map`, `classic-opp send`, `classic-opp-server start`,
+`classic-ftp`, `classic-sync`, and `classic-bip` accept `--transport {obexd,rfcomm,l2cap,auto}`
+— i.e. **every** OBEX profile BLEEP speaks is usable with no obexd, over **both** OBEX bearers:
+
+* `obexd` (default) — BlueZ `obexd` over D-Bus; unchanged behaviour.
+* `rfcomm` — **raw OBEX over an RFCOMM socket** (GOEP 1.x), no obexd. BLEEP opens the
+  authenticated RFCOMM link to the peer's PBAP PSE (0x112F) / MAS (0x1132) / OPP (0x1105) /
+  FTP (0x1106) channel (via the existing BlueZ bond) and runs the OBEX session itself. Pin
+  the local controller with `--adapter hciN` on a multi-adapter host.
+* `l2cap` — **raw OBEX over an L2CAP socket** (GOEP 2.0), no obexd. BLEEP reads the peer's
+  advertised `GoepL2capPsm` (SDP attr 0x0200) and opens an encrypted L2CAP `SOCK_SEQPACKET`
+  channel to it; errors clearly if the peer advertises no `GoepL2capPsm` (a GOEP-1.x device —
+  use `rfcomm`). This is what modern phones prefer. `--adapter` pins the controller.
+* `auto` — try obexd, fall back to raw **preferring L2CAP** (when a `GoepL2capPsm` is
+  advertised) else RFCOMM, only when obexd itself is unavailable.
+
+**Flag placement (Fix 6b):** for the sub-command OBEX profiles — `classic-map`,
+`classic-ftp`, `classic-sync`, `classic-bip` (and `classic-opp`) — `--transport` (and
+the rest of the raw-OBEX set: `--adapter`, `--l2cap-mtu`, `--obex-password`,
+`--obex-userid`) may be given **before OR after the action**, e.g. both
+`classic-map <MAC> --transport rfcomm list` and `classic-map <MAC> list --transport rfcomm`
+work. (Previously these took the flag before the action only; OPP before Fix 6 took it
+after only.) `classic-pbap` has no action, so the flag just follows the address.
+
+`classic-ftp` `ls`/`get`/`put`/`mkdir`/`rm` all run raw (CONNECT=Folder-Browsing target
+→ SETPATH navigation → GET folder-listing / file GET·PUT → bodyless-PUT delete);
+`copy`/`move` (OBEX ACTION) remain obexd-only. `classic-sync` (IrMC phonebook GET/PUT of
+`telecom/pb.vcf`, `SIM1/` for SIM) and `classic-bip` (Image Pull:
+`props`/`get`/`thumb`) run raw too — and the raw **BIP path needs no obexd at all**
+(obexd itself serves BIP via its built-in `bip-avrcp` plugin; `--experimental` is a
+*bluetoothd* flag that obexd rejects).
+
+`classic-map monitor` (MAP MNS) is also raw-capable and additionally uses **OBEX over
+L2CAP (GOEP 2.0)** for the inbound notification channel; `classic-opp send --transport rfcomm`
+pushes a file with no obexd (`CONNECT` → `PUT` Name/Type/Length/body → `DISCONNECT`).
+
+### Headless obexd with no seat (`scripts/obexd_seatless.sh`)
+
+On a SYSTEMD-built obexd (BlueZ 5.87) the `--transport obexd` path needs the user to be **seated**
+(obexd's logind gate registers its Bluetooth transport only when `sd_uid_get_seats(uid)>0`), so on a
+headless SSH box `org.bluez.obex.Client1` never appears. `scripts/obexd_seatless.sh start` brings up a
+**rootless, seatless** obexd (a private instance in a `bwrap` namespace with `/run/systemd` masked,
+tripping obexd's own "login detection disabled" fail-path), so `--transport obexd` works over pure SSH;
+`… stop` tears it down. The raw paths (`--transport rfcomm`/`l2cap`) never needed obexd at all.
+
+### Server-side SRM (`--srm`)
+
+`classic-opp-server start --srm` and `classic-map monitor --srm` opt the raw **receive** servers into
+Single Response Mode (GOEP 2.0 §6) — the server consumes a multi-packet inbound PUT without per-packet
+responses (a throughput win for large pushes; MNS reports are small so it's marginal there). Negotiated
+and **default off** (preserves the on-air-validated per-packet paths); activates only if the pushing
+peer requests SRM.
+
+### L2CAP vs RFCOMM identification (how BLEEP recognises the bearer)
+
+BLEEP identifies, selects, and reports the OBEX bearer per profile from the device's SDP record. The
+two bearers are distinguished by:
+
+| Property | RFCOMM (GOEP 1.x) | L2CAP (GOEP 2.0) |
+|---|---|---|
+| SDP source | `ProtocolDescriptorList` → RFCOMM channel | **`GoepL2capPsm`, attr `0x0200`** (odd, dynamic PSM) |
+| Discovery helper | `discover_service_channel()` | `discover_goep_l2cap_psm()` |
+| Socket type | `SOCK_STREAM` | `SOCK_SEQPACKET` (L2CAP ERTM) |
+| OBEX framing | byte stream (read until the 2-byte length) | **one datagram per OBEX packet** |
+| Security | `BT_SECURITY_MEDIUM` (bonded) | `BT_SECURITY_MEDIUM` (bonded, encrypted) |
+| BLEEP banner (log) | `… raw: OBEX over RFCOMM channel N` | `… raw: OBEX over L2CAP PSM 0xNNNN` |
+| `open_obex_transport` `kind` | `"rfcomm"` | `"l2cap"` |
+| Probe column (`scripts/obex_profile_probe.py`) | `RFCOMM ch` | `L2CAP PSM` |
+
+`scripts/obex_profile_probe.py <MAC>` prints this matrix per profile (read-only SDP) and the exact
+raw command for each profile the device hosts. The **banner line** every raw session logs (`OBEX over
+L2CAP PSM 0x…` / `OBEX over RFCOMM channel N`) is the authoritative statement of which bearer a given
+run actually used.
+
+**`--transport` resolution and the "over-advertised L2CAP" case.** `auto` prefers L2CAP when a
+`GoepL2capPsm` is advertised, else RFCOMM. Some devices, though, **over-advertise GOEP-2.0**: the SDP
+record carries a `GoepL2capPsm` but the OBEX server only actually serves RFCOMM, so the L2CAP connect
+is refused (`ECONNREFUSED`/`ECONNRESET`) — observed on the Samsung SM-G891A (MAP `0x1001` / OPP
+`0x1003` advertised yet refused; its PBAP is honestly RFCOMM-only). BLEEP **recognises** this (the
+L2CAP connect raises) and **acts** by `--transport`:
+
+- **`auto`** — alerts (`[profile] L2CAP PSM 0x… advertised but connect FAILED … device
+  over-advertises GOEP-2.0; falling back to RFCOMM`) and **transparently uses RFCOMM**, so the pull
+  still succeeds.
+- **`l2cap`** — raises a clear, **distinct** error ("advertises GoepL2capPsm 0x… but the L2CAP
+  connect FAILED … over-advertises GOEP-2.0 — retry with `--transport rfcomm`"), kept separate from
+  the "no GoepL2capPsm → GOEP-1.x (RFCOMM-only)" message so the two are unambiguous.
+
+So **`--transport auto` is the robust default choice** against an unknown device: it uses L2CAP when
+it genuinely works and silently falls back to RFCOMM both when L2CAP is not advertised (GOEP-1.x) and
+when it is advertised but dead (over-advertised GOEP-2.0).
+
+### L2CAP MTU tuning (`--l2cap-mtu`, GOEP 2.1 §5)
+
+All six L2CAP-capable OBEX profiles (`classic-{pbap,opp send,map,ftp,sync,bip}`) accept an optional
+`--l2cap-mtu [N]` that requests a larger L2CAP MTU (`imtu=omtu=N`) for the `--transport l2cap` path to
+cut segmentation overhead. It is **opt-in** — the flag omitted keeps the kernel default (unchanged
+behaviour); a **bare `--l2cap-mtu`** uses the conservative `8192`; `--l2cap-mtu N` sets an explicit
+value (1..65535). It is best-effort: a controller that rejects `L2CAP_OPTIONS` silently keeps the
+kernel default, and it has no effect on `rfcomm`/`obexd`.
+
+On-air benchmark (OnePlus 15R, `scripts/obex_l2cap_bench.py`, 2026-11-10): a 576 KB PBAP pull ran
+**~5.8× faster at `--l2cap-mtu 32767`** than at the kernel default (≈9.4× with SRM, which is already
+on by default), byte-identical. Example:
+
+```bash
+bleep classic-pbap AA:BB:CC:DD:EE:FF --transport l2cap --l2cap-mtu 32767 --repos PB --vcard-version vcard30
+```
+
+> The vCard version flag is `--vcard-version` (`--format` is a deprecated alias, still accepted).
+
+The **receive** side is raw-capable too: `classic-opp-server start --transport rfcomm`
+registers a server-role OPP `Profile1` and captures inbound Object Push files to the dated
+capture folder with a free-space guard + sha256 — the same contract as the obexd (`Agent1`)
+path, but with no obexd. It accepts pushes over RFCOMM *or* L2CAP GOEP.
+
+```bash
+# Pull the phonebook without obexd:
+bleep classic-pbap AA:BB:CC:DD:EE:FF --transport rfcomm --repos PB --vcard-version vcard30
+# Browse messages without obexd (Fix 6b: --transport works before OR after the action):
+bleep classic-map AA:BB:CC:DD:EE:FF --transport rfcomm folders
+bleep classic-map AA:BB:CC:DD:EE:FF list inbox --transport rfcomm
+```
+
+> **PII output flags are global — place them *before* the subcommand.** `--no-content`
+> (emit only the PII-safe structural summary; skip the on-disk dump) and `--raw` (include
+> raw vCard / message bodies in `--json`) are top-level `bleep` flags, so they go before the
+> mode — e.g. `bleep --no-content classic-pbap AA:BB:CC:DD:EE:FF --transport rfcomm`, **not**
+> `classic-pbap … --no-content` (argparse rejects a global flag placed after the subcommand).
+> This differs from `--transport`/`--instance`/`--save-dir`, which are per-command flags. See
+> the Global flags table in [cli_usage.md](cli_usage.md).
+
+Provenance: IrOBEX 1.5 §3, GOEP 2.1, PBAP 1.2 §6, MAP 1.4.3 (see
+`bleep/protocols/obex_design.md`).
+
 ---
 
 ## 2  Command reference
@@ -34,22 +184,26 @@ sudo systemctl enable --now bluetooth-obexd.service
 | Command | Purpose |
 |---------|---------|
 | `classic-scan` | BR/EDR inquiry scan – lists nearby Classic devices |
-| `classic-enum <MAC>` | SDP browse + records; prints RFCOMM services table (supports `--debug` for enhanced attributes, `--connectionless` for l2ping reachability check, `--version-info` for Bluetooth version information, `--analyze` for comprehensive SDP analysis, `--sdp-source` to select/union discovery sources) |
+| `classic-enum <MAC>` | SDP browse + records; prints RFCOMM services table (supports `--debug` for enhanced attributes, `--connectionless` for l2ping reachability check, `--version-info` for Bluetooth version information, `--analyze` for comprehensive SDP analysis, `--sdp-source` to select/union discovery sources, `--sdp-cross-query` to cross-query multiple SDP **request patterns** and flag request-pattern-dependent records — see below) |
 | `classic-connect <MAC>` | Connect to a Classic device via SDP + RFCOMM (`--check` status-only, `--no-pair`, `--channel N`, `--keep` to hold the socket, `--timeout`, `--no-profiles` to skip post-connect BlueZ profile activation) |
-| `classic-rfcomm <MAC> [--probe] [--bind CHANNEL]` | Enumerate RFCOMM channels via SDP; `--probe` fingerprints each channel for terminal/serial/SSH endpoints, `--bind N` binds `/dev/rfcommN` (`--device-id`) to a channel, `--timeout` per-channel probe seconds |
+| `classic-rfcomm <MAC> [--probe] [--bind N \| --open N \| --attach N]` | Enumerate RFCOMM channels via SDP; `--probe` fingerprints each channel for terminal/serial/SSH endpoints. Three **mutually-exclusive** transports: **`--bind N`** binds a kernel TTY `/dev/rfcommN` (`--device-id`) — **needs root/CAP_NET_ADMIN** (auto-wraps in `sudo -n` when non-root), bind verified by the node actually appearing (rc-only is unreliable: `rfcomm(8)` exits 0 on a failed bind); **`--open N`** opens a **BTPROTO_RFCOMM socket (no root)** and drives one or more `--send VALUE` (repeatable; prefixes `at:`/`hex:`/`str:`/`file:`) or a `--send-file FILE` (one payload per line; bare lines AT-framed) **in order over one socket**, reading a `--recv-window` reply after each, optionally `--save FILE` — stateful AT sequences (`AT+CMGF=1`→`AT+CMGL`) work. **`--at`/`--no-at`** (auto-on for AT-framed sends) reads each step until a final AT result code (`OK`/`ERROR`/`+CME ERROR` …) or the `--recv-window` **cap** — faster and truncation-proof, with unsolicited codes (`RING`) kept but non-terminal; **`--attach N`** bridges the socket (no root) onto an operator-owned `/dev/pts/N` for `cu`/`minicom`, foreground until Ctrl-C; **`--release DEVICE_ID`** tears down a `/dev/rfcommN` bind (the teardown of `--bind` — needs root, auto-`sudo -n` when non-root; note `bluetoothctl disconnect` drops only the ACL, not the binding). An explicit `--bind`/`--open`/`--attach` channel still runs even if SDP enumeration comes back empty. `--timeout` = per-channel probe / socket-connect seconds |
 | `hid-info <MAC> [--connect]` | Classify a device as a Human Interface Device (keyboard/mouse/…); default is connectionless from cached discovery props, `--connect` harvests richer `Input1` evidence |
 | `classic-pbap <MAC> --out <file.vcf>` | Pull full phone-book (VCF) via PBAP |
-| `classic-opp <MAC> send <file>` / `pull` / `exchange <file>` | Send a file, pull a business card, or `exchange` (push local vCard then pull the remote card) via OPP |
+| `classic-opp <MAC> send <file>` / `pull` / `exchange <file>` | Send a file, pull a business card, or `exchange` (push local vCard then pull the remote card) via OPP. All three accept `--transport {obexd,rfcomm,l2cap,auto}` + `--adapter` (R-7 brought `pull`/`exchange` to raw-transport parity with `send`). |
 | `classic-map <MAC> folders\|list\|get\|push\|inbox\|types\|fields\|monitor\|instances [--instance N]` | Browse, manage, and monitor SMS/MMS via MAP (use `--instance` for multi-MAS; `get <handle>` takes `--folder` e.g. `telecom/msg/inbox` so obexd can materialise the message object before download) |
 | `classic-ftp <MAC> ls\|get\|put\|mkdir\|rm` | Browse and transfer files via OBEX FTP |
 | `classic-pan connect\|disconnect\|status\|monitor\|server-reg\|server-unreg <MAC>` | Personal Area Networking – PAN client, event-driven `monitor`, & multi-role server (`server-reg --role nap --role gn` / `--all` / `--authorize`) |
 | `network-enum [--adapter hci0] [--json] [--all-devices]` | Enumerate PAN capability across adapters (`NetworkServer1`) and devices (`Network1` / PAN UUIDs) |
-| `classic-spp register\|unregister\|status [--channel N] [--auth/--no-auth]` | SPP serial port profile registration |
+| `classic-spp register\|unregister\|status [--channel N] [--auth/--no-auth] [--uuid UUID] [--at] [--personality FILE]` | SPP serial port profile registration; `--at` answers incoming RFCOMM with an AT-command personality (§6.1), `--personality` loads a JSON personality, `--uuid` overrides the advertised service UUID |
+| `classic-opp-server start\|status [--capture-dir DIR] [--duration N]` | **Deployable** OBEX Object Push *receive* server (obexd `Agent1`); accepts inbound pushes, stores them under `captures/<yyyymmdd>/` with sha256, and logs each transfer (§6.2) |
+| `l2cap-listen <PSM> [--duration N]` | Raw L2CAP **listener**: accepts inbound connections on a PSM, captures the first payload, and logs the peer (§6.3) |
+| `l2cap-connect <MAC> <PSM> [--data hex:…\|text] [--security low\|medium\|high]` | Raw L2CAP client connect (optionally send a payload) (§6.3) |
+| `events list [--protocol P] [--kind K] [--limit N] [--path FILE]` | Inspect the captured inbound-event JSONL log (adapter-independent; use global `--json` before the subcommand for structured output) (§6.5) |
 | `connect-profile <MAC> <UUID> [--disconnect]` | Connect/disconnect a specific Bluetooth profile by UUID |
 | `classic-sync <MAC> get\|put [--location int\|sim1]` | IrMC Synchronization – download/upload phonebook |
 | `classic-bip <MAC> props\|get\|thumb <handle>` | Basic Imaging Profile – image properties / download / thumbnail [experimental] |
-| Raw OBEX over RFCOMM (design doc) | ✅ |
-| L2CAP raw channel access (design doc) | ✅ |
+| Raw OBEX over RFCOMM (`protocols/obex.py`) | ✅ implemented |
+| L2CAP raw channel access (`protocols/l2cap.py`) | ✅ implemented |
 | Debug Mode: `csdp <MAC> [--connectionless]` | SDP discovery without full connection (connectionless mode with l2ping reachability check) |
 | Debug Mode: `pbap [options]` | Interactive PBAP phonebook dumps from connected Classic devices |
 | Debug Mode: `copen` / `csend` / `crecv` / `craw` | RFCOMM data-exchange commands (open socket, send, receive, interactive session) |
@@ -60,57 +214,104 @@ sudo systemctl enable --now bluetooth-obexd.service
 | Debug Mode: `cprofiles` | List `Device1.UUIDs` with resolved names |
 | Debug Mode: `cprofile connect\|disconnect <UUID>` | Connect/disconnect a specific profile by UUID |
 | Debug Mode: `cspp register\|unregister\|status [--auth/--no-auth]` | SPP serial port profile – incoming connections feed `csend`/`crecv` |
+| Debug Mode: `l2listen <PSM> [--duration N]` / `l2open <MAC> <PSM> [--data …] [--security …]` | Raw L2CAP listener / client (twins of `l2cap-listen`/`l2cap-connect`, §6.3) |
 | Debug Mode: `csync get\|put [--location int\|sim1]` | IrMC Synchronization – download/upload phonebook |
 | Debug Mode: `cbip props\|get\|thumb <handle>` | Basic Imaging Profile [experimental] |
 
-Adapter selection via `--adapter hciN` (default `hci0`; there is no global `--hci` flag) is available on the scanning, connection, enumeration, RFCOMM, ping, and network subcommands — `classic-scan`, `classic-enum`, `classic-connect`, `classic-ping`, `classic-rfcomm`, `network-enum`, `classic-pan monitor`, `hid-info`, and `connect-profile`. It is **not** exposed on the OBEX/profile-operation subcommands (`classic-pbap`, `classic-map`, `classic-opp`, `classic-ftp`, `classic-sync`, `classic-bip`, `classic-spp`) or on `classic-pan connect|disconnect|status`, which use the default adapter.
-Run `python -m bleep.cli --help` for details.
+Adapter selection via `--adapter hciN` (default `hci0`; there is no global `--hci` flag) is available on the scanning, connection, enumeration, RFCOMM, ping, network, and SPP subcommands — `classic-scan`, `classic-enum`, `classic-connect`, `classic-ping`, `classic-rfcomm`, `network-enum`, `classic-pan monitor`, `hid-info`, `connect-profile`, and `classic-spp register` (pins the HFP (e)SCO/RFCOMM link onto the chosen controller). On the OBEX/profile-operation subcommands it is exposed on `classic-pbap`, `classic-map`, `classic-opp` (send/pull/exchange + `opp-server start`), `classic-ftp`, `classic-sync`, and `classic-bip` (where it pins the local controller for the **raw** `--transport rfcomm`/`l2cap` path); `classic-pan connect|disconnect|status` use the default adapter.
+Run `bleep --help` for details.
 
 ### 2.1  Scan example
 ```bash
 # Simple
-python -m bleep.cli classic-scan
+bleep classic-scan
 
 # With discovery filters (BlueZ ≥5.55)
-python -m bleep.cli classic-scan --uuid 112f,110b --rssi -65 --timeout 8
+bleep classic-scan --uuid 112f,110b --rssi -65 --timeout 8
 #  └─ only show devices advertising **PBAP (0x112f)** or **A2DP (0x110b)** and stronger than –65 dBm
 # Path-loss filter (BlueZ ≥5.59)
-python -m bleep.cli classic-scan --pathloss 70 --timeout 6
+bleep classic-scan --pathloss 70 --timeout 6
 # With debug output
-python -m bleep.cli classic-scan --debug
+bleep classic-scan --debug
+
+# Limited (LIAC) inquiry: also flag devices in a pairing window
+bleep classic-scan --limited --timeout 20
 ```
 Output columns: MAC | Name | RSSI | Class | Flags (Paired/Trusted…).
+
+`classic-scan` reports what the chosen `--adapter` discovered: results are **scoped to that
+controller** (one row per device, with that adapter's own cached name). On a multi-adapter host this
+avoids surfacing other controllers' separate — and sometimes stale — `Device1` cache objects for the
+same address (which could otherwise list a device several times under conflicting names). For an
+active, attributed sweep across several antennas, use `survey --collector hciN:transport` instead,
+which is the purpose-built multi-antenna tool (per-antenna `seen_by`, coverage/triangulation).
+
+**Inquiry Access Codes (`--limited`).** A plain `classic-scan` issues a **general**
+inquiry (GIAC `0x9E8B33`) and records each responder with `discoverable_mode=general`
+in the observation DB (schema v25). Adding `--limited` additionally issues a raw-HCI
+**limited** inquiry (LIAC `0x9E8B00`) to identify devices that are *limited-discoverable
+right now* — typically because they just entered **pairing mode** — and records them as
+`discoverable_mode=limited` (a high-value recon signal; shown in `db show`). The LIAC
+inquiry needs `CAP_NET_RAW`/root + libbluetooth and degrades gracefully (logs a notice,
+no-op) otherwise. See the [Bluetooth addressing reference](bluetooth_addressing.md) for
+GIAC/LIAC details. Note: a limited-discoverable device also answers GIAC, so without
+`--limited` it is recorded as `general`.
 
 ### 2.2  Service enumeration example
 ```bash
 # Basic enumeration
-python -m bleep.cli classic-enum 14:89:FD:31:8A:7E
+bleep classic-enum AA:BB:CC:DE:00:09
 
 # With debug output (shows enhanced SDP attributes)
-python -m bleep.cli classic-enum 14:89:FD:31:8A:7E --debug
+bleep classic-enum AA:BB:CC:DE:00:09 --debug
 
 # With connectionless mode (l2ping reachability check before SDP query)
-python -m bleep.cli classic-enum 14:89:FD:31:8A:7E --connectionless
+bleep classic-enum AA:BB:CC:DE:00:09 --connectionless
 
 # Combined: debug + connectionless
-python -m bleep.cli classic-enum 14:89:FD:31:8A:7E --debug --connectionless
+bleep classic-enum AA:BB:CC:DE:00:09 --debug --connectionless
 
 # With version information (shows vendor/product IDs, profile versions, HCI/LMP versions)
-python -m bleep.cli classic-enum 14:89:FD:31:8A:7E --version-info
+bleep classic-enum AA:BB:CC:DE:00:09 --version-info
 
 # All flags combined
-python -m bleep.cli classic-enum 14:89:FD:31:8A:7E --debug --connectionless --version-info
+bleep classic-enum AA:BB:CC:DE:00:09 --debug --connectionless --version-info
 
 # With comprehensive SDP analysis (protocol analysis, version inference, anomaly detection)
-python -m bleep.cli classic-enum 14:89:FD:31:8A:7E --analyze
+bleep classic-enum AA:BB:CC:DE:00:09 --analyze
 
 # Combined: all analysis features
-python -m bleep.cli classic-enum 14:89:FD:31:8A:7E --debug --version-info --analyze
+bleep classic-enum AA:BB:CC:DE:00:09 --debug --version-info --analyze
+
+# Cross-query multiple SDP request patterns + flag request-pattern-dependent records
+bleep classic-enum AA:BB:CC:DE:00:09 --sdp-cross-query
 ```
+
+**SDP cross-query (`--sdp-cross-query`) — detecting anti-enumeration.** A well-behaved device returns
+the same services however you ask; some devices (notably BlueZ-emulated honeypots) return a *different*
+record set depending on the SDP **request pattern**. `--sdp-cross-query` issues several patterns over the
+native L2CAP SDP client and reports **which pattern returned which record** (`found_by`) plus per-record
+**discrepancies** (records returned by only some patterns):
+
+- `browse-root` — ServiceSearchAttribute (0x06) searching Public Browse Root `0x1002` (what `sdptool
+  browse` does).
+- `l2cap` — ServiceSearchAttribute (0x06) searching L2CAP `0x0100` (every transport-bearing record;
+  catches services not attached to the browse group — common on accessories, legitimate).
+- `rfcomm` — ServiceSearchAttribute (0x06) searching RFCOMM `0x0003`.
+- `handle-walk` — **bare** ServiceAttribute (0x04) over a contiguous service-record-handle range with **no
+  search** (what `sdptool records` does). This reaches records at handles that every ServiceSearch
+  deliberately omits.
+
+A record appearing under `handle-walk` but **missing from** `browse-root`/`l2cap` is a strong
+anti-enumeration tell: it is reachable only by direct handle read and is hidden from normal discovery.
+A record missing only from `rfcomm` (e.g. a DeviceID 0x1200 with no transport) is a benign, expected
+difference. This complements `--sdp-source merge`, which instead unions across discovery *tools*
+(D-Bus / native / sdptool) with field-level provenance. Both are additive — the default SDP path is
+unchanged.
 
 Typical output (formatted SDP records are always shown):
 ```
-[+] Found 5 SDP record(s) for 14:89:FD:31:8A:7E
+[+] Found 5 SDP record(s) for AA:BB:CC:DE:00:09
 
 SDP Records:
 ================================================================================
@@ -185,6 +386,40 @@ with a name resolved from its UUID databases via
 `0x1116`, `0x112F`, …) that `sdptool` typically emits, e.g.
 `UUID: 0x110E (A/V Remote Control)`.
 
+### Native SDP discovery (no sdptool)
+
+BLEEP speaks SDP **natively** over a raw L2CAP channel — it does not depend on the
+deprecated `sdptool` binary. A connection-oriented L2CAP channel on **PSM 0x0001** carries
+**ServiceSearchAttributeRequest/Response** PDUs; BLEEP searches by **UUID directly** and
+parses the full data-element response (16- and 128-bit UUIDs, every attribute, continuation
+state). It is unprivileged (SDP is pre-authentication) and originates from the selected
+`--adapter`.
+
+| Flag | Effect |
+|------|--------|
+| `classic-enum <MAC> --sdp-source native` | Force the native L2CAP SDP client |
+| `classic-enum <MAC> --sdp-source auto` (default) | D-Bus fast-path → **native** → sdptool fallback |
+| `classic-enum <MAC> --sdp-source merge` | Union D-Bus + native + sdptool with per-field provenance |
+| `classic-enum <MAC> --sdp-parity` | Compare native vs `sdptool browse` record/field-by-field; prints a `native_lossless` verdict (exit 0 lossless / 2 otherwise) |
+
+The native client **fixes a long-standing bug** in channel lookup: `discover_service_channel()`
+previously fed a raw hex UUID to `sdptool search`, which only accepts service *keywords*
+(HF/HS/…) and so always returned `None`; it now does a native UUID search first. On devices
+that do not register their services under the public browse group (common for accessories /
+headsets — which `sdptool browse` also misses), the native union (`PublicBrowseRoot` +
+`L2CAP`) still finds them, so native discovery can **exceed** sdptool.
+
+> **Provenance.** The SDP byte framing is re-implemented from the documented layout in the
+> **Bluetooth Core Specification, Vol 3, Part B (SDP)** — data elements §3.3, PDU header §4.2,
+> ServiceSearchAttributeRequest/Response §4.7, continuation state §4.3 — and Assigned Numbers
+> (SDP PSM `0x0001`, PublicBrowseRoot `0x1002`). Reference implementations consulted (documented
+> layout, not copied): BlueZ `lib/sdp.c` and pybluez. Implementation: `ble_ops/classic/sdp_native.py`.
+
+> **Retiring sdptool.** sdptool is **kept** as a fallback/merge source. Making native the
+> *only* default path is gated on an operator parity campaign — running `--sdp-parity` across
+> **dozens of devices** and confirming `native_lossless=True` on each — so no information is
+> lost on any device class.
+
 ### Vendor-Specific / Proprietary SDP Services
 
 SDP enumeration may discover services that are **not** part of the Bluetooth SIG
@@ -236,7 +471,7 @@ tablets, watches).  Likely coordinates:
 - Not present in the Bluetooth SIG assigned numbers, BlueZ source, or any
   public Samsung SDK documentation.  Entirely proprietary.
 
-**Live SDP record** (captured from SAMSUNG-SM-G891A / `E4:FA:ED:83:D8:47`):
+**Live SDP record** (captured from SAMSUNG-SM-G891A / `AA:BB:CC:DD:EE:F2`):
 ```
 Record 13:
   Name        : IcService_New
@@ -266,9 +501,12 @@ from the connectionless query, making it useful for reconnaissance even when
 devices are not available for full connection.
 
 **Reachability Check (`--connectionless` flag):** When enabled, BLEEP verifies device
-reachability using `l2ping` before attempting SDP queries. This provides:
-- **Faster failure detection** – l2ping typically completes in ~13 seconds vs. potential 30+ second SDP timeout
+reachability before attempting SDP queries, via `classic_l2ping`. As of the native-l2ping
+work this uses a **native, unprivileged** L2CAP connect-probe to SDP PSM 1 by default (no
+`CAP_NET_RAW`/root) — the BlueZ `l2ping` binary remains selectable as a backend. This provides:
+- **Faster failure detection** – the probe completes well before a potential 30+ second SDP timeout
 - **Better error messages** – Distinguishes unreachable devices from SDP-specific failures
+- **No root requirement** – the default connect-probe needs no elevated capability
 - **Improved reconnaissance workflow** – Quickly identify which devices are actually reachable before spending time on SDP queries
 
 **Version Information (`--version-info` flag):** When enabled, BLEEP displays comprehensive
@@ -357,23 +595,23 @@ honeypots / SDP servers that answer inconsistently.
 
 ```bash
 # Union every SDP source and expose cross-source disagreements
-python -m bleep.cli classic-enum 14:89:FD:31:8A:7E --sdp-source merge --analyze
+bleep classic-enum AA:BB:CC:DE:00:09 --sdp-source merge --analyze
 ```
 
 **Where do the UUIDs come from?**  Use the 16-bit or 128-bit Service Class UUID
 advertised by the remote device (shown in the *Output* column of `classic-enum`)
-or consult the SIG Assigned Numbers list.  BLEEP bundles a YAML copy under
-`References/service_uuids.yaml`; the raw text is shipped in
-`workDir/BlueZDocs/assigned-numbers.txt` for quick lookup.
+or consult the SIG Assigned Numbers list.  BLEEP's canonical copy lives in the
+`bt_ref` package (`bt_ref/uuids.py`, generated by `bt_ref/update_ble_uuids.py`
+from the upstream Bluetooth SIG Assigned Numbers).
 
 Example: PBAP-PSE advertises Service Class UUID `0x112f` → pass `--uuid 112f`.
 
 ### 2.3  Phone-book dump
 ```bash
-python -m bleep.cli classic-pbap 14:89:FD:31:8A:7E --out /tmp/phone.vcf
+bleep classic-pbap AA:BB:CC:DE:00:09 --out /tmp/phone.vcf
 # If the phone shows an authorisation prompt use --auto-auth to register a
 # temporary OBEX agent that auto-accepts:
-python -m bleep.cli classic-pbap 14:89:FD:31:8A:7E --out /tmp/phone.vcf --auto-auth
+bleep classic-pbap AA:BB:CC:DE:00:09 --out /tmp/phone.vcf --auto-auth
 ```
 Flow:
 1. Create `org.bluez.obex.Client1` session with Target =`"PBAP"`.
@@ -401,8 +639,8 @@ The debug mode (`python -m bleep debug`) includes a `csdp` command for SDP disco
 python -m bleep debug
 
 # Regular SDP discovery (no connection required)
-BLEEP-DEBUG> csdp 14:89:FD:31:8A:7E
-[*] Performing SDP discovery for 14:89:FD:31:8A:7E...
+BLEEP-DEBUG> csdp AA:BB:CC:DE:00:09
+[*] Performing SDP discovery for AA:BB:CC:DE:00:09...
 [+] Found 5 SDP record(s)
 
 SDP Records:
@@ -426,15 +664,15 @@ Service Map (5 service(s)):
   ...
 
 # Connectionless mode with l2ping reachability check
-BLEEP-DEBUG> csdp 14:89:FD:31:8A:7E --connectionless
-[*] Performing connectionless SDP discovery for 14:89:FD:31:8A:7E...
+BLEEP-DEBUG> csdp AA:BB:CC:DE:00:09 --connectionless
+[*] Performing connectionless SDP discovery for AA:BB:CC:DE:00:09...
 [*] Checking reachability via l2ping (count=3, timeout=13s)...
 [+] Found 5 SDP record(s)
 ...
 
 # Custom l2ping parameters
-BLEEP-DEBUG> csdp 14:89:FD:31:8A:7E --connectionless --l2ping-count 5 --l2ping-timeout 20
-[*] Performing connectionless SDP discovery for 14:89:FD:31:8A:7E...
+BLEEP-DEBUG> csdp AA:BB:CC:DE:00:09 --connectionless --l2ping-count 5 --l2ping-timeout 20
+[*] Performing connectionless SDP discovery for AA:BB:CC:DE:00:09...
 [*] Checking reachability via l2ping (count=5, timeout=20s)...
 [+] Found 5 SDP record(s)
 ...
@@ -442,9 +680,9 @@ BLEEP-DEBUG> csdp 14:89:FD:31:8A:7E --connectionless --l2ping-count 5 --l2ping-t
 
 **Command Options:**
 - `<MAC>` – Target MAC address (required)
-- `--connectionless` – Verify device reachability via l2ping before SDP query (faster failure detection)
-- `--l2ping-count <N>` – Number of l2ping echo requests (default: 3)
-- `--l2ping-timeout <N>` – Seconds to wait for l2ping (default: 13)
+- `--connectionless` – Verify device reachability before the SDP query (faster failure detection). Uses the **native, unprivileged** `classic_l2ping` connect-probe to SDP PSM 1 by default (no root); the BlueZ `l2ping` binary stays selectable as a backend.
+- `--l2ping-count <N>` – Number of reachability probes to average (default: 3)
+- `--l2ping-timeout <N>` – Per-probe timeout in seconds (default: 13)
 
 **Benefits of Connectionless Mode:**
 - **Faster failure detection** – Unreachable devices detected in ~13 seconds vs. 30+ seconds for SDP timeout
@@ -454,7 +692,7 @@ BLEEP-DEBUG> csdp 14:89:FD:31:8A:7E --connectionless --l2ping-count 5 --l2ping-t
 
 **Error Handling:**
 - If device is unreachable in connectionless mode, provides clear error message and skips SDP query
-- If l2ping is unavailable, falls back to regular SDP discovery with warning
+- If the reachability helper is unavailable, falls back to regular SDP discovery with warning
 - Detailed error reporting for debugging
 
 ### 2.5  Debug Mode PBAP Command
@@ -470,32 +708,32 @@ The debug mode (`python -m bleep debug`) now includes a `pbap` command for inter
 ```bash
 # Start debug mode and connect to Classic device
 python -m bleep debug
-BLEEP-DEBUG> cconnect 14:89:FD:31:8A:7E
-[+] Connected to 14:89:FD:31:8A:7E – 5 RFCOMM services
+BLEEP-DEBUG> cconnect AA:BB:CC:DE:00:09
+[+] Connected to AA:BB:CC:DE:00:09 – 5 RFCOMM services
 
 # Basic PBAP dump (PB repository only)
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> pbap
-[+] Starting PBAP dump for 14:89:FD:31:8A:7E (repos: PB, format: vcard21)...
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> pbap
+[+] Starting PBAP dump for AA:BB:CC:DE:00:09 (repos: PB, format: vcard21)...
 [+] PBAP dump successful
 [+] Saved PB → /tmp/1489fd318a7e_PB.vcf (1234 lines, 45 entries)
 
 # Multiple repositories
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> pbap --repos PB,ICH,OCH
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> pbap --repos PB,ICH,OCH
 [+] Saved PB → /tmp/1489fd318a7e_PB.vcf (1234 lines, 45 entries)
 [+] Saved ICH → /tmp/1489fd318a7e_ICH.vcf (567 lines, 12 entries)
 [+] Saved OCH → /tmp/1489fd318a7e_OCH.vcf (890 lines, 23 entries)
 
 # Custom output file (single repository only)
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> pbap --out /tmp/my_phonebook.vcf
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> pbap --out /tmp/my_phonebook.vcf
 [+] Saved PB → /tmp/my_phonebook.vcf (1234 lines, 45 entries)
 
 # With auto-authentication and extended watchdog
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> pbap --auto-auth --watchdog 15
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> pbap --auto-auth --watchdog 15
 [+] PBAP dump successful
 [+] Saved PB → /tmp/1489fd318a7e_PB.vcf (1234 lines, 45 entries)
 
 # vCard 3.0 format
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> pbap --format vcard30
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> pbap --format vcard30
 [+] Saved PB → /tmp/1489fd318a7e_PB.vcf (1456 lines, 45 entries)
 ```
 
@@ -518,11 +756,20 @@ BLEEP-DEBUG[14:89:FD:31:8A:7E]> pbap --format vcard30
 - If OBEX service unavailable, provides instructions to start `bluetooth-obexd`
 - Detailed D-Bus error reporting for debugging
 
-### 2.6  Reachability test (l2ping)
+### 2.6  Reachability test (native L2CAP / l2ping)
 ```bash
-python -m bleep.cli classic-ping 14:89:FD:31:8A:7E --count 5
+bleep classic-ping AA:BB:CC:DE:00:09 --count 5
 # → prints average RTT or error if device not reachable
-# (may need sudo on some distros because *l2ping* requires CAP_NET_RAW)
+# Default backend is a NATIVE, UNPRIVILEGED L2CAP connect-probe to SDP PSM 1 (no root).
+
+# Native raw L2CAP echo (true RTT; needs CAP_NET_RAW):
+bleep classic-ping AA:BB:CC:DE:00:09 --echo
+
+# Original BlueZ l2ping binary (kept selectable; needs CAP_NET_RAW):
+bleep classic-ping AA:BB:CC:DE:00:09 --backend l2ping
+
+# Pin the source controller on a multi-adapter host:
+bleep classic-ping AA:BB:CC:DE:00:09 --adapter hci1
 ```
 
 ### 2.7  RFCOMM Data Exchange (Debug Mode)
@@ -533,21 +780,26 @@ dedicated data socket, separate from the keep-alive socket (`ckeep`).
 #### `copen` – Open / close the data socket
 
 ```bash
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> copen 18        # by channel number
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> copen --svc SPP  # by service name
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> copen --first    # first available
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> copen --status   # check status
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> copen --close    # close
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> copen 18        # by channel number
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> copen --svc SPP  # by service name
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> copen --first    # first available
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> copen --status   # check status
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> copen --close    # close
 ```
 
 #### `csend` – Send data over RFCOMM
 
 ```bash
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> csend str:AT+COPS?
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> csend hex:4f4b0d0a
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> csend file:/tmp/payload.bin
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> csend Hello World
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> csend at:AT+COPS?      # AT command: 'at:' appends the trailing CR (0x0D) the AG needs
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> csend hex:41542b434f50533f0d   # same line as raw hex (…0d = CR)
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> csend str:AT+COPS?     # raw UTF-8, NO trailing CR — most AGs ignore it; prefer at:
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> csend file:/tmp/payload.bin
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> csend Hello World
 ```
+
+> For driving AT interactively you can also use the higher-level `chfp` command group (`chfp at`,
+> `chfp slc`, `chfp probe`, `chfp resolve`, `chfp record`, `chfp save`) which frames the CR and records
+> the transcript for you — see [Debug mode](debug_mode.md) and [AT enumeration](at_enumeration.md).
 
 Supports the same value formats as the BLE `write` command (`hex:`, `str:`,
 `file:`, `uint8:`, etc.).  If no data socket is open, falls back to the
@@ -556,19 +808,19 @@ keep-alive socket with a warning.
 #### `crecv` – Receive data from RFCOMM
 
 ```bash
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> crecv                  # 5s default timeout
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> crecv --timeout 10      # custom timeout
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> crecv --size 1024       # max buffer
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> crecv --hex             # force hex dump
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> crecv --save /tmp/rx.bin
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> crecv                  # 5s default timeout
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> crecv --timeout 10      # custom timeout
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> crecv --size 1024       # max buffer
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> crecv --hex             # force hex dump
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> crecv --save /tmp/rx.bin
 ```
 
 #### `craw` – Interactive RFCOMM session
 
 ```bash
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> craw 18          # opens channel 18
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> craw --first     # first available
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> craw --hex       # hex-dump incoming
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> craw 18          # opens channel 18
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> craw --first     # first available
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> craw --hex       # hex-dump incoming
 ```
 
 Opens a bidirectional interactive session: a background reader thread prints
@@ -582,10 +834,10 @@ Send files to or pull business cards from a connected Classic device via the
 OBEX Object Push Profile (UUID `0x1105`).
 
 ```bash
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> copp send /tmp/photo.jpg
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> copp send /tmp/photo.jpg
 [+] OPP send complete: 12345/12345 bytes transferred
 
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> copp pull /tmp/card.vcf
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> copp pull /tmp/card.vcf
 [+] Business card saved → /tmp/card.vcf
 ```
 
@@ -605,41 +857,41 @@ Message Access Profile (UUIDs `0x1132` / `0x1134`).
 
 ```bash
 # List message folders
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap folders
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cmap folders
 
 # Quick 1-message probe of all folders
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap peek
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cmap peek
 
 # List messages in a folder (with optional pagination)
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap list telecom/msg/inbox
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap list telecom/msg/inbox --count 10 --offset 0
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cmap list telecom/msg/inbox
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cmap list telecom/msg/inbox --count 10 --offset 0
 
 # Download a specific message
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap get 12345 /tmp/msg.txt
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cmap get 12345 /tmp/msg.txt
 
 # Push / send a message (must be in bMessage format)
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap push /tmp/outgoing.bmsg
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap push /tmp/outgoing.bmsg telecom/msg/draft
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cmap push /tmp/outgoing.bmsg
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cmap push /tmp/outgoing.bmsg telecom/msg/draft
 
 # Download all messages from every folder
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap download-all
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap download-all /tmp/dump --folders telecom/msg/inbox,telecom/msg/sent --count 50
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cmap download-all
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cmap download-all /tmp/dump --folders telecom/msg/inbox,telecom/msg/sent --count 50
 
 # Push all .bmsg files in a directory
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap push-all /tmp/dump/
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap push-all /tmp/dump/ telecom/msg/outbox --dry-run
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cmap push-all /tmp/dump/
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cmap push-all /tmp/dump/ telecom/msg/outbox --dry-run
 
 # Trigger inbox synchronisation
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap inbox
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cmap inbox
 
 # View message properties
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap props 12345
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cmap props 12345
 
 # Mark as read / unread
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap read 12345 true
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cmap read 12345 true
 
 # Mark as deleted / undeleted
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap delete 12345
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cmap delete 12345
 ```
 
 **Prerequisites:** same as OPP.  MAP service detection is automatic.
@@ -673,7 +925,7 @@ Monitor incoming message notifications in real-time via D-Bus
 
 ```
 # Start monitoring (debug mode – runs in background)
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap monitor start
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cmap monitor start
 
 # Notifications appear as they arrive:
 # [MNS] /org/bluez/obex/session1/message42
@@ -682,30 +934,30 @@ BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap monitor start
 #       Sender: +1234567890
 
 # Stop monitoring
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap monitor stop
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cmap monitor stop
 ```
 
 CLI equivalent (blocks until Ctrl+C):
 
 ```bash
-python -m bleep.cli classic-map AA:BB:CC:DD:EE:FF monitor
+bleep classic-map AA:BB:CC:DD:EE:FF monitor
 ```
 
 #### Metadata Queries
 
 ```
 # List message types supported by the remote device
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap types
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cmap types
 
 # List available filter fields for message listing
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap fields
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cmap fields
 ```
 
 CLI equivalents:
 
 ```bash
-python -m bleep.cli classic-map AA:BB:CC:DD:EE:FF types
-python -m bleep.cli classic-map AA:BB:CC:DD:EE:FF fields
+bleep classic-map AA:BB:CC:DD:EE:FF types
+bleep classic-map AA:BB:CC:DD:EE:FF fields
 ```
 
 **Note:** MNS monitoring requires `PyGObject` (`python3-gi`) for the GLib
@@ -720,18 +972,18 @@ one.
 
 ```
 # Discover MAS instances via SDP
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap instances
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cmap instances
   Channel   4  MAP SMS  (UUID 0x1132)
   Channel  10  MAP Email  (UUID 0x1132)
 
 # Target the email MAS instance
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cmap --instance 10 folders
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cmap --instance 10 folders
 ```
 
 ```bash
 # CLI equivalents
-python -m bleep.cli classic-map AA:BB:CC:DD:EE:FF instances
-python -m bleep.cli classic-map AA:BB:CC:DD:EE:FF --instance 10 folders
+bleep classic-map AA:BB:CC:DD:EE:FF instances
+bleep classic-map AA:BB:CC:DD:EE:FF --instance 10 folders
 ```
 
 Under the hood, `--instance` passes the RFCOMM channel as the `Channel` byte
@@ -745,29 +997,29 @@ Transfer Profile (UUID `0x1106`, `org.bluez.obex.FileTransfer1`).
 
 ```
 # List current remote folder
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cftp ls
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cftp ls
 
 # List a specific path (navigates from root)
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cftp ls Photos/2024
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cftp ls Photos/2024
 
 # Navigate to a folder (session-scoped, single-operation)
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cftp cd Documents
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cftp cd Documents
 
 # Download a file
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cftp get report.pdf /tmp/report.pdf
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cftp get report.pdf /tmp/report.pdf
 
 # Upload a file
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cftp put /tmp/notes.txt
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cftp put /tmp/notes.txt
 
 # Create a folder
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cftp mkdir NewFolder
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cftp mkdir NewFolder
 
 # Delete a file or folder
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cftp rm oldfile.txt
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cftp rm oldfile.txt
 
 # Copy/move on remote
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cftp cp source.txt backup.txt
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cftp mv temp.dat final.dat
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cftp cp source.txt backup.txt
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cftp mv temp.dat final.dat
 ```
 
 **Prerequisites:** same as OPP.  FTP service detection (UUID `0x1106`) is automatic.
@@ -786,34 +1038,34 @@ Supported roles: `nap` (Network Access Point – internet sharing), `panu`
 
 ```
 # Connect to a paired device as NAP client
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cpan connect nap
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cpan connect nap
 [+] PAN connected – interface bnep0
 
 # Check connection status
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cpan status
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cpan status
 
 # Disconnect
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cpan disconnect
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cpan disconnect
 
 # Register as a PAN server (accepts incoming connections)
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cpan server register nap pan0
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cpan server register nap pan0
 
 # Unregister server
-BLEEP-DEBUG[14:89:FD:31:8A:7E]> cpan server unregister nap
+BLEEP-DEBUG[AA:BB:CC:DE:00:09]> cpan server unregister nap
 ```
 
 ```bash
 # CLI equivalents
-python -m bleep.cli classic-pan connect AA:BB:CC:DD:EE:FF --role nap
-python -m bleep.cli classic-pan status AA:BB:CC:DD:EE:FF
-python -m bleep.cli classic-pan disconnect AA:BB:CC:DD:EE:FF
-python -m bleep.cli classic-pan server-reg --role nap --bridge pan0
-python -m bleep.cli classic-pan server-unreg --role nap
+bleep classic-pan connect AA:BB:CC:DD:EE:FF --role nap
+bleep classic-pan status AA:BB:CC:DD:EE:FF
+bleep classic-pan disconnect AA:BB:CC:DD:EE:FF
+bleep classic-pan server-reg --role nap --bridge pan0
+bleep classic-pan server-unreg --role nap
 
 # Host several PAN roles on one bridge (repeatable --role, or --all = nap+gn+panu)
-python -m bleep.cli classic-pan server-reg --role nap --role gn --bridge pan0
-python -m bleep.cli classic-pan server-reg --all --bridge pan0
-python -m bleep.cli classic-pan server-unreg --all
+bleep classic-pan server-reg --role nap --role gn --bridge pan0
+bleep classic-pan server-reg --all --bridge pan0
+bleep classic-pan server-unreg --all
 ```
 
 > **Multi-role server (v3.x).** `server-reg` registers one or more PAN roles on a
@@ -861,6 +1113,15 @@ A Linux bridge interface (e.g. `pan0`) may need to be created before serving.
 >   `Device1.ConnectProfile(<pan-uuid>)`**, which drives BlueZ's SDP probe +
 >   profile registration, then reads back the resulting interface.  Disable with
 >   `--no-fallback`.
+> * **No `Network1` interface (`UnknownMethod`, v3.6.32):** BlueZ instantiates
+>   `org.bluez.Network1` on a device object **only** when the peer advertises a PAN
+>   role (NAP/GN/PANU) in SDP. A device that advertises **no** reachable PAN role —
+>   or a **decoy** PAN UUID with no service behind it (observed on the lab honeypot
+>   `D8:3A:DD:0B:69:B9`, whose PAN/NAP is a connection-level decoy) — makes
+>   `Connect()` raise `org.freedesktop.DBus.Error.UnknownMethod`. BLEEP now maps this
+>   to an actionable `NotSupportedError` ("no Network1 interface — the device
+>   advertises no reachable PAN role in SDP") instead of a raw D-Bus error, which
+>   also lets the `ConnectProfile` fallback above engage.
 > * All PAN D-Bus failures now surface as mapped `BLEEPError` types (consistent
 >   with the rest of BLEEP) rather than bare `RuntimeError`.
 
@@ -908,10 +1169,10 @@ adapters expose `NetworkServer1` (PAN NAP/GN hosting) and which devices expose
 `Network1` and/or advertise PAN role UUIDs (PANU/NAP/GN).
 
 ```bash
-python -m bleep.cli network-enum                 # human-readable
-python -m bleep.cli network-enum --json          # machine-readable
-python -m bleep.cli network-enum --adapter hci0  # restrict to one adapter
-python -m bleep.cli network-enum --all-devices   # include non-network devices
+bleep network-enum                 # human-readable
+bleep network-enum --json          # machine-readable
+bleep network-enum --adapter hci0  # restrict to one adapter
+bleep network-enum --all-devices   # include non-network devices
 ```
 
 The same discovery is exposed programmatically as
@@ -931,8 +1192,8 @@ by subscribing to the `PropertiesChanged` signal — **no polling**. Each change
 is printed and persisted to the observation DB; runs until Ctrl-C (or `--timeout`).
 
 ```bash
-python -m bleep.cli classic-pan monitor 98:3B:8F:EF:FE:EC            # until Ctrl-C
-python -m bleep.cli classic-pan monitor 98:3B:8F:EF:FE:EC --timeout 30
+bleep classic-pan monitor AA:BB:CC:DE:00:1A            # until Ctrl-C
+bleep classic-pan monitor AA:BB:CC:DE:00:1A --timeout 30
 ```
 
 Programmatic core: `bleep.dbuslayer.network.NetworkMonitor` (pure signal-merge in
@@ -952,7 +1213,7 @@ calls, and the agent is unregistered on teardown alongside the server roles.
 # Requires host prerequisites: bnep module + a bridge (pan0)
 sudo modprobe bnep
 sudo ip link add pan0 type bridge 2>/dev/null; sudo ip link set pan0 up
-python -m bleep.cli classic-pan server-reg --role nap --bridge pan0 --authorize
+bleep classic-pan server-reg --role nap --bridge pan0 --authorize
 ```
 
 #### 2.11.4  Scripted PAN peer harness & order of operations
@@ -1011,9 +1272,9 @@ BLEEP-DEBUG> cspp unregister
 
 ```bash
 # CLI – register and block until Ctrl+C (prints received data to stdout)
-python -m bleep.cli classic-spp register --channel 3
-python -m bleep.cli classic-spp status
-python -m bleep.cli classic-spp unregister
+bleep classic-spp register --channel 3
+bleep classic-spp status
+bleep classic-spp unregister
 ```
 
 **Prerequisites:** `PyGObject` (`python3-gi`) required for the GLib mainloop
@@ -1045,11 +1306,11 @@ BLEEP-DEBUG> csync put /tmp/contacts.vcf --location int
 
 ```bash
 # CLI – download phonebook
-python -m bleep.cli classic-sync AA:BB:CC:DD:EE:FF get --output /tmp/pb.vcf
-python -m bleep.cli classic-sync AA:BB:CC:DD:EE:FF get --location sim1
+bleep classic-sync AA:BB:CC:DD:EE:FF get --output /tmp/pb.vcf
+bleep classic-sync AA:BB:CC:DD:EE:FF get --location sim1
 
 # CLI – upload phonebook
-python -m bleep.cli classic-sync AA:BB:CC:DD:EE:FF put /tmp/contacts.vcf --location int
+bleep classic-sync AA:BB:CC:DD:EE:FF put /tmp/contacts.vcf --location int
 ```
 
 **Prerequisites:** `bluetooth-obexd` must be running.  The target device must
@@ -1080,13 +1341,13 @@ BLEEP-DEBUG> cbip thumb 1000001 /tmp/thumb.jpg
 
 ```bash
 # CLI – image properties
-python -m bleep.cli classic-bip AA:BB:CC:DD:EE:FF props 1000001
+bleep classic-bip AA:BB:CC:DD:EE:FF props 1000001
 
 # CLI – download full image
-python -m bleep.cli classic-bip AA:BB:CC:DD:EE:FF get 1000001 --output /tmp/image.jpg
+bleep classic-bip AA:BB:CC:DD:EE:FF get 1000001 --output /tmp/image.jpg
 
 # CLI – download thumbnail
-python -m bleep.cli classic-bip AA:BB:CC:DD:EE:FF thumb 1000001 --output /tmp/thumb.jpg
+bleep classic-bip AA:BB:CC:DD:EE:FF thumb 1000001 --output /tmp/thumb.jpg
 ```
 
 **Prerequisites:** `bluetooth-obexd --experimental` must be running.  The
@@ -1125,6 +1386,111 @@ phone that advertises SAP.
 
 If you need SIM access you must use AT commands over an RFCOMM serial channel
 (e.g., `craw` → `AT+CRSM` on devices that support it).
+
+---
+
+### 2.16  `classic-gatt` – GATT database over the BR/EDR ATT bearer
+
+Most GATT lives on LE (ATT on the LE L2CAP fixed channel, CID `0x0004`). The Bluetooth
+spec also allows **GATT over BR/EDR**, where ATT is carried on the Classic transport on a
+**fixed L2CAP PSM `0x001F`** (Core Vol 3, Part G §5.4). A BR/EDR-only device can therefore
+publish a full GATT server reachable only over PSM `0x1F` — its SDP advertises GAP/GATT/DIS
+with a `ProtocolDescriptorList` of `[L2CAP PSM 31, ATT]`.
+
+BlueZ folds the standard GAP (Device Name/Appearance), GATT (Service Changed/Database Hash)
+and DIS (PnP ID → Modalias) attributes into **device properties** rather than exposing them
+as `GattCharacteristic1` D-Bus objects, so `gatt-read`/`gatt-write` cannot read this database
+directly, and a non-standard database that BlueZ will not enumerate is invisible to them.
+`classic-gatt` drives ATT itself over PSM `0x1F` and reads the database handle-by-handle:
+
+> **Delineation — `classic-connect` vs `classic-gatt` vs the bearer flags (do not conflate).**
+> These are four distinct capabilities, by design (W-BR1, [3.6.39]):
+>
+> | Entry point | What it does | Layer / transport | Reads GATT? |
+> |---|---|---|---|
+> | `classic-connect <MAC>` | SDP discovery + open an **RFCOMM** socket (profile/serial connectivity) | BR/EDR SDP + RFCOMM | **No** |
+> | `classic-gatt <MAC>` | Drive **ATT** over the Classic transport and read the GATT DB | BR/EDR-ATT, L2CAP **PSM 0x001F** | **Yes** |
+> | `connect <MAC> --bearer bredr` | Thin alias that **routes to `classic-gatt`** (the GATT-over-BR/EDR reader) | BR/EDR-ATT, PSM 0x001F | **Yes** (same as `classic-gatt`) |
+> | `gatt-enum <MAC> --transport bredr` | Same — routes to `classic-gatt` | BR/EDR-ATT, PSM 0x001F | **Yes** |
+>
+> `connect`/`gatt-enum` are **GATT-enumeration verbs** (`shared_impl` `bleep.ble_ops.le.connect`;
+> the registry notes "generic `connect` is BLE/GATT … NOT a Classic op"), so their `--bearer
+> bredr` / `--transport bredr` mean *"enumerate GATT over the BR/EDR-ATT bearer"* — i.e. they
+> delegate to `classic-gatt`. They do **not** duplicate `classic-connect`, which is the
+> SDP+RFCOMM *profile* path and reads no GATT. Pick `classic-connect` to bring up serial/audio
+> profiles; pick `classic-gatt` (or `connect --bearer bredr`) to read a BR/EDR GATT database.
+
+```
+bleep classic-gatt <MAC> [--psm 0x1F] [--security {low,medium,high}] \
+                         [--no-read-values] [--trace] [--report] [--adapter hciX] [--timeout S]
+```
+
+**Read-outcome report + stall resilience (`--report`, W-BO3, `[3.6.41]`).** Some peers withhold a
+protected read by going **silent** (a channel stall) rather than sending an ATT error — the
+OnePlus 15R vendor `bb15` service does exactly this. A naive reader both (a) can't tell a
+non-readable attribute from a gated one, and (b) lets the stall **silently truncate** the rest of
+the database (every later service wrongly shows "0 characteristics"). `classic-gatt` now captures
+each read's outcome (`read_ex` → value / ATT-error-code / stalled) and classifies it with the
+shared `analysis/att_errors.classify_att_read` (`readable` / `no_read_bit` /
+`requires_encryption|authentication|authorization` / `read_not_permitted` / `no_reply` /
+`att_error_0xNN`). It also **reconnects to resume** enumeration past a stalling attribute (both
+service discovery and per-service reads; bounded, liveness-verified). When the peer refuses a
+fresh ATT channel (the OnePlus returns `Errno 107`), it **degrades gracefully** — keeps partial
+results and flags each unreachable service `[channel stalled]` / `[not enumerated]`, **never a
+silent false "0 characteristics".** `--report` prints the per-characteristic category counts, the
+readable-but-withheld/stalled handle list, and any incomplete-service flags. Default output (no
+`--report`) is unchanged.
+
+**DB persistence (`[3.7.0]`).** `classic-gatt` **persists** its enumerated services + characteristics
+to the shared `services`/`characteristics` tables, mirroring the LE `gatt-enum` persistence
+(`modes/classic_gatt._persist`; best-effort, console/JSON output and return code unchanged). This
+makes a BR/EDR-ATT-only peer queryable via `db show`, and — the motivating case — gives a dual-mode
+handset whose GATT lives on BR/EDR-ATT a GATT-UUID **reference under its bonded identity** for
+`db fingerprint` (W-ID2, [`gatt_enumeration.md`](gatt_enumeration.md)): before this, such an
+identity had **zero** service rows and `db fingerprint --bonded-only` returned nothing. The service
+*declarations* persist even when a stall truncates the characteristic reads (so the UUID-set
+fingerprint survives a `bb15`-style stall).
+
+**Seeing the communication.** The full ATT dialog — every PDU sent and received, decoded to a
+readable form (opcode + fields, e.g. `TX ReadByGroupType-Req 0x0001..0xffff type=0x2800` /
+`RX Read-Rsp 5B payload` / `read 0x2a00 @0x0003: 5B = Dingo`), including the peer's own probe
+and our server replies, the MTU outcome, and the per-service milestones — is always written to
+the **debug log** (`~/.local/share/bleep/logs/debug.log`, symlinked at
+`/tmp/bti__logging__debug.txt`). Add **`--trace`** to also print that live dialog to the console
+as it happens, so an operator can watch (and audit) exactly what was exchanged.
+
+It discovers primary services (Read By Group Type), characteristics (Read By Type) and reads
+each readable value; if the server rejects group discovery it falls back to a
+Find-Information sweep + direct reads. Output lists services → characteristics (UUID, value
+handle, properties, decoded value) and any `winbt{…}` found in a value. Defaults: PSM `0x1F`,
+`--security medium` (bonded encryption — pair/trust the device first).
+
+**Why it is bidirectional (and why that matters).** ATT is a *symmetric* protocol: both peers
+run a client and a server on the one channel. Some devices' GATT **client** probes the
+connecting peer on connect — for example an ATT `Read By Type` for *Server Supported Features*
+(`0x2B3A`). A reader that only speaks client→server and ignores those inbound requests stalls
+the channel (the request goes unanswered and the peer stops serving). `classic-gatt` therefore
+runs a **minimal server** alongside its discovery: it answers the peer's Exchange-MTU with an
+MTU response, any other inbound request with an Error "Attribute Not Found", and an Indication
+with a Confirmation — and nothing else. It never writes to the peer's attributes; the header
+line notes `peer-probed` when the device probed back. If a target's GATT appears empty over
+LE/D-Bus but it advertises GATT on BR/EDR, this is the verb that reads it.
+
+**Encryption-gated reads need a bond.** A characteristic whose properties include *Read* can
+still answer `Insufficient Authentication/Encryption` until the BR/EDR link is **encrypted**, so
+an **encrypted bond** (the default `--security medium`; `pair`/`trust` the device first) is what
+turns a gated database readable. This is decisive for a **dual-mode smartphone**: its rich LE
+GATT is advertised over a **non-resolvable NRPA** that BlueZ cannot attach to a stored bond, so
+the *LE* bearer never yields an encrypted read — but the phone serves the **same** database over
+BR/EDR-ATT, and a legitimate classic bond encrypts *that* link and authorizes the reads. Worked
+end-to-end against a OnePlus 15R (2026-11-25): a **phone-initiated** Secure-Connections bond
+(whose LE keys came via **Cross-Transport Key Derivation**) flipped a database that read **0/70**
+over the LE NRPA to **43/67 readable** over BR/EDR-ATT; the residual gated characteristics (the
+OnePlus `bb15` vendor service and the Channel-Sounding/RAS `0x2c1x` chars) need **per-attribute
+authorization** beyond link encryption — expected, not a bond failure. See
+[`bluetooth_addressing.md` §1](bluetooth_addressing.md) (identifying the NRPA phone + the bond
+path) and [`pairing_agent.md` Known Limitation 8](pairing_agent.md) (why the bond must be
+phone-initiated).
 
 ---
 
@@ -1183,6 +1549,11 @@ to raise verbosity.
 * **RFCOMM data exchange** – raw send/recv/interactive session over any RFCOMM channel (debug mode `copen`/`csend`/`crecv`/`craw`).
 * **PAN** – Personal Area Networking client and server via `Network1`/`NetworkServer1` (debug mode `cpan`, CLI `classic-pan`).
 * **SPP** – Serial Port Profile registration via `ProfileManager1`/`Profile1`; incoming connections delivered as RFCOMM sockets (debug mode `cspp`, CLI `classic-spp`).
+* **RFCOMM AT personality** – answer inbound SPP/RFCOMM connections with a configurable AT-command dialog (`classic-spp register --at`; §6.1).
+* **OBEX Object Push receive server** – deployable inbound-push honeypot via obexd `Agent1` (`classic-opp-server`; §6.2).
+* **L2CAP raw listener/connector** – accept/initiate raw L2CAP channels (`l2cap-listen`/`l2cap-connect`; §6.3).
+* **Deployment profiles** – `adapter-config deploy --profile modern|legacy-compat` visibility/discoverability orchestration with preflight (§6.4).
+* **Inbound-event viewer** – `events list` over the JSONL capture log, with protocol/kind filters, tail limit, and optional size rotation (§6.5).
 
 ### Current limitations
 * No automatic OBEX-AUTH support; relies on BlueZ trust settings (though `--auto-auth` flag available for PBAP in CLI and debug mode).
@@ -1194,15 +1565,15 @@ to raise verbosity.
 * ~~**MAP MNS**~~ – implemented in v2.7.7 via `PropertiesChanged` signal monitoring on `Message1` objects (`cmap monitor`, `classic-map monitor`).
 * ~~**MAP multi-instance**~~ – implemented in v2.7.8 via `--instance` flag on `cmap` and `classic-map` (`Channel` byte in `CreateSession`); `cmap instances` / `classic-map instances` for SDP-based discovery.
 * ~~**BIP (Basic Imaging Profile)**~~ – implemented in v2.7.12 (`cbip`, `classic-bip`).  **Experimental** – requires `obexd --experimental`.
-* **Raw OBEX over RFCOMM** – design document complete (`bleep/protocols/obex_design.md`).  Implementation planned for v2.7.13+.  Bypasses `obexd` to implement OBEX protocol directly on top of `classic_rfccomm_open`.
-* **L2CAP raw channel access** – design document complete (`bleep/protocols/l2cap_design.md`).  Implementation planned for v2.7.13+.  Raw data exchange over L2CAP (non-RFCOMM) channels.
+* ~~**Raw OBEX over RFCOMM**~~ – **codec implemented** in `bleep/protocols/obex.py` (`ObexHeader`/`ObexPacket`; see §6). Used by the OPP receive server (§6.2); a raw server state-machine fallback remains gated behind a hardware spike (tracker BP-2b).
+* ~~**L2CAP raw channel access**~~ – **implemented** in `bleep/protocols/l2cap.py` with the `l2cap-listen`/`l2cap-connect` verbs (§6.3).
 * ~~**CLI sub-commands for OPP/MAP/FTP**~~ – implemented in v2.7.6 (`classic-opp`, `classic-map`, `classic-ftp`).
 * ~~**SPP serial port emulation**~~ – implemented in v2.7.10 via `ProfileManager1.RegisterProfile`. Debug: `cspp`; CLI: `classic-spp`.
 * ~~**PAN (Personal Area Networking)**~~ – implemented in v2.7.9 via `Network1` (client) and `NetworkServer1` (server). Debug: `cpan`; CLI: `classic-pan`.
 
 ---
 
-*Last updated: 2026-09-13 (v3.0.0 doc-fidelity pass: scoped the `--adapter` availability statement to the subcommands that actually accept it; corrected the debug `cpan` verb summary to `server-reg`/`server-unreg`; added `classic-connect`, `classic-rfcomm`, `hid-info`, and `classic-opp exchange` to the command table; renumbered the profile sections to remove duplicate §2.8/§2.9 headings — OPP stays §2.8 and MAP stays §2.9, while `cftp`→§2.10, `cpan`→§2.11, `cspp`→§2.12, `csync`→§2.13, `cbip`→§2.14, SAP→§2.15 (active cross-refs in `network_capability_summary.md`, `pan_connection_analysis.md`, and `archive/network_capability_plan.md` updated accordingly; historical `changelog.md`/`todo_tracker.md` entries retain their original numbering). Earlier (2026-07-23): corrected completed-tracker module paths to the nested `bleep/ble_ops/classic/` layout; MAP handle fix, PBAP watchdog 30 s, BIP handle discovery docs, SAP docs)*
+*Last updated: 2026-11-26 (`[3.7.0]`: documented `classic-gatt` DB persistence — the W-ID2 fingerprint reference under a bonded identity; live-validated on-air. 2026-09-13 (v3.0.0 doc-fidelity pass): scoped the `--adapter` availability statement to the subcommands that actually accept it; corrected the debug `cpan` verb summary to `server-reg`/`server-unreg`; added `classic-connect`, `classic-rfcomm`, `hid-info`, and `classic-opp exchange` to the command table; renumbered the profile sections to remove duplicate §2.8/§2.9 headings — OPP stays §2.8 and MAP stays §2.9, while `cftp`→§2.10, `cpan`→§2.11, `cspp`→§2.12, `csync`→§2.13, `cbip`→§2.14, SAP→§2.15 (active cross-refs in `network_capability_summary.md`, `pan_connection_analysis.md`, and `archive/network_capability_plan.md` updated accordingly; historical `changelog.md`/`todo_tracker.md` entries retain their original numbering). Earlier (2026-07-23): corrected completed-tracker module paths to the nested `bleep/ble_ops/classic/` layout; MAP handle fix, PBAP watchdog 30 s, BIP handle discovery docs, SAP docs)*
 
 ---
 
@@ -1212,3 +1583,144 @@ to raise verbosity.
 > [`todo_tracker.md`](todo_tracker.md) (Classic foundational tasks bc-01…bc-11
 > plus the bc-14…bc-54 feature set) and the per-version rollout history is in
 > [`changelog.md`](changelog.md).
+
+---
+
+## 6  Deployable listeners (BluePot capability port)
+
+These verbs turn BLEEP into a **server/listener** on Linux, porting the concrete
+Bluetooth capabilities of the Java honeypot
+[BluePot](https://github.com/andrewmichaelsmith/bluepot) onto BLEEP's existing
+D-Bus/BlueZ stack and stdlib `AF_BLUETOOTH` sockets — **no new language runtime**.
+Every inbound event is appended to a JSONL log (`bleep/core/event_log.py`; default
+`BLEEP_EVENT_LOG` or `<data-dir>/events/inbound.jsonl`) with a UTC-ISO `ts`, the
+protocol, peer MAC, adapter, and a per-event detail object. Set
+`BLEEP_EVENT_LOG_MAX_BYTES=N` to enable single-generation size rotation (the
+active log is renamed to `<log>.1` once it reaches `N` bytes; `0`/unset = off).
+Inspect captured events with `bleep events list` (§6.5).
+
+### 6.1  RFCOMM AT-command personality (`classic-spp register --at`)
+
+Answer inbound SPP/RFCOMM connections with a scripted AT-command dialog — useful
+for emulating a phone/modem serial endpoint to attackers or test harnesses.
+
+```bash
+# Register SPP and answer incoming RFCOMM with the default AT personality
+bleep classic-spp register --channel 3 --at
+
+# Use a custom personality: a JSON file path OR a bundled name
+bleep classic-spp register --at --personality ./nokia.json
+bleep classic-spp register --at --personality nokia_6230
+```
+
+The engine (`bleep/ble_ops/classic/at_server.py`) reads `\r`-terminated command
+lines and replies `<response>\r\nOK\r\n`. The default personality answers a
+broad phone-parity set — `AT+GMI/GMM/GMR`, `ATI`, `AT+CGMI/CGMM/CGMR`, `AT+CGSN`,
+`AT+GCAP`, `AT+CIMI`, `AT+CNUM`, `AT+CSCS?`, `AT+CPBS=?`/`AT+CPBS?`, `AT+CMGF=1`,
+`AT+CMGL=?`, `AT+CLIP=1`, `AT+CMEE=1` — and any unmatched command returns the
+configurable `fallback` line (default `garbage`) before the trailing `OK`.
+Bundled personalities ship as menura mimicry profiles under
+`bleep/menura/profiles/<creature>/hfp.json` (`nokia_6230`, `samsung_galaxy`,
+`iphone_se`, `samsung_sm_g891a`; see `bleep/docs/menura/`); `--personality` accepts
+either a bundled name
+or a filesystem path. A personality JSON is:
+
+```json
+{
+  "name": "nokia",
+  "manufacturer": "Nokia",
+  "model": "N95",
+  "revision": "V 20.0.015",
+  "responses": { "AT+CUSTOM": "custom-reply" }
+}
+```
+
+Identity fields answer the matching AT identity queries (`AT+GMI`→manufacturer,
+`AT+GMM`→model, `AT+GMR`→revision); `responses` add/override exact commands.
+Each connect, command, and disconnect is logged as an `rfcomm` event.
+
+### 6.2  OBEX Object Push receive server (`classic-opp-server`)
+
+Deploys an inbound OBEX Object Push **receiver** by registering an
+`org.bluez.obex.Agent1` with obexd's `AgentManager1` (no raw stack required).
+
+```bash
+# Start the receive server (Ctrl-C to stop, or bound with --duration)
+bleep classic-opp-server start --capture-dir ~/captures --duration 300
+
+# Show capture directory + free space
+bleep classic-opp-server status
+```
+
+Behaviour (`bleep/dbuslayer/obex_opp_server.py`):
+* `AuthorizePush` sanitises the offered filename (path-traversal safe) and
+  **refuses** the transfer when free space is below **50 MB** (parity with
+  BluePot's `OBEXServer.onPut`).
+* On `Transfer1 Status==complete` the artifact is moved to
+  `<capture-dir>/<yyyymmdd>/` (default `<capture-dir>` = `config.OBEX_RECEIVE_DIR`),
+  hashed (sha256), and logged as an `obexpush` `filercvd` event.
+
+**Prerequisites:** `bluetooth-obexd` running (see §6.4 preflight) and the adapter
+discoverable/pairable. A raw OBEX server fallback (bypassing obexd) is designed
+but gated behind a hardware spike — see tracker item **BP-2b**.
+
+### 6.3  Raw L2CAP listener / connector (`l2cap-listen` / `l2cap-connect`)
+
+Raw L2CAP access over stdlib `AF_BLUETOOTH`/`BTPROTO_L2CAP` sockets
+(`bleep/protocols/l2cap.py`).
+
+```bash
+# Listen on a PSM, capture the first inbound payload, log the peer
+sudo bleep l2cap-listen 0x1001 --duration 120
+
+# Connect out and optionally send a payload
+bleep l2cap-connect AA:BB:CC:DD:EE:FF 0x1001 --data hex:0102ff
+bleep l2cap-connect AA:BB:CC:DD:EE:FF 0x1001 --data text:"hello"
+```
+
+* PSM `0` on listen ⇒ kernel-assigned (printed after bind).
+* Well-known/odd PSMs below `0x1000` require `root`/`CAP_NET_RAW`.
+* `--security low|medium|high` maps to the `BT_SECURITY` socket option.
+* Inbound connects and the first payload are logged as `l2cap` events.
+* Debug-shell twins: `l2listen <PSM>` and `l2open <MAC> <PSM>` (they parse
+  through the same CLI subparsers via `parse_as_cli` and call the same core).
+
+### 6.4  Visibility / deployment profiles (`adapter-config deploy`)
+
+Orchestrate adapter visibility for honeypot deployment and report prerequisites.
+
+```bash
+# Modern profile: powered + connectable + pairable + discoverable + SSP
+bleep adapter-config deploy --profile modern
+
+# Legacy-compat: same toggles, plus reports the bluetoothd --compat / SDP steps
+bleep adapter-config deploy --profile legacy-compat --dry-run
+```
+
+`_do_deploy` applies only **non-destructive D-Bus toggles**
+(`Powered`/`Connectable`/`Pairable`/`Discoverable` + SSP), then prints a
+`DeploymentPrereqReport` (`bleep/core/preflight.py::check_deployment_prereqs`)
+covering obexd server capability, `bluetoothd` compat mode, `sdptool`
+availability, and adapter discoverability, with actionable `instructions()`.
+
+> **Legacy-compat is guided, never automatic.** Restarting `bluetoothd --compat`
+> (`-C`) and any `sdptool` SDP registration are **destructive/system-level** and
+> are *reported* for the operator to perform — BLEEP does not restart the daemon
+> for you (per repo safety rules).
+
+### 6.5  Inspect captured events (`events list`)
+
+Read-only viewer over the JSONL inbound-event log (§6 intro). Adapter-independent
+— it needs no Bluetooth controller.
+
+```bash
+bleep events list                        # all events
+bleep events list --protocol obexpush    # only OBEX pushes
+bleep events list --kind filercvd --limit 20
+bleep events list --path /tmp/other.jsonl
+bleep --json events list                 # structured output
+```
+
+Filters (`--protocol`, `--kind`) apply first, then `--limit` tails the last N
+matching events. The global `--json` flag (placed **before** the subcommand, per
+BLEEP convention) emits `{path, count, events}` for scripting.

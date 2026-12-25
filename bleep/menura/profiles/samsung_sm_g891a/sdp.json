@@ -1,0 +1,38 @@
+{
+  "name": "samsung-sm-g891a",
+  "source": "live sdptool browse 2026-12-19 (SAMSUNG-SM-G891A, E4:FA:ED:83:D8:47, hci1); classic SDP service inventory. Codec SEPs (AVDTP GetCapabilities) NOT included here — see media.json. Expected identity values are persona placeholders, not real device PII.",
+  "summary": {
+    "sdp_records": 11,
+    "rfcomm_records": 5,
+    "rfcomm_channels": [2, 3, 4, 12, 19],
+    "note": "An AT&T-era (2017) handset: A2DP Source + AVRCP 1.4, HSP/HFP-AG, PAN User, MAP, OPP, PBAP. No LE-Audio / aptX / LDAC records (vs the OnePlus 15R's richer codec + LE-Audio surface)."
+  },
+  "device_id": {
+    "vendor_id_source": "bluetooth_sig",
+    "vendor_id": "0x0075",
+    "product_id": "0x0100",
+    "version": "0x0201",
+    "modalias": "bluetooth:v0075p0100d0201",
+    "class_of_device": "0x5A020C",
+    "note": "Vendor 0x0075 = Samsung Electronics (SIG company id 117), from the device modalias; no standalone PnP/DeviceID (0x1200) record was returned by the browse. CoD 0x5A020C = Phone/Smartphone with Audio+Networking+Capturing service bits."
+  },
+  "services": [
+    {"name": "Generic Attribute (GATT)", "uuid16": "0x1801", "transport": "le", "rfcomm_channel": null, "captured": true},
+    {"name": "Generic Access (GAP)", "uuid16": "0x1800", "transport": "le", "rfcomm_channel": null, "captured": true},
+    {"name": "A2DP Source", "uuid16": "0x110A", "transport": "l2cap", "psm": 25, "rfcomm_channel": null, "profile_uuid16": "0x110D", "profile_version": "0x0103", "captured": true, "note": "Advanced Audio Distribution (A2DP) v1.3, AVDTP over L2CAP PSM 25; the phone is the audio SOURCE."},
+    {"name": "AVRCP Target", "uuid16": "0x110C", "transport": "l2cap", "psm": 23, "rfcomm_channel": null, "profile_uuid16": "0x110E", "profile_version": "0x0104", "captured": true, "note": "AVRCP v1.4, AVCTP over L2CAP PSM 23."},
+    {"name": "AVRCP Controller", "uuid16": "0x110F", "transport": "l2cap", "psm": 23, "rfcomm_channel": null, "profile_uuid16": "0x110E", "profile_version": "0x0104", "captured": true},
+    {"name": "Headset Audio Gateway", "uuid16": "0x1112", "transport": "rfcomm", "rfcomm_channel": 2, "profile_uuid16": "0x1108", "profile_version": "0x0102", "captured": true},
+    {"name": "Handsfree Audio Gateway", "uuid16": "0x111F", "transport": "rfcomm", "rfcomm_channel": 3, "profile_uuid16": "0x111E", "profile_version": "0x0107", "captured": true, "note": "HFP-AG v1.7; matches the hfp.json BRSF 4079 feature set."},
+    {"name": "PAN User (PANU)", "uuid16": "0x1115", "transport": "l2cap", "psm": 15, "rfcomm_channel": null, "profile_version": "0x0100", "captured": true, "note": "SDP service name 'Android Network User'; BNEP over L2CAP PSM 15."},
+    {"name": "Message Access Server (MAP MAS)", "uuid16": "0x1132", "transport": "rfcomm", "rfcomm_channel": 4, "profile_uuid16": "0x1134", "profile_version": "0x0102", "captured": true, "note": "SDP service name 'SMS/MMS'."},
+    {"name": "Object Push (OPP)", "uuid16": "0x1105", "transport": "rfcomm", "rfcomm_channel": 12, "profile_version": "0x0102", "captured": true},
+    {"name": "Phonebook Access Server (PBAP PSE)", "uuid16": "0x112F", "transport": "rfcomm", "rfcomm_channel": 19, "profile_uuid16": "0x1130", "profile_version": "0x0101", "captured": true}
+  ],
+  "vendor_services": [],
+  "anomalies": [
+    {"kind": "no-le-audio",
+     "note": "No LE-Audio (ASCS/PACS/TMAS 0x1855) records — this 2017 handset predates LE-Audio, unlike the OnePlus 15R. Classic A2DP/AVRCP only on the media side."}
+  ],
+  "notes": "Capture-driven from the 2026-12-19 sdptool browse. The register-time consumer (honeypot SDP-record presentation) is future functional work (myrmecocystus A2DP/media surface); this file is reference ground truth for that build. No PII."
+}

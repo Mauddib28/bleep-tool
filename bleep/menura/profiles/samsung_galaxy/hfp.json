@@ -1,0 +1,23 @@
+{
+  "name": "samsung-galaxy",
+  "manufacturer": "SAMSUNG",
+  "model": "SGH-I900",
+  "revision": "I900XXIH3",
+  "fallback": "ERROR",
+  "imei": "356938035643809",
+  "operator": "T-Mobile",
+  "subscriber_number": "+15555551234",
+  "hfp": {
+    "ag_features": ["3way", "ecnr", "reject", "ecs", "extended_errors", "codec_neg"],
+    "codecs": ["cvsd", "msbc"],
+    "indicators": {"service": 1, "signal": 4, "roam": 0, "battchg": 3},
+    "chld": ["0", "1", "1x", "2", "2x", "3"]
+  },
+  "responses": {
+    "AT+CGMI": "SAMSUNG",
+    "AT+CGMM": "SGH-I900",
+    "AT+CGMR": "I900XXIH3",
+    "AT+CSCS?": "+CSCS: \"GSM\"",
+    "AT+CPBS?": "+CPBS: \"SM\",25,250"
+  }
+}

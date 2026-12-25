@@ -29,7 +29,7 @@ def store_aoi_analysis(mac: str, analysis: Dict[str, Any]) -> None:
     """
     mac = _normalize_mac(mac)
     if mac is None:
-        print_and_log(f"store_aoi_analysis: rejected invalid MAC", LOG__DEBUG)
+        print_and_log("store_aoi_analysis: rejected invalid MAC", LOG__DEBUG)
         return
     
     summary = analysis.get("summary", {})

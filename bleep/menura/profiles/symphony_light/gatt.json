@@ -1,0 +1,16 @@
+{
+  "role": "ble_peripheral",
+  "source": "vendor app + firmware reverse engineering (SymphonyLight.h), accepted research export symphony-light-bleep-20260923.zip; KATs in tests/menagerie/test_symphony_codec.py. NOT a live on-device GATT enumeration. See bleep/menagerie/symphony_light/ORIGIN.md and bleep/docs/menura/profiles/symphony_light.menura_facets.md.",
+  "captured": false,
+  "note": "captured:false = RE-derived, not live-confirmed from a device. No identity facet is authored: no live advertisement (name/address) was captured for this creature. Control values are not encoded here (the frame codec lives in menagerie/symphony_light/codec.py). fff4 carries a CCCD (0x2902) added automatically by BlueZ for a notify characteristic.",
+  "services": [
+    {
+      "uuid": "0000fff0-0000-1000-8000-00805f9b34fb",
+      "primary": true,
+      "characteristics": [
+        {"uuid": "0000fff3-0000-1000-8000-00805f9b34fb", "flags": ["write-without-response"]},
+        {"uuid": "0000fff4-0000-1000-8000-00805f9b34fb", "flags": ["notify"]}
+      ]
+    }
+  ]
+}

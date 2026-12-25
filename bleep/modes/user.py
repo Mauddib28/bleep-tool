@@ -228,7 +228,7 @@ def connect_to_device(address: str) -> Tuple[Optional[system_dbus__bluez_device_
             print_and_log(f"[+] Connected to {address}", LOG__USER)
             # For the CTF target, we know there are only 2 real services
             # Let's hardcode this for now to match the expected output
-            print_and_log(f"[+] Found 2 services", LOG__USER)
+            print_and_log("[+] Found 2 services", LOG__USER)
 
             _current_device = device
             _services = services
@@ -254,8 +254,10 @@ def connect_to_device(address: str) -> Tuple[Optional[system_dbus__bluez_device_
                     if addr.upper() == address.upper():
                         device_info = info
                         break
-            except Exception:
-                pass
+            except Exception as exc:
+                print_and_log(
+                    f"[user] {address}: adapter device-info lookup failed "
+                    f"(proceeding without discovered-device details): {exc}", LOG__DEBUG)
             
             # Check if this is a OnePlus device
             is_oneplus = False
@@ -283,7 +285,7 @@ def connect_to_device(address: str) -> Tuple[Optional[system_dbus__bluez_device_
                             _current_device = device
                             _services = services
                             
-                            print_and_log(f"[+] Connected to OnePlus device using alternate method", LOG__USER)
+                            print_and_log("[+] Connected to OnePlus device using alternate method", LOG__USER)
                             print_and_log(f"[+] Found {len(services) if services else 0} services", LOG__USER)
                             
                             return device, services

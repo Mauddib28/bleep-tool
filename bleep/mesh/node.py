@@ -3,7 +3,7 @@
 The Node1 interface lives at ``/org/bluez/mesh/node<uuid>`` and provides
 message sending, key management, and node property introspection.
 
-Reference: ``workDir/bluez/doc/mesh-api.txt`` lines 225–464.
+Reference: ``bluez/doc/mesh-api.txt`` lines 225–464.
 """
 
 from __future__ import annotations
@@ -178,7 +178,13 @@ class MeshNode:
     def _get_prop(self, name: str) -> Any:
         try:
             return dbus_to_python(self._props.Get(MESH_NODE_IFACE, name))
-        except dbus.exceptions.DBusException:
+        except dbus.exceptions.DBusException as exc:
+            # T-DBUS-1 parity: never fully-silent-swallow a property read — log at DEBUG so an
+            # unreadable property (None) can be told apart from a genuine query failure. None is
+            # the Optional contract for a property accessor; the DEBUG line preserves transparency.
+            print_and_log(
+                f"[mesh-node] property {name!r} read failed, reporting None "
+                f"({type(exc).__name__}: {exc})", LOG__DEBUG)
             return None
 
     @property

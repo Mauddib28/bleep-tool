@@ -50,7 +50,7 @@ bleep survey [OPTIONS]
 | `--enum-cooldown` | int | 3600 | Skip GATT when `enumerated_at` is newer than this many seconds (0 = no DB skip). This-run successes are never re-queued from collector re-sights. |
 | `--stall-rounds` | int | 3 | **Multi-collector (`--collector`) only.** Re-arm discovery after N consecutive rounds with **no device reports**, even while BlueZ still claims `Discovering=true` (`0` = never). The single-adapter survey loop validates the value but does not implement stall re-arm. See [Collector stall detection](#collector-stall-detection---stall-rounds). |
 | `--metrics-interval` | int | 0 | Sample RSS/threads/fds/census/pool every N seconds to `<output>.metrics.csv` (0=off, requires `-o`). Sampled **in-process**, so it cannot miss the run. |
-| `--no-mainloop` | flag | off | Run with **no GLib main loop**. Required to survive long dual collector+enumerator runs (see [Loop-free operation](#loop-free-operation---no-mainloop)). **Passive enumeration only — deep enumeration requires the loop.** **Disables AdvMonitor callbacks, pairing and GATT notifications** — a warning listing them is printed. Rejected with `--listen-monitor` or pair mode (exit 2). |
+| `--no-mainloop` | flag | off | Run with **no GLib main loop**. Required to survive long dual collector+enumerator runs (see [Loop-free operation](#loop-free-operation---no-mainloop)). **Passive enumeration only — deep enumeration requires the loop.** **Disables AdvMonitor callbacks, pairing and GATT notifications** — a warning listing them is printed. Rejected with the AdvMonitor overlay (`--listen-monitor`/`--presence`/`--presence-alert`) or `--enumerator :pair` mode (exit 2). |
 | `--max-enum-devices` | int | 10 | Cap live enumeration device objects; the least-recently-used is torn down beyond the cap. `0` = unlimited (diagnostic). Bounds long-run memory. `BLEEP_MAX_ENUM_DEVICES` sets the same cap where this flag is unavailable. See [Enumeration device pool](#enumeration-device-pool---max-enum-devices). |
 | `--listen-monitor` | flag | off | Flags-OR AdvMonitor overlay (one monitor, GAP Flags `{00,02,04,05,06,18,1A}`) on LE/`both` collectors. Census is the **union** of Device1 harvest and `DeviceFound`. Collectors stay discovering. Not `--variant passive`. See [Listen-monitor overlay](#listen-monitor-overlay---listen-monitor). |
 | `--listen-pattern` | str (repeatable) | none | Extra `OFF:AD:HEX` pattern. Requires `--listen-monitor`. Registered as a second `or_patterns` child (not mixed onto Flags). |
@@ -70,7 +70,6 @@ bleep survey [OPTIONS]
 | `--format` | choice | `objects` | `simple`, `objects`, or `grouped` |
 | `--no-db` | flag | off | Skip Classic-round DB persistence (LE scan always persists via core infra) |
 | `--live` | flag | off | Show live round progress to stderr (`enumerated_ok` / `attempted` when `--enumerator` is set) |
-| `--quiet` | flag | off | Suppress per-device scan output |
 | `--then-aoi` | flag | off | After survey, auto-run `bleep aoi scan` on output (requires `-o`) |
 | `--checkpoint-interval` | int | 0 | Periodically flush the partial census to `<output>.partial` every N seconds (0=off, requires `-o`). Supported by the CLI **and** the debug shell — see [Census Checkpointing](#census-checkpointing-sr-g1). |
 | `--auto-recover` | flag | off | If the adapter goes not-ready mid-survey, attempt a bounded in-run power-cycle to recover it (mutates host BT power state) — see [Adapter-Drop Resilience](#adapter-drop-resilience). |
@@ -368,8 +367,10 @@ working and the flag prints a `LOG__USER` warning naming each one:
 | GATT server and advertise modes | Inbound method calls unanswered |
 
 The combinations that would fail *silently* are refused outright with exit 2:
-`--no-mainloop` with `--listen-monitor`, and with pair mode. `BLEEP_NO_MAINLOOP=1`
-does the same thing as the flag and still works as a diagnostic override.
+`--no-mainloop` with the AdvMonitor overlay (`--listen-monitor`, or `--presence` /
+`--presence-alert`, which imply it), and with pair mode (`--enumerator hciN:pair`,
+whose `session.pair_device()` needs the loop's agent). `BLEEP_NO_MAINLOOP=1` does
+the same thing as the flag and still works as a diagnostic override.
 
 > Per-target GATT results are unchanged with the loop off — enumeration
 > fidelity was verified across runs. It is a **transport/dispatch** change, not
@@ -868,3 +869,11 @@ than per segment.
 the sub-second process handover. Each segment starts discovery afresh, so a
 device's `first_seen` reflects when that segment saw it. Segmentation is
 skipped entirely for the common short run, so default behaviour is unchanged.
+
+## HFP AT enrichment (`--hfp-enum` / `--sdp-enum`)
+
+Survey can enrich classic/dual devices that expose an HFP/HSP Audio-Gateway SDP record by running the
+AT enumerator (`--hfp-enum {off,passive,naggy,pokey,brute}`, default `passive` = SDP-only). The SDP
+footprint is governed by `--sdp-enum {off,cached,once,always}` (default `once`: query each new device
+once per session, held across `track` cycles) and `--sdp-budget N` (max new-device SDP queries per
+cycle, default 8). `track` inherits these. Full reference: [AT-command enumeration](at_enumeration.md).

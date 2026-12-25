@@ -1,4 +1,27 @@
+import re
+from pathlib import Path
+
 from setuptools import setup, find_packages
+
+
+# Single source of truth for the version: parse ``__version__`` from
+# bleep/__init__.py by regex (NOT by importing bleep — that triggers the
+# package's side-effect imports and would need runtime deps at build time).
+# This keeps setup.py and bleep.__version__ from drifting apart (they did:
+# 3.1.0 here vs 3.8.0 in the package).
+def _read_version() -> str:
+    init = Path(__file__).parent / "bleep" / "__init__.py"
+    m = re.search(
+        r'^__version__\s*=\s*["\']([^"\']+)["\']',
+        init.read_text(encoding="utf-8"),
+        re.M,
+    )
+    if not m:
+        raise RuntimeError("could not find __version__ in bleep/__init__.py")
+    return m.group(1)
+
+
+_VERSION = _read_version()
 
 # Check if PyGObject (gi) is already available system-wide
 # This prevents pip from trying to build PyGObject from source when it's
@@ -55,7 +78,7 @@ _pygobject_extras["test"] = ["pytest>=8.0.0", "pytest-timeout>=2.3.0"]
 
 setup(
     name="bleep",
-    version="3.1.0",
+    version=_VERSION,
     description="Bluetooth Landscape Exploration & Enumeration Platform",
     author="Paul A. Wortman",
     packages=find_packages(),

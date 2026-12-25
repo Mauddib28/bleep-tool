@@ -1,6 +1,6 @@
 # Raw OBEX Protocol Implementation — Design Document
 
-**bc-50** | Target: `bleep/protocols/obex.py` | Status: **Design**
+**bc-50** | Target: `bleep/protocols/obex.py` | Status: **Implemented** — packet/header codec, the application-parameters sub-codec (`encode_app_params`/`decode_app_params`, HI 0x4C), and the `ObexClient` session machine (CONNECT/GET/PUT/SETPATH/DISCONNECT, multi-packet Continue loop) all live in `obex.py`. Raw PBAP (`pbap_dump_raw`) + raw MAP (`RawMapSession`) — and the full raw profile set (OPP/FTP/SYNC/BIP) — ride on it, selected by `--transport {obexd,rfcomm,l2cap,auto}` over both GOEP-1.x RFCOMM and GOEP-2.0 L2CAP (`ObexClient` reads SEQPACKET whole-datagram). See `OBEX_RFCOMM_PLAN.md` + `OBEX_L2CAP_PLAN.md`.
 **BLEEP version scope:** v2.7.13+
 
 ---
@@ -142,9 +142,14 @@ When connecting to a specific OBEX profile, the Connect request includes a
 | Profile | Target UUID (16 bytes)                               |
 |---------|------------------------------------------------------|
 | FTP     | `F9EC7BC4-953C-11D2-984E-525400DC9E09`               |
-| PBAP    | `7962-9263-1157-5F9D-4F44-941E-4BCF-D42C` (79622...)|
+| PBAP    | `796135F0-F0C5-11D8-0966-0800200C9A66` (PBAP 1.2 §6.4)|
 | MAP     | `BB582B40-420C-11DB-B0DE-0800200C9A66`               |
 | SYNC    | `IRMC-SYNC` (well-known name, 8 bytes)               |
+
+> The canonical values are defined once in `bleep/bt_ref/constants.py`
+> (`PBAP_TARGET_UUID` / `MAP_TARGET_UUID` / `FTP_TARGET_UUID`).  An earlier
+> revision of this table had a **garbled PBAP row** — never copy it; use the
+> constant.
 
 ---
 
@@ -214,10 +219,15 @@ class ObexClient:
 `ObexClient` takes a connected `socket.socket` — it does **not** open the
 connection itself.  This means it can run on:
 
-* **RFCOMM** — `socket(AF_BLUETOOTH, SOCK_STREAM, BTPROTO_RFCOMM)` via
-  `classic_rfccomm_open()`.
-* **L2CAP** — `socket(AF_BLUETOOTH, SOCK_SEQPACKET, BTPROTO_L2CAP)` via
-  the planned `l2cap_open()`.
+* **RFCOMM** (GOEP 1.x) — `socket(AF_BLUETOOTH, SOCK_STREAM, BTPROTO_RFCOMM)`
+  via `classic_rfccomm_open()`.
+* **L2CAP** (GOEP 2.0) — `socket(AF_BLUETOOTH, SOCK_SEQPACKET, BTPROTO_L2CAP)`
+  via `l2cap_open()` (**implemented**, bc-51).  `ObexClient` detects a
+  `SOCK_SEQPACKET` socket (`sock.type`) and reads **one whole datagram per
+  response** — a stream-style `recv(3)+recv(len-3)` would truncate the datagram
+  (L2CAP discards bytes past the `recv()` buffer); RFCOMM/TCP keep the stream
+  path.  The bearer is chosen by `connect.open_obex_transport` from the peer's
+  advertised `GoepL2capPsm` (SDP attr 0x0200) — see `OBEX_L2CAP_PLAN.md`.
 * **TCP** (testing) — any stream socket for unit testing without hardware.
 
 ### 3.4  Multi-Packet Transfers
@@ -230,6 +240,24 @@ handles the multi-packet Continue / Final dance internally:
   as an iterator.
 * **PUT:** sends `PUT` packets with Body headers, final packet carries
   `End-of-Body`.  Handles `Continue` responses between packets.
+
+### 3.4a  Single Response Mode (SRM, GOEP 2.0 §6)
+
+`ObexClient` requests SRM (header `0x97`=enable) on each multi-packet GET/PUT
+(default on; `ObexClient(srm=False)` opts out). It takes effect **only if the
+peer echoes SRM=enable**, so it is safe against non-SRM peers — they ignore the
+header and the exchange stays in the classic ack loop.
+
+* **GET + SRM:** after the first `GET`, the responder **streams** every remaining
+  packet and the client reads them back-to-back without re-sending `GET` (one
+  round-trip saved per packet). An SRMP `wait` (`0x98` bit0) from the responder
+  is honoured (the client acks that one packet).
+* **PUT + SRM:** the client learns SRM from the first response, then **streams**
+  the remaining packets without reading an intermediate response; the responder
+  replies only to the final `PUT`.
+* **Server side:** `ObexServer(srm=True)` consumes an inbound multi-packet `PUT`
+  the same way (confirm once, then consume silently, reply only to the final).
+  Default **off**, so the on-air-validated OPP-receive / MNS paths are unchanged.
 
 ### 3.5  Error Handling
 
@@ -329,9 +357,14 @@ BLEEP-DEBUG> cftp ls --raw
 * The raw OBEX client operates over an already-authenticated Bluetooth
   link.  Authentication, pairing, and encryption are handled at the
   transport layer (RFCOMM / L2CAP) before the OBEX session begins.
-* The `ObexClient` does **not** implement OBEX-level authentication
-  (Challenge/Response headers 0x4D/0x4E).  This could be added in a
-  future version if needed for specific devices.
+* The `ObexClient` implements **OBEX-level Digest authentication** (IrOBEX §3.5,
+  Challenge/Response headers 0x4D/0x4E): when the server answers CONNECT with an
+  Authentication Challenge and a password is set, the request-digest
+  `MD5(nonce + ":" + password)` is computed and CONNECT is re-issued once with the
+  Authentication Response (user-id added only when the challenge requires it).
+  Credentials come from `ObexClient(password=…, userid=…)` or the context-local
+  `obex_auth(…)` the CLI dispatch sets from `--obex-password` / `--obex-userid`.
+  A challenge with no password set raises a clear "requires authentication" error.
 * File write operations (PUT) should validate paths to prevent directory
   traversal.
 
@@ -344,4 +377,4 @@ BLEEP-DEBUG> cftp ls --raw
 * BlueZ `obexd` source: `obexd/src/obex.c`, `obexd/client/`
 * BlueZ `org.bluez.obex.Client.rst`, `org.bluez.obex.Transfer.rst`
 * BLEEP existing code: `bleep/dbuslayer/obex_*.py`, `bleep/dbuslayer/_obex_common.py`
-* BLEEP RFCOMM connector: `bleep/ble_ops/classic_connect.py:classic_rfccomm_open()`
+* BLEEP RFCOMM connector: `bleep/ble_ops/classic/connect.py:classic_rfccomm_open()`

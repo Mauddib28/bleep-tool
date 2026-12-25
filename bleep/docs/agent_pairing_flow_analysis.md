@@ -4,7 +4,7 @@
 
 This document provides a comprehensive analysis of how BLEEP handles the interaction between a generated BLEEP agent, BlueZ, D-Bus, and a remote Bluetooth device during pairing operations. It compares the **expected operation** (based on BlueZ specifications) with the **actual implementation** in the BLEEP codebase.
 
-**Status (v2.6.2, 2026-02-28; current as of v3.0.0, 2026-09-13)**: Pairing is **CONFIRMED WORKING** end-to-end.  BLEEP successfully pairs with target devices using PIN code exchange.  All `org.bluez.Agent1` methods are correctly dispatched and handled.  The v2.6.2 labels below mark the MainLoop-dispatch fix and remain accurate under v3.0.0.
+**Status (v2.6.2, 2026-02-28; current as of v3.2.1)**: Pairing is **CONFIRMED WORKING** end-to-end.  BLEEP successfully pairs with target devices using PIN code exchange.  All `org.bluez.Agent1` methods are correctly dispatched and handled.  The v2.6.2 labels below mark the MainLoop-dispatch fix and remain accurate under v3.0.0.
 
 > **Historical investigations:** the point-in-time analyses that led to this
 > resolution (the MainLoop-dispatch root cause, introspection/`AccessDenied`
@@ -52,7 +52,8 @@ According to the BlueZ D-Bus Agent API specification, the expected flow for PIN 
 class PairingAgent(EnhancedAgent):  # EnhancedAgent(BlueZAgent)
     # register()'s own defaults are capabilities="NoInputNoOutput", default=False.
     # The ensure_default_pairing_agent() path explicitly passes
-    # capabilities="KeyboardDisplay", default=True (see agent.py:124,164).
+    # capabilities="KeyboardDisplay" (default); registers as the default agent
+    # internally — there is no `default=` arg (see agent.py:141 / :198).
     def register(self, capabilities="NoInputNoOutput", default=False):
         self._agent_manager.RegisterAgent(self.agent_path, capabilities)
         if default:
@@ -85,7 +86,7 @@ def RequestPinCode(self, device):
     return pin_code
 ```
 
-**Accuracy:** ✅ **CORRECT** — Confirmed working against target `D8:3A:DD:0B:69:B9` with PIN `12345`
+**Accuracy:** ✅ **CORRECT** — Confirmed working against target `AA:BB:CC:DD:EE:FF` with PIN `12345`
 
 ### 3. Device Discovery (debug mode `pair` command)
 
@@ -157,7 +158,7 @@ tmp_loop.run()  # dispatches RequestPinCode → handler → PIN returned → loo
 ### Step-by-Step Flow
 
 ```
- 1. User: `pair D8:3A:DD:0B:69:B9 --pin 12345`
+ 1. User: `pair AA:BB:CC:DD:EE:FF --pin 12345`
     ↓
  2. cmd_pair(): Stop background GLib loop (stop_glib_mainloop, in debug_state.py)
     ↓
@@ -207,19 +208,19 @@ tmp_loop.run()  # dispatches RequestPinCode → handler → PIN returned → loo
 
 Terminal output from successful pairing (v2.6.2):
 ```
-BLEEP-DEBUG> pair D8:3A:DD:0B:69:B9 --pin 12345
-[*] Pair target: D8:3A:DD:0B:69:B9  PIN: 12345  capability: KeyboardDisplay  timeout: 60s
-[*] Device D8:3A:DD:0B:69:B9 already paired – removing stale bond first
-[*] Re-discovering D8:3A:DD:0B:69:B9 after bond removal…
-[*] Attempting to pair with DingoMan (D8:3A:DD:0B:69:B9)
+BLEEP-DEBUG> pair AA:BB:CC:DD:EE:FF --pin 12345
+[*] Pair target: AA:BB:CC:DD:EE:FF  PIN: 12345  capability: KeyboardDisplay  timeout: 60s
+[*] Device AA:BB:CC:DD:EE:FF already paired – removing stale bond first
+[*] Re-discovering AA:BB:CC:DD:EE:FF after bond removal…
+[*] Attempting to pair with DingoMan (AA:BB:CC:DD:EE:FF)
 [!!!] RequestPinCode METHOD ENTRY POINT REACHED - Agent method invoked by BlueZ
 [+] AutoAcceptIOHandler: Returning PIN code: '12345'
 [+] Pair() D-Bus reply received (success)
-[+] Successfully paired with DingoMan (D8:3A:DD:0B:69:B9)
-[+] Device DingoMan (D8:3A:DD:0B:69:B9) set as trusted
-[+] Paired with D8:3A:DD:0B:69:B9 successfully
-[*] Device D8:3A:DD:0B:69:B9 connected – monitoring for auto-disconnect…
-[!] Device D8:3A:DD:0B:69:B9 disconnected after 9s
+[+] Successfully paired with DingoMan (AA:BB:CC:DD:EE:FF)
+[+] Device DingoMan (AA:BB:CC:DD:EE:FF) set as trusted
+[+] Paired with AA:BB:CC:DD:EE:FF successfully
+[*] Device AA:BB:CC:DD:EE:FF connected – monitoring for auto-disconnect…
+[!] Device AA:BB:CC:DD:EE:FF disconnected after 9s
 ```
 
 ## Accuracy Assessment
@@ -241,7 +242,7 @@ BLEEP-DEBUG> pair D8:3A:DD:0B:69:B9 --pin 12345
 
 | Capability | Status | Notes |
 |-----------|--------|-------|
-| PIN code pairing (`RequestPinCode`) | ✅ Working | Confirmed with D8:3A:DD:0B:69:B9, PIN 12345 |
+| PIN code pairing (`RequestPinCode`) | ✅ Working | Confirmed with AA:BB:CC:DD:EE:FF, PIN 12345 |
 | Auto-accept with preconfigured PIN | ✅ Working | Via `AutoAcceptIOHandler` |
 | Interactive CLI PIN entry | ✅ Implemented | Via `CliIOHandler` (not tested in this campaign) |
 | Programmatic callback PIN | ✅ Implemented | Via `ProgrammaticIOHandler` (not tested in this campaign) |
@@ -304,7 +305,7 @@ BLEEP-DEBUG> pair D8:3A:DD:0B:69:B9 --pin 12345
 
 8. **Pairing state persistence**: The `PairingStateMachine` is in-memory only.  If the process crashes mid-pair, state is lost.  For production use, consider persisting state to allow recovery.
 
-9. **Multi-adapter support**: Device discovery currently hardcodes `hci0`.  Support selecting a specific adapter via `--adapter` flag or auto-detecting the correct one. **Partial (2026-09-03 / Phase 4c):** `bleep pair --adapter` and `find_device_path(..., adapter=)` now scope Device1 to `/org/bluez/hciN/`. Agent1 is still process-global.
+9. **Multi-adapter support**: Device discovery currently hardcodes `hci0`.  Support selecting a specific adapter via `--adapter` flag or auto-detecting the correct one. **Partial (2026-09-03 / Phase 4c):** `bleep pair --adapter` and `find_device_path(..., adapter=)` now scope Device1 to `/org/bluez/hciN/`. **Extended (M-1):** `bleep agent --adapter` likewise scopes `--pair`/`--trust`/`--untrust` device lookup via `_get_device_path(...)`. Agent1 (AgentManager1 registration) is still process-global.
 
 10. **Async pairing API**: Expose `pair_device()` as an async method for integration with asyncio-based applications.
 

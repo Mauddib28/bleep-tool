@@ -18,6 +18,7 @@ from typing import Dict, List, Optional, Tuple, Any, Union
 from bleep.core.errors import BLEEPError
 from bleep.core.time_utils import utc_now_iso
 from bleep.bt_ref.utils import get_name_from_uuid
+from bleep.bt_ref.dfu_uuids import OTA_DFU_SERVICE_UUIDS
 from bleep.ble_ops.common.conversion import format_uuid_display
 from bleep.core import observations
 
@@ -32,21 +33,9 @@ __all__ = [
 # Well-known vendor firmware-update / OTA / DFU *service* UUIDs (F8). These are
 # custom 128-bit UUIDs (or SIG-member 16-bit forms) that carry no descriptive
 # SIG name, so name-substring heuristics miss them. Keyed by the canonical
-# 128-bit uppercase form (see :func:`_canonical_uuid`).
-_OTA_DFU_SERVICE_UUIDS: Dict[str, str] = {
-    # Nordic Semiconductor
-    "00001530-1212-EFDE-1523-785FEABCD123": "Nordic Legacy DFU",
-    "0000FE59-0000-1000-8000-00805F9B34FB": "Nordic Secure DFU",
-    "8EC90001-F315-4F60-9FB8-838830DAEA50": "Nordic Buttonless DFU",
-    "8EC90003-F315-4F60-9FB8-838830DAEA50": "Nordic Buttonless DFU",
-    # Texas Instruments OAD (Over-the-Air Download)
-    "F000FFC0-0451-4000-B000-000000000000": "TI OAD",
-    "F000FFD0-0451-4000-B000-000000000000": "TI OAD Reset",
-    # Silicon Labs
-    "1D14D6EE-FD63-4FA1-BFA4-8F47B42119F0": "Silicon Labs OTA",
-    # Zephyr / mcumgr SMP (MCUboot firmware upload)
-    "8D53DC1D-1DB7-4CD3-868B-8A527460AA84": "MCUmgr SMP (MCUboot)",
-}
+# 128-bit uppercase form (see :func:`_canonical_uuid`). Single source of truth
+# lives in :mod:`bleep.bt_ref.dfu_uuids` (shared with the observed-UUID seed).
+_OTA_DFU_SERVICE_UUIDS: Dict[str, str] = OTA_DFU_SERVICE_UUIDS
 
 
 def _canonical_uuid(uuid: Any) -> str:
@@ -175,6 +164,39 @@ def _concern_id_suffix(group: Dict[str, Any], *, backtick: bool = True) -> str:
     if ids:
         return f" [{_fmt(ids[0])}]"
     return ""
+
+
+# Authoritative BR/EDR server-role service-class UUIDs (16-bit). Unlike the
+# free-text SDP service NAME, the ServiceClassIDList UUID is a factual statement
+# of the device's role — which is what the §1 identity/role anomaly detector keys
+# off so a honeypot that renames every record cannot hide its exposed surface.
+_SERVER_ROLE_UUIDS = {
+    0x112F: "PBAP-PSE (Phonebook Access Server)",
+    0x1132: "MAP-MAS (Message Access Server)",
+    0x1105: "OPP (Object Push)",
+    0x112D: "SAP (SIM Access Server)",
+    0x1106: "FTP (File Transfer Server)",
+}
+_APPLE_IDENTITY_TOKENS = ("iphone", "ipad", "ipod", "apple", "ios", "macbook", "mac ")
+
+
+def _uuid16_from(value: Any) -> Optional[int]:
+    """Best-effort 16-bit service-class id from an int / '0x1105' / '1105' / a
+    base-UUID 128-bit string. Returns None when it cannot be parsed."""
+    if value is None:
+        return None
+    if isinstance(value, int):
+        return value & 0xFFFF
+    s = str(value).strip().lower()
+    if not s:
+        return None
+    if "-" in s:  # 128-bit; the 16-bit slot is the first group's last 4 hex
+        s = s.split("-", 1)[0][-4:]
+    s = s.replace("0x", "")
+    try:
+        return int(s, 16) & 0xFFFF
+    except ValueError:
+        return None
 
 
 def _assign_concern_risk(concern: Dict[str, Any], source: str) -> Dict[str, Any]:
@@ -1135,10 +1157,72 @@ class AOIAnalyser:
         if "sdp_summary" in data:
             sdp_analysis = self._analyse_sdp_records(data["sdp_summary"])
             report["sdp_summary"] = sdp_analysis
+            # De-duplicate findings: ``sdp_records`` keeps one row per scan (history), so
+            # ``security_flags`` repeats a profile once per observation. Emit a single finding
+            # per distinct flag (the count-bearing flags-enrichment table below still consumes
+            # the full, non-collapsed ``security_flags`` for its "<flag> : count" rows).
+            _seen_concern_flags: set = set()
             for flag in sdp_analysis.get("security_flags", []):
+                if flag in _seen_concern_flags:
+                    continue
+                _seen_concern_flags.add(flag)
                 report["summary"]["security_concerns"].append(
                     _assign_concern_risk({"name": "Classic Profile", "reason": flag},
                                          source="sdp"))
+
+            # §1: additive UUID-authoritative identity/role anomaly findings —
+            # catch honeypots the name-based scan above cannot (all records named
+            # after the device). Pre-tagged low, so they add signal without
+            # re-scoring ordinary phones/laptops.
+            for _anom in self._detect_implausible_role_identity(
+                    data.get("sdp_summary") or [], data):
+                report["summary"]["security_concerns"].append(
+                    _assign_concern_risk(_anom, source="sdp"))
+
+        # PBAP exposure gate (operator-defined). The discriminating model above scores
+        # merely *advertised* Classic profiles contextually (low) / by name (medium).
+        # Exposure is escalated here only from *attempt evidence* persisted by the PBAP
+        # CLI choke point (``modes/classic_profiles.py::run_pbap`` → ``upsert_pbap_metadata``):
+        #   entries > 0  → a successful Read that returned that many vCards (phonebook
+        #                  readily accessible);
+        #   entries < 0  → a sentinel for an attempt the device AUTHORIZATION-DENIED
+        #                  (FORBIDDEN) — phonebook service present but access-protected.
+        # Severity (operator rule):
+        #   blocked (denied)          → LOW   (good posture — access is enforced);
+        #   pulled, bonded/paired     → MEDIUM (phonebook exposed; a pairing/bond
+        #                               acceptance — user interaction — was involved);
+        #   pulled, not bonded/paired → HIGH  (readily accessible, NO user interaction).
+        # Exposure dominates: if any repo was pulled, that outcome wins over a blocked one.
+        # (bonded/paired is the at-analysis-time device state — an accepted proxy, not a
+        # per-interaction record; a faithful per-pull signal is deferred capture work.)
+        _pbap_rows = [r for r in (data.get("pbap_metadata") or []) if isinstance(r, dict)]
+        pbap_pulled = [r for r in _pbap_rows if int(r.get("entries") or 0) > 0]
+        pbap_blocked = [r for r in _pbap_rows if int(r.get("entries") or 0) < 0]
+        if pbap_pulled:
+            _dev = data.get("device") or {}
+            bonded = bool(data.get("bonded") or data.get("paired")
+                          or _dev.get("bonded") or _dev.get("paired"))
+            total = sum(int(r.get("entries") or 0) for r in pbap_pulled)
+            repos = ", ".join(sorted({str(r.get("repo") or "?") for r in pbap_pulled}))
+            interaction = ("after bonding/pairing (user interaction)" if bonded
+                           else "with NO bonding/pairing (no user interaction required)")
+            report["summary"]["security_concerns"].append(
+                _assign_concern_risk({
+                    "name": "PBAP Access",
+                    "risk": "medium" if bonded else "high",
+                    "reason": (f"Phonebook readily accessible: BLEEP pulled {total} "
+                               f"contact(s) from PBAP repo(s) [{repos}] {interaction}."),
+                }, source="pbap"))
+        elif pbap_blocked:
+            repos = ", ".join(sorted({str(r.get("repo") or "?") for r in pbap_blocked}))
+            report["summary"]["security_concerns"].append(
+                _assign_concern_risk({
+                    "name": "PBAP Access",
+                    "risk": "low",
+                    "reason": (f"Phonebook service (PBAP) present but access was DENIED "
+                               f"on attempt to repo(s) [{repos}] — device enforces "
+                               f"authorization (good posture)."),
+                }, source="pbap"))
 
         if "pairing_profile" in data:
             pp_analysis = self._analyse_pairing_profile(data["pairing_profile"])
@@ -1543,6 +1627,121 @@ class AOIAnalyser:
 
         return summary
 
+    def _detect_implausible_role_identity(
+        self, records: List[Dict[str, Any]], data: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        """UUID-authoritative identity/role anomaly detection (plan §1).
+
+        The legacy SDP scan (:meth:`_analyse_sdp_records`) keys off the free-text
+        service NAME, so a honeypot that names every record after the device (e.g.
+        all "iPhone 14") evades the "Classic profile exposed" flag entirely. This
+        instead reads the authoritative ServiceClassIDList UUID and raises an
+        **informational (low)** finding only when an advertised *server* role is
+        implausible for the device's own stated identity. It is additive and does
+        not touch the existing name-based flag or its risk; it never fires on an
+        ordinary phone/laptop, so it adds signal without re-scoring normal devices.
+
+        Returns a list of concern dicts, each pre-tagged ``risk: "low"`` (so
+        :func:`_assign_concern_risk` leaves the level untouched).
+        """
+        findings: List[Dict[str, Any]] = []
+        if not records:
+            return findings
+
+        roles: Dict[int, str] = {}
+        for rec in records:
+            if not isinstance(rec, dict):
+                continue
+            u = _uuid16_from(rec.get("uuid"))
+            if u in _SERVER_ROLE_UUIDS:
+                roles[u] = _SERVER_ROLE_UUIDS[u]
+        if not roles:
+            return findings
+
+        # Identity/class may sit at the top level (live/file-sourced data) or nested
+        # under ``device`` (DB-sourced via get_device_detail), so read both — the same
+        # fallback the LMP-version branch uses. Without this the detector silently
+        # no-ops for every DB-sourced report (top-level name/device_class are None),
+        # so a honeypot analysed from the observation DB was never flagged.
+        _dev = data.get("device") or {}
+        name = (data.get("name") or _dev.get("name") or "").strip()
+        name_l = name.lower()
+        _raw_cod = data.get("device_class")
+        if _raw_cod is None:
+            _raw_cod = _dev.get("device_class")
+        dev_class = str(_raw_cod or "").lower()
+        is_apple = any(tok in name_l for tok in _APPLE_IDENTITY_TOKENS)
+
+        # "Looks like a phone" from either a human label or the authoritative
+        # Class-of-Device major class (bits 8-12; Phone == 0x02, Core Assigned
+        # Numbers / Baseband). A CoD is normally an int or a '0x…' hex string.
+        looks_like_phone = ("phone" in dev_class) or ("phone" in name_l)
+        raw_cod = _raw_cod
+        cod_int: Optional[int] = None
+        if isinstance(raw_cod, int):
+            cod_int = raw_cod
+        elif isinstance(raw_cod, str):
+            _s = raw_cod.strip().lower().replace("0x", "")
+            if _s and all(ch in "0123456789abcdef" for ch in _s):
+                try:
+                    cod_int = int(_s, 16)
+                except ValueError:
+                    cod_int = None
+        if cod_int is not None and ((cod_int >> 8) & 0x1F) == 0x02:  # Phone major class
+            looks_like_phone = True
+
+        # Heuristic 1 — an Apple identity advertising a SIM Access *server*
+        # (0x112D). iOS/macOS do not host a SAP server; the authoritative role
+        # directly contradicts the claimed identity. Strong impersonation tell.
+        if is_apple and 0x112D in roles:
+            findings.append({
+                "name": "Role/Identity Anomaly",
+                "risk": "low",
+                "anomaly": "apple_identity_sap_server",
+                "matched_uuids": ["0x112D"],
+                "reason": (f"Device identifies as Apple ('{name}') yet advertises a "
+                           f"SIM Access *server* (0x112D). iOS/macOS do not host a "
+                           f"SAP server — the UUID-authoritative role contradicts "
+                           f"the claimed identity (possible honeypot/impersonation)."),
+            })
+
+        # Heuristic 2 — the full phone-sync server triad (PBAP-PSE + MAP-MAS +
+        # OPP) on a device that does not present as a phone.
+        triad = {0x112F, 0x1132, 0x1105}
+        if triad.issubset(roles.keys()) and name and not looks_like_phone:
+            findings.append({
+                "name": "Role/Identity Anomaly",
+                "risk": "low",
+                "anomaly": "nonphone_phone_sync_triad",
+                "matched_uuids": ["0x112F", "0x1132", "0x1105"],
+                "reason": (f"Device '{name}' (class '{data.get('device_class')}') "
+                           f"advertises the full phone-sync server triad "
+                           f"(PBAP-PSE + MAP-MAS + OPP) despite not presenting as a "
+                           f"phone — an implausible role for this identity."),
+            })
+
+        # Heuristic 3 — a server-role record named verbatim after the device
+        # (honeypots label every record with the device name, not the profile).
+        if name:
+            for rec in records:
+                if not isinstance(rec, dict):
+                    continue
+                u = _uuid16_from(rec.get("uuid"))
+                if u in _SERVER_ROLE_UUIDS and (rec.get("name") or "").strip().lower() == name_l:
+                    findings.append({
+                        "name": "Role/Identity Anomaly",
+                        "risk": "low",
+                        "anomaly": "server_record_named_after_device",
+                        "matched_uuids": [f"0x{u:04X}"],
+                        "reason": (f"Server-role record 0x{u:04X} "
+                                   f"({_SERVER_ROLE_UUIDS[u]}) is named verbatim after "
+                                   f"the device ('{name}') instead of after the "
+                                   f"profile — a common honeypot tell."),
+                    })
+                    break  # one such finding is sufficient
+
+        return findings
+
     def _analyse_pairing_profile(self, profile: Dict[str, Any]) -> Dict[str, Any]:
         """Analyse a pairing-profile dict for security concerns."""
         concerns: List[str] = []
@@ -1690,12 +1889,17 @@ class AOIAnalyser:
     def _calculate_security_score(self, analysis: Dict) -> int:
         """Calculate a 0-10 risk score (higher = more risk).
 
-        A fully clean device (no security concerns) scores **0**. Each concern
-        adds by severity — ``high`` = 3, ``medium`` = 2, ``low`` = 1 — and the
-        total is capped at 10 (F5). Integer weights keep the score exact (no
-        truncation). Handles both new-style concerns (with a ``risk`` field) and
-        legacy concerns (only ``reason``), the latter classified via
-        ``_assign_concern_risk`` first.
+        A fully clean device (no security concerns) scores **0**. Each **distinct**
+        concern adds by severity — ``high`` = 3, ``medium`` = 2, ``low`` = 1 — and the
+        total is capped at 10. Integer weights keep the score exact (no truncation).
+        Handles both new-style concerns (with a ``risk`` field) and legacy concerns
+        (only ``reason``), the latter classified via ``_assign_concern_risk`` first.
+
+        The score counts **de-duplicated** concerns (via :func:`_dedup_concerns`, the same
+        grouping the report renders), so a device with N indistinguishable characteristics
+        (e.g. 21 identical custom write-without-response chars) counts that finding **once**
+        rather than maxing the score from pure repetition — keeping the score consistent with
+        the displayed finding list.
         """
         score = 0
 
@@ -1705,9 +1909,12 @@ class AOIAnalyser:
                 if "risk" not in c:
                     _assign_concern_risk(c, source="unknown")
 
-            high_risk = sum(1 for c in concerns if c.get("risk") == "high")
-            medium_risk = sum(1 for c in concerns if c.get("risk") == "medium")
-            low_risk = sum(1 for c in concerns if c.get("risk") == "low")
+            # Score DISTINCT findings (dedup first — risk is already assigned, and the dedup
+            # key is (name, description, risk)), not raw per-characteristic repetitions.
+            distinct = _dedup_concerns(concerns)
+            high_risk = sum(1 for g in distinct if g.get("risk") == "high")
+            medium_risk = sum(1 for g in distinct if g.get("risk") == "medium")
+            low_risk = sum(1 for g in distinct if g.get("risk") == "low")
 
             score = high_risk * 3 + medium_risk * 2 + low_risk * 1
 
@@ -2201,24 +2408,30 @@ class AOIAnalyser:
         }
         return json.dumps(self._sanitize_for_json(aggregate), indent=2)
 
-    def save_report(self, report_content: str, filename: str = None, device_address: str = None) -> str:
+    def save_report(self, report_content: str, filename: str = None, device_address: str = None,
+                    fmt: str = "markdown") -> str:
         """
         Save a report to disk.
-        
+
         Args:
             report_content: Content of the report
             filename: Custom filename
             device_address: Device address to use in filename
-            
+            fmt: Report format driving the auto-generated extension when *filename*
+                is not given — ``markdown`` → ``.md`` (default), ``json`` → ``.json``,
+                anything else → ``.txt``. Markdown stays the default (AoI reports are
+                Markdown by design); an explicit *filename* keeps its own extension.
+
         Returns:
             Path to saved report
         """
         if not filename:
+            _ext = {"markdown": "md", "json": "json"}.get(fmt, "txt")
             if device_address:
                 safe_addr = device_address.replace(':', '')
-                filename = f"report_{safe_addr}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
+                filename = f"report_{safe_addr}_{datetime.now().strftime('%Y%m%d_%H%M%S')}.{_ext}"
             else:
-                filename = f"report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.md"
+                filename = f"report_{datetime.now().strftime('%Y%m%d_%H%M%S')}.{_ext}"
                 
         # Create reports subdirectory in the AOI directory
         report_dir = Path(self.aoi_dir) / "reports"

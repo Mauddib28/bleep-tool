@@ -1,0 +1,16 @@
+{
+  "synthetic": true,
+  "captured": false,
+  "services": [
+    {
+      "uuid": "0000184F-0000-1000-8000-00805F9B34FB",
+      "primary": true,
+      "characteristics": [
+        {"uuid": "00002BC7-0000-1000-8000-00805F9B34FB", "flags": ["write", "write-without-response"]},
+        {"uuid": "00002BC8-0000-1000-8000-00805F9B34FB", "flags": ["read", "notify"]},
+        {"uuid": "00002BC8-0000-1000-8000-00805F9B34FB", "flags": ["read", "notify"]}
+      ]
+    }
+  ],
+  "notes": "Synthetic BASS Scan-Delegator decoy for the rogue-Auracast-source honeypot (R2). Service 0x184F (Broadcast Audio Scan); 0x2BC7 = Broadcast Audio Scan Control Point (a Broadcast Assistant writes Add/Modify/Set-Code/Remove Source here -> captured as a gatt/write by the gatt-server honeypot, decoded by recon.parse_bass_control_point); two empty 0x2BC8 Broadcast Receive State slots (idle, no synced source). Served via `myrmecocystus gatt --personality lab_auracast_demo`. Lab / authorized use only."
+}

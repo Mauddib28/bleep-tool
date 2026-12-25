@@ -1,0 +1,6 @@
+{
+  "number": "+15551234567",
+  "alert_after_s": 1,
+  "answer_after_s": 3,
+  "connected_hold_s": 20
+}

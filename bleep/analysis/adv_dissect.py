@@ -60,6 +60,17 @@ _APPLE_CONTINUITY_TYPES: Dict[int, str] = {
     0x12: "find_my",
 }
 
+# W-ID4: compact scan/survey tags for service-data protocols that identify a
+# privacy/rotating advertiser's owner but aren't beacon frames (eddystone and
+# LE-Audio broadcast are handled separately above with richer per-frame detail).
+# Keyed by the ``SERVICE_DATA_PROTOCOL_LABELS`` token stored on each decoded
+# service-data entry (bleep/bt_ref/constants.py).
+_SD_PROTOCOL_DISPLAY = {
+    "google_fast_pair": "[fast-pair]",
+    "google_nearby": "[google-nearby]",
+    "exposure_notification": "[exposure-notif]",
+}
+
 # Eddystone URL scheme prefixes and expansion codes (device-library eddystone).
 _EDDYSTONE_SCHEMES = ["http://www.", "https://www.", "http://", "https://"]
 _EDDYSTONE_EXPANSIONS = [
@@ -293,6 +304,20 @@ def dissect_advertisement(
             if decoded:
                 entry["decoded"] = decoded
                 protocols.append("eddystone")
+        if u16 == "1852":  # Broadcast Audio Announcement (LE Audio / Auracast) → Broadcast_ID
+            from bleep.ble_ops.le_audio.recon import parse_broadcast_audio_announcement
+            ba = parse_broadcast_audio_announcement(raw)
+            if ba:
+                ba["protocol"] = "le_audio_broadcast"
+                entry["decoded"] = ba
+                protocols.append("le_audio_broadcast")
+        if u16 == "1856":  # Public Broadcast Announcement (PBP) → features (Encryption/SQ/HQ) + metadata
+            from bleep.ble_ops.le_audio.recon import parse_public_broadcast_announcement
+            pba = parse_public_broadcast_announcement(raw)
+            if pba:
+                pba["protocol"] = "le_audio_public_broadcast"
+                entry["decoded"] = pba
+                protocols.append("le_audio_public_broadcast")
         if protocol_label:
             protocols.append(protocol_label)
         if vendor_hint:
@@ -339,6 +364,37 @@ def dissect_advertisement(
             "ascii": _ascii(raw),
         })
 
+    # LE-Audio broadcast (Auracast): the Broadcast_ID from a Broadcast Audio Announcement (0x1852),
+    # plus whether a Basic Audio Announcement (0x1851) is present — its BASE lives in the periodic
+    # advertising, captured by the Phase-2 periodic-sync path, not here.
+    _ba = next((e.get("decoded") for e in result["service_data"]
+                if e.get("uuid_16") == "1852" and e.get("decoded")), None)
+    _has_base = any(e.get("uuid_16") == "1851"
+                    for e in result["service_data"] + result["service_uuids"])
+    if _ba or _has_base:
+        result["summary"]["le_audio_broadcast"] = {
+            "broadcast_id": (_ba or {}).get("broadcast_id"),
+            "basic_audio_announcement": _has_base,
+        }
+        protocols.append("le_audio_broadcast")
+
+    # RV-FUTURE-2: if AD type 0x27 (LE Supported Features) rode in the advertising
+    # data, infer the minimum Core Spec version the feature set implies and surface
+    # it in the summary. This is passive (no connection) BLE version enrichment; a
+    # persistence consumer can promote it onto the device record's bt_spec_version.
+    for _ad in result["advertising_data"]:
+        if _ad.get("ad_type") == 0x27 and _ad.get("raw_hex"):
+            try:
+                from bleep.ble_ops.classic.version import (
+                    infer_min_bt_version_from_le_features,
+                )
+                _ver = infer_min_bt_version_from_le_features(bytes.fromhex(_ad["raw_hex"]))
+            except Exception:  # noqa: BLE001 - enrichment must never break dissection
+                _ver = None
+            if _ver:
+                result["summary"]["min_bt_version"] = _ver
+            break
+
     result["summary"]["vendors"] = sorted(set(vendors))
     result["summary"]["protocols"] = sorted(set(protocols))
     return result
@@ -378,10 +434,27 @@ def format_beacon_summary(dissection: Optional[Mapping[str, Any]]) -> str:
                 tags.append(f"[eddystone {frame}]")
             else:
                 tags.append("[eddystone]")
+    for entry in dissection.get("service_data") or []:
+        decoded = entry.get("decoded") or {}
+        if decoded.get("protocol") == "le_audio_broadcast":
+            bid = decoded.get("broadcast_id")
+            tags.append(f"[auracast bid=0x{bid:06X}]" if bid is not None else "[auracast]")
+    # W-ID4: surface Google Nearby / Fast Pair / Exposure-Notification advertisers
+    # (the FCF1/FE2C/FD6F service-data owners) so a rotating privacy peer is
+    # recognisable in a plain scan, not just via ``acquire --by-service-data``.
+    for entry in dissection.get("service_data") or []:
+        # The SERVICE_DATA_PROTOCOL_LABELS token is stored at the entry top level
+        # (entries without a richer frame decoder carry no nested ``decoded``).
+        tag = _SD_PROTOCOL_DISPLAY.get(entry.get("protocol"))
+        if tag:
+            tags.append(tag)
     for entry in dissection.get("service_uuids") or []:
         decoded = entry.get("decoded") or {}
         if decoded.get("frame") == "pending":
             tags.append("[feaa-pending]")
+    la = (dissection.get("summary") or {}).get("le_audio_broadcast")
+    if la and not any("auracast" in t for t in tags):
+        tags.append("[auracast base-adv]")  # 0x1851 present (BASE is in periodic adv)
     if not tags:
         protocols = (dissection.get("summary") or {}).get("protocols") or []
         if "eddystone_pending" in protocols:

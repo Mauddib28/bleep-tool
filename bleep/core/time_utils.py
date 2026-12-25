@@ -18,9 +18,34 @@ strips ``tzinfo`` so its output is byte-shape identical to the legacy
 
 from __future__ import annotations
 
+import re
 from datetime import datetime, timedelta, timezone
 
-__all__ = ["utc_now", "utc_now_iso", "local_date_range_to_utc"]
+__all__ = ["utc_now", "utc_now_iso", "local_date_range_to_utc", "parse_duration"]
+
+_DURATION_UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800}
+_DURATION_RE = re.compile(r"^\s*(\d+)\s*([smhdw]?)\s*$", re.IGNORECASE)
+
+
+def parse_duration(value) -> timedelta:
+    """Parse a human duration (``7d``/``24h``/``30m``/``90s``/``2w``) to a ``timedelta``.
+
+    A bare integer is interpreted as **days** (the device-aging context this
+    serves — see A-9 ``db maintain --prune-older-than``).  Raises ``ValueError``
+    on malformed, zero, or negative input so callers can reject it cleanly.
+    """
+    if value is None:
+        raise ValueError("duration is required")
+    match = _DURATION_RE.match(str(value))
+    if not match:
+        raise ValueError(
+            f"invalid duration '{value}' (use e.g. 7d, 24h, 30m, 90s, 2w)"
+        )
+    amount = int(match.group(1))
+    if amount <= 0:
+        raise ValueError("duration must be > 0")
+    unit = (match.group(2) or "d").lower()
+    return timedelta(seconds=amount * _DURATION_UNITS[unit])
 
 
 def utc_now() -> datetime:

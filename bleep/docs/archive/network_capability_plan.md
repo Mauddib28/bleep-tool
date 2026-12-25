@@ -691,7 +691,7 @@ bleep network-enum --json
 ## References
 
 - **[PAN connection analysis](../pan_connection_analysis.md)** — BlueZ source code audit, D-Bus client lifetime findings, BNEP failure analysis, and requirements for a working connection
-- **BlueZ Documentation**: `workDir/BlueZDocs/org.bluez.Network.rst`, `workDir/BlueZDocs/org.bluez.NetworkServer.rst`
-- **BlueZ Source**: `workDir/bluez/profiles/network/connection.c` (client — no disconnect watch), `workDir/bluez/profiles/network/server.c` (server — has disconnect watch)
-- **BlueZ Scripts**: `workDir/BlueZScripts/test-network`, `test-nap`
+- **BlueZ Documentation**: `BlueZDocs/org.bluez.Network.rst`, `BlueZDocs/org.bluez.NetworkServer.rst`
+- **BlueZ Source**: `bluez/profiles/network/connection.c` (client — no disconnect watch), `bluez/profiles/network/server.c` (server — has disconnect watch)
+- **BlueZ Scripts**: `BlueZScripts/test-network`, `test-nap`
 - **Existing Patterns**: `bleep/dbuslayer/media.py`, `bleep/dbuslayer/device_le.py`

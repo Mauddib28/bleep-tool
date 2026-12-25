@@ -47,7 +47,7 @@ tail -f /tmp/bti__logging__agent.txt
 In another terminal, attempt to connect to the target device:
 
 ```bash
-bleep classic-enum D8:3A:DD:0B:69:B9
+bleep classic-enum AA:BB:CC:DD:EE:FF
 ```
 
 #### Step 4: Review Log Output
@@ -212,7 +212,7 @@ else:
 
 # Query all events for the target device
 print("\n" + "=" * 80)
-print("All Events for Device D8:3A:DD:0B:69:B9 (last 60 seconds):")
+print("All Events for Device AA:BB:CC:DD:EE:FF (last 60 seconds):")
 print("=" * 80)
 
 device_path = "/org/bluez/hci0/dev_D8_3A_DD_0B_69_B9"

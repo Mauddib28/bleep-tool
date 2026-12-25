@@ -4,7 +4,7 @@ The Management1 interface shares the same object path as Node1
 (``/org/bluez/mesh/node<uuid>``) and exposes provisioning operations
 and key database management.
 
-Reference: ``workDir/bluez/doc/mesh-api.txt`` lines 465–847.
+Reference: ``bluez/doc/mesh-api.txt`` lines 465–847.
 """
 
 from __future__ import annotations

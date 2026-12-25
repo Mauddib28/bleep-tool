@@ -384,14 +384,24 @@ Integer severity weights keep the score exact (no truncation). A device with no
 security concerns scores 0; any single concern raises the score by its severity
 weight.
 
+> **`high/medium/low_count` are DISTINCT (de-duplicated) findings, not raw concern rows
+> (`[3.7.88]`).** The score de-duplicates `security_concerns` via `_dedup_concerns`
+> (grouping identical `(name, description, risk)` — the same grouping the report renders)
+> **before** counting, so a device with N indistinguishable characteristics (e.g. 21 custom
+> write-without-response chars) counts that finding **once** (one medium → 2) instead of
+> maxing the score from pure repetition (21 × 2 → clamped 10). This keeps the score
+> consistent with the deduped finding list shown in the report. (Before the fix the score
+> summed raw rows, so any feature-rich BLE device auto-maxed at 10.)
+
 | Scenario | Calculation | Score |
 |----------|-------------|-------|
 | No concerns (clean) | 0 | **0** |
 | 1 low | 1 | **1** |
 | 1 medium | 2 | **2** |
 | 1 high | 3 | **3** |
-| 2 high + 1 medium | 3 + 3 + 2 = 8 | **8** |
-| 10 high | 30 → clamped | **10** |
+| 2 high + 1 medium (distinct) | 3 + 3 + 2 = 8 | **8** |
+| 10 high (distinct) | 30 → clamped | **10** |
+| 21 identical medium (1 distinct) | 1 × 2 | **2** |
 
 > **History note (F5, schema-independent).** Before this redesign the score used
 > a baseline of 5 with fractional weights (high 1.5 / medium 0.75 / low 0.25) and
@@ -419,7 +429,7 @@ classified via `_assign_concern_risk(concern, source="unknown")` before counting
 3. **No Context Awareness**: Algorithms don't consider device type, manufacturer, or known vulnerabilities
 4. **Permission Map Dependency**: Analysis quality depends on accurate permission map data from enumeration
 5. **Accessibility Score Simplification**: Score doesn't weight critical characteristics differently
-6. **Additive Score Model**: Security score is additive from a **baseline of 0** — a clean device scores 0 and each concern adds by severity (high 3 / medium 2 / low 1), capped at 10; higher scores indicate more exposure (F5)
+6. **Additive Score Model**: Security score is additive from a **baseline of 0** — a clean device scores 0 and each **distinct** concern adds by severity (high 3 / medium 2 / low 1), capped at 10; higher scores indicate more exposure. Concerns are **de-duplicated** (`_dedup_concerns`) before counting, so repeated identical findings count once (`[3.7.88]`; see the Security Score section)
 7. **Risk Classification Order-Dependent**: The first matching keyword rule wins; overlapping conditions (e.g., a `justworks` concern on a characteristic) resolve to the earlier rule
 
 ## Future Enhancement Opportunities

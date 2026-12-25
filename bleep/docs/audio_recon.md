@@ -13,6 +13,38 @@ Audio recon enumerates Bluetooth audio cards, profiles, and per-profile sources/
 > PulseAudio/PipeWire with Bluetooth support resolves this — see
 > [GATT Enumeration Troubleshooting](gatt_enumeration.md#troubleshooting-br-connection-profile-unavailable-on-dual-mode-devices).
 
+## A2DP capture from a source peer (host as A2DP sink)
+
+To record audio **from** a device that streams **to** the host (e.g. a phone playing music),
+present the host as an A2DP **sink** and capture BlueALSA's decoded A2DP source PCM:
+
+```bash
+# 1) Host as A2DP sink (frees WirePlumber's conflicting endpoints; operator-run).
+sudo bleep media-backends --start --free-conflicts --profiles a2dp-sink
+#    (add a2dp-source,hfp-ag too if you also want playback/HFP in the same session)
+
+# 2) On the phone, select this host as the audio output and start playback.
+#    A phone will not route A2DP to the default host Class-of-Device (0x000104, Computer).
+#    `audio-record --as-sink-cod` presents the host as an audio sink (default 0x240414:
+#    Audio/Video major, Loudspeaker, Rendering+Audio) for the capture and restores it after —
+#    no manual hciconfig needed. The phone must still enable Media + pick the codec on-device.
+
+# 3) Capture the phone's A2DP stream (stereo 44.1 kHz; --audio-backend implies --system):
+bleep audio-record <PHONE_MAC> music.wav --audio-backend bluealsa --as-sink-cod --duration 8
+bleep media-backends --stop
+```
+
+> **Audio-sink Class-of-Device (`--as-sink-cod`, WA-2).** Bare `--as-sink-cod` uses the default
+> `0x240414`; pass a value to override (`--as-sink-cod 0x240404`). To make every capture apply the
+> window without the flag, set `audio.auto_sink_cod: true` (optionally `audio.sink_cod: "0x…"`) in
+> `~/.config/bleep/bleep.yaml` (R-6). The window is reversible (the prior CoD is restored on exit) and
+> reuses the adapter layer's verified `set_class_value`/`revert_class`. See `bti-cod-change-toolchain`.
+
+BlueALSA decodes SBC/AAC/MP3/aptX/aptX-HD inline; LDAC needs the external `ldacdec`. The PCM
+is single-consumer — if a `bluealsa-aplay` is auto-playing the stream to the host it holds the
+PCM and `arecord` returns EBUSY (BLEEP surfaces the fix). A post-capture quality verdict
+(`[capture] … GOOD/…`) prints automatically.
+
 ## Commands
 
 ```bash
@@ -122,7 +154,34 @@ BLEEP now pre-flights this contention before cycling the device:
   `/proc/<pid>/comm`) to surface the exact bus name, object path, PID
   and backend that owns each competing endpoint.  All D-Bus calls run
   through `bleep.dbus.timeout_manager.call_method_with_timeout` (default
-  3 s) so a stuck bus cannot hang the scan.
+  3 s) so a stuck bus cannot hang the scan.  (R-7: this best-effort probe's
+  timeout logs at debug, not as a user-facing error, and no longer emits a
+  stray GLib source-removal warning.)
+
+### Pre-cycle path preflight (warn-only, R-2/R-4)
+
+Before `audio-record` / `audio-play` cycles the device, BLEEP **predicts** whether the chosen A2DP
+path can work and prints a classified, one-line hint — then **proceeds regardless** (advisory only,
+never blocks; `--hfp` and `--direct`/acquire paths are skipped). It composes the existing checks
+(endpoint contention + the R-8 BlueALSA codec matrix + the host Class-of-Device) with no extra probing:
+
+```
+[preflight BACKEND_CODEC_UNSUPPORTED] BlueALSA a2dp-sink cannot negotiate 'ldac' on this build …
+    ↳ See `media-backends --codecs`; pick a supported codec or a different backend.
+```
+
+The machine-readable codes and their remediation (`MEDIA_FAILURE_REMEDIATION` in `core/preflight.py`):
+
+| Code | Meaning | Fix |
+|------|---------|-----|
+| `NO_ADAPTER` | Adapter not present/ready | `hciconfig`, pass `--adapter hciX`, or power it up |
+| `BACKEND_CODEC_UNSUPPORTED` | Backend/role can't negotiate that codec on this build | `media-backends --codecs`; pick a supported codec/backend |
+| `ENDPOINT_CONTENTION` | A competing media endpoint owns the profile (Mode-A would lose `a2dp_select_eps`) | `--audio-backend bluealsa`, or stop the competitor (`media-backends --stop`) / `--exclusive-endpoint` |
+| `COD_SUPPRESSED` | Host CoD isn't an audio sink, so a phone won't route A2DP | re-run with `--as-sink-cod` (or `hciconfig <hci> class 0x240414`) — suppressed when that window is already being applied |
+
+> This is a *prediction*, not the only failure surface: a peer that simply isn't streaming still fails at
+> runtime. The integer `BLEEPError.code` taxonomy (exceptions) is unchanged; these string codes are a
+> pre-cycle return value.
 
 ### Severity semantics
 
@@ -132,6 +191,17 @@ BLEEP now pre-flights this contention before cycling the device:
 | `info`   | PipeWire / PulseAudio present but usually yield to BLEEP.               | Logged; acquire proceeds.                                                                       |
 | `warn`   | PipeWire / PulseAudio active with likely endpoint ownership.            | Logged; acquire proceeds.  If the transport timeout fires, a deep-probe report is re-injected. |
 | `block`  | BlueALSA active (primary A2DP Source/Sink owner — observed failure).    | `_acquire_via_endpoint` raises a `BLEEPError` with the full report **before** cycling the device, unless `--force-endpoint` is set. |
+
+> **Field note (F13, 2026-11-05 — live-proven):** the `info`/`warn` assumption that "PipeWire / PulseAudio
+> … usually yield to BLEEP" is **optimistic for vendor-codec sinks**. A correlated `dbus-monitor`+`btmon`
+> capture against a Sony DS220 (LDAC) showed PipeWire's **`/MediaEndpoint/A2DPSource/ldac`** winning
+> `a2dp_select_eps` — it received `SelectConfiguration`+`SetConfiguration` while BLEEP's
+> `/bleep/media/endpoint` got only `Release`, **even though BLEEP offered a byte-for-byte matching LDAC
+> endpoint**. Registering a *matching* codec does not help: BlueZ prefers the already-registered provider,
+> not the best codec match. When a provider is co-resident, prefer **`--direct`** (passive acquisition) or
+> stop the WirePlumber bluez5 monitor. The active-vs-passive trade-off (`Acquire` initiates a stream;
+> `TryAcquire` only attaches to one already streaming) is why `--direct`/`--try-acquire`/`--safe-acquire`
+> exist — see "Passive acquisition modes" below.
 
 ### Diagnosis and override
 
@@ -153,6 +223,63 @@ bleep audio-play <MAC> <file.wav> --force-endpoint
 bleep audio-record <MAC> <out.wav> --force-endpoint
 # (debug shell) audioplay --force-endpoint <file>
 # (debug shell) audiorec --force-endpoint <file>
+```
+
+### Passive acquisition modes (`--direct`)
+
+When a provider owns the device (F13), `--direct` acquires the provider-negotiated `MediaTransport1`
+instead of registering a BLEEP endpoint. All `--direct` acquires now log a **pre-acquire snapshot**
+(transport `State`, codec, config, volume, role) and what `Acquire()` will do given the state. Two opt-in
+variants control the active-vs-passive trade-off (both imply `--direct`; mutually exclusive):
+
+```bash
+# Non-initiating: attach ONLY to an already-streaming ('pending') transport; never
+# start one. Fails with NotAvailable if the transport is idle/active (nothing to attach to).
+bleep audio-play  <MAC> <file.wav> --try-acquire
+bleep audio-record <MAC> <out.wav> --try-acquire
+
+# State-aware: REFUSE to acquire a transport already streaming/owned by another
+# provider ('active'/'pending'), so the original owner's channel is not disrupted.
+# Proceeds only on an 'idle' transport. Override the refusal with --force-endpoint.
+bleep audio-play  <MAC> <file.wav> --safe-acquire
+bleep audio-record <MAC> <out.wav> --safe-acquire
+```
+
+`State` semantics (BlueZ `org.bluez.MediaTransport.rst`): `idle` = not streaming (default `Acquire()`
+**initiates** AVDTP Start); `pending` = streaming but not acquired (`Acquire`/`TryAcquire` takes the fd,
+may pre-empt a provider about to acquire); `active` = streaming **and** acquired by another process
+(`Acquire()` fails `NotAuthorized`).
+
+### Choosing the interaction mechanism (`--media-backend`, R-3)
+
+There are five ways to move A2DP audio (the interaction-mechanism map): **M1** host BlueALSA
+(`--audio-backend bluealsa`), **M2** PipeWire/PulseAudio (dead on headless hosts), **M3** a BLEEP-owned
+Mode-A endpoint (`RegisterEndpoint`), **M4** direct/acquire an existing transport
+(`--direct`/`--try-acquire`/`--safe-acquire`), **M5** raw sockets (SCO/ISO). `--media-backend` makes the
+choice explicit instead of inferring it from the legacy flags:
+
+```bash
+bleep audio-record <MAC> out.wav --media-backend bluealsa    # M1 (⇒ --audio-backend bluealsa)
+bleep audio-record <MAC> out.wav --media-backend endpoint    # M3 (BLEEP Mode-A endpoint)
+bleep audio-record <MAC> out.wav --media-backend direct      # M4 (⇒ --direct)
+```
+
+`auto` (default) leaves the existing flag-driven selection untouched. A non-auto value is
+**authoritative** — it sets the chosen mechanism and clears conflicting legacy flags (printing one
+override note); it is **selector-only** (no silent auto-reroute) and a no-op under `--hfp`. It is
+distinct from `--audio-backend`, which names the host *sound server* consumed by the M1/system path.
+
+### Winning selection for Mode-A (`--exclusive-endpoint`, R-5)
+
+Because a co-resident PipeWire provider wins `a2dp_select_eps` (F13), the M3 Mode-A endpoint usually
+loses. `--exclusive-endpoint` stops the competing PipeWire/WirePlumber provider **for the duration of
+the run** so the BLEEP endpoint wins, then restores it on exit (the Mode-A analogue of the
+`--as-sink-cod` window; reversible, never raises, no-op for the `--system`/`--audio-backend`/`--hfp`
+paths). A co-running **BlueALSA** daemon also registers an endpoint — it is *noted* (with a
+`media-backends --stop` hint), not stopped automatically.
+
+```bash
+bleep audio-record <MAC> out.wav --media-backend endpoint --exclusive-endpoint --codec aptx_hd
 ```
 
 ### Remediation
@@ -196,6 +323,31 @@ requirements beyond the sink case (headphones/speakers BLEEP connects *to*):
    a warn-level competitor even while stopped). The decode path handles the
    RTP-encapsulated SBC that A2DP transports carry (`rtpsbcdepay` + dynamic
    clock-rate), producing a standard PCM WAV.
+
+**Auto-resume (pause-on-cycle devices).** After acquiring the transport,
+`audio-record` sends an AVRCP `Play` (retrying until the player re-registers
+post-cycle) so devices that **pause** when the stream's consumer changes — e.g.
+the OnePlus — resume and actually stream, without a manual mid-capture nudge. Use
+`--no-autoplay` to leave the device's playback state untouched.
+
+**Higher-fidelity capture (`--codec aptx_hd`).** By default BLEEP registers an SBC
+sink. `audio-record --codec aptx_hd` registers an **aptX-HD** vendor endpoint
+(A2DP vendor `0x000000D7` / codec `0x0024`); if the source advertises aptX-HD it is
+negotiated and decoded via GStreamer `openaptxdec` (12-byte RTP strip) to a 24-bit
+WAV — higher resolution + lower noise floor than SBC. aptX (classic) is also
+decodable; **LDAC/LHDC are not** (no decoder). Requires the GStreamer `openaptx`
+plugin + libfreeaptx. The resolved codec and a quality verdict are printed after
+capture and persisted to the `audio_captures` table (schema v23).
+
+**Supported `--codec` values (role-aware, R-1).** The canonical choices come from one registry
+(`bleep/bt_ref/constants.py`): `audio-record` accepts `SBC` (default), `AAC`, `aptx_hd`, `ldac`, `auto`;
+`audio-play` additionally accepts `MP3`. `auto` lets the stack negotiate (no forced endpoint codec).
+Codec spellings are canonicalised — `aptX-HD`, `aptx-hd`, `"AptX HD"` all resolve to the `aptx_hd` token
+(`resolve_codec_token`), and map to the BlueALSA names via `codec_bluealsa_name`. **Decodability is
+narrower than negotiability:** `SBC`/`AAC`/`MP3`/`aptX`/`aptX-HD` decode inline; `ldac` is accepted and
+negotiable (and decodes only with the external `ldacdec`), and LHDC/aptX-Adaptive are identify-only (no
+decoder). Which codecs a given host *backend* can actually negotiate per role is reported by
+`bleep media-backends --codecs` (R-8, parsed from `bluealsa --help`).
 
 ### Capturing the HFP/HSP microphone (`audio-record --hfp`)
 

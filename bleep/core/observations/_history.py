@@ -47,6 +47,9 @@ def _decoded_matches(stored: Any, decoded: Dict[str, Any], decoded_json: str) ->
 def insert_adv(
     mac: str, rssi: int, data: bytes, decoded: Dict[str, Any],
     adapter: Optional[str] = None,
+    primary_phy: Optional[str] = None,
+    secondary_phy: Optional[str] = None,
+    periodic_adv_interval_ms: Optional[float] = None,
 ):
     mac = _normalize_mac(mac)
     if mac is None:
@@ -80,7 +83,9 @@ def insert_adv(
         ):
             return
         cur.execute(
-            "INSERT INTO adv_reports(mac,ts,rssi,data,decoded,adapter) VALUES (?,?,?,?,?,?)",
+            "INSERT INTO adv_reports"
+            "(mac,ts,rssi,data,decoded,adapter,primary_phy,secondary_phy,"
+            "periodic_adv_interval_ms) VALUES (?,?,?,?,?,?,?,?,?)",
             (
                 mac,
                 utc_now_iso(),
@@ -88,6 +93,9 @@ def insert_adv(
                 data,
                 decoded_json,
                 adapter,
+                primary_phy,
+                secondary_phy,
+                periodic_adv_interval_ms,
             ),
         )
 

@@ -400,7 +400,7 @@ def _cmd_pair_probe(mac: str, timeout: int, state: DebugState) -> None:
         except dbus.exceptions.DBusException:
             pass
     else:
-        print(f"[-] No capability succeeded — device requires explicit auth")
+        print("[-] No capability succeeded — device requires explicit auth")
 
 
 def _cmd_pair_single(

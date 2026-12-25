@@ -108,13 +108,15 @@ class ReconnectionMonitor:
             try:
                 if not self.device.is_connected():
                     self._handle_disconnect()
-                time.sleep(1.0)  # Check connection state every second
+                # Interruptible poll interval: wake immediately on stop so stop_monitoring()'s
+                # join() returns promptly instead of racing a fixed sleep (B-RECON-1).
+                self._stop_event.wait(1.0)  # Check connection state every second
             except Exception as e:
                 print_and_log(
                     f"[-] Error in reconnection monitor: {str(e)}",
                     LOG__DEBUG
                 )
-                time.sleep(2.0)  # Wait longer on error
+                self._stop_event.wait(2.0)  # Wait longer on error (interruptible)
     
     def _handle_disconnect(self):
         """Handle device disconnection by attempting to reconnect."""
@@ -144,9 +146,14 @@ class ReconnectionMonitor:
                 LOG__DEBUG
             )
             
-            # Wait before attempting reconnection
-            time.sleep(delay)
-            
+            # Wait before attempting reconnection — interruptibly, so a stop_monitoring() during
+            # the backoff aborts the loop BEFORE issuing connect() instead of reconnecting a
+            # device the caller just tore down (B-RECON-1). Event.wait returns True iff the stop
+            # flag was set during the wait; the synchronous reconnect_check path never sets it, so
+            # this is sleep-equivalent there.
+            if self._stop_event.wait(delay):
+                break
+
             try:
                 # Attempt to reconnect
                 if self.device.connect(retry=3):
@@ -181,12 +188,12 @@ class ReconnectionMonitor:
                         try:
                             if self.device.force_service_resolution(timeout=10):
                                 print_and_log(
-                                    f"[+] Services resolved after explicit refresh",
+                                    "[+] Services resolved after explicit refresh",
                                     LOG__GENERAL,
                                 )
                             else:
                                 print_and_log(
-                                    f"[-] Service refresh timed-out",
+                                    "[-] Service refresh timed-out",
                                     LOG__DEBUG,
                                 )
                         except Exception as e:

@@ -26,12 +26,14 @@ A. Test BLEEP as NAP host, peer as PANU client (exercises E7 --authorize):
    1. On the BLEEP host: ensure prerequisites, create the bridge, then run
         sudo modprobe bnep
         sudo ip link add pan0 type bridge 2>/dev/null; sudo ip link set pan0 up
-        python3 -m bleep classic-pan serve --role nap --bridge pan0 --authorize
+        python3 -m bleep classic-pan server-reg --role nap --bridge pan0 --authorize
       (leave it running; it prints inbound-client authorizations)
    2. Find the BLEEP host's adapter MAC:  bluetoothctl show | grep 'Controller'
-   3. On THIS peer host:
+   3. On THIS peer host (``--role`` names the REMOTE service to attach to — BLEEP is
+      hosting a NAP (0x1116), so request ``nap``, NOT ``panu`` (0x1115) which a NAP
+      host does not offer → org.bluez.Error.NotSupported):
         sudo python3 bleep/scripts/pan_peer.py connect <BLEEP_ADAPTER_MAC> \
-             --role panu --pair --hold
+             --role nap --pair --hold
       → BLEEP logs "inbound BNEP client ... → authorized"; peer prints its bnepX.
    4. Ctrl-C the peer (auto-disconnect), then Ctrl-C BLEEP (auto-unregister).
 
@@ -44,11 +46,21 @@ B. Test BLEEP as PANU client, peer as NAP host (exercises E5 monitor + G8):
    2. Find THIS peer host's adapter MAC (bluetoothctl show).
    3. On the BLEEP host, in one terminal watch state:
         python3 -m bleep classic-pan monitor <PEER_ADAPTER_MAC>
-      and in another connect:
-        python3 -m bleep classic-pan connect <PEER_ADAPTER_MAC> --role panu --trust
+      and in another connect (``--role`` = the peer's REMOTE service; the peer hosts
+      a NAP, so request ``nap``):
+        python3 -m bleep classic-pan connect <PEER_ADAPTER_MAC> --role nap --trust
       → BLEEP's monitor prints connected=True + interface; connect verifies via
         the PropertiesChanged signal (G8).
    4. Disconnect / Ctrl-C both sides.
+
+C. GN (Group Network, 0x1117) — same as A/B with ``--role gn`` on both sides
+   (N-I). GN is a *local group bridge* (no WAN/NAT/forward/DHCP), so the host side
+   needs only the bridge, exactly like NAP:
+     host:   sudo ip link add pan1 type bridge; sudo ip link set pan1 up
+             sudo python3 bleep/scripts/pan_peer.py serve --role gn --bridge pan1
+     client: python3 -m bleep classic-pan connect <HOST_MAC> --role gn --trust
+   → ``classic-pan status <HOST_MAC>`` reports ``uuid`` = ``…1117…``. Drive the
+   whole thing from the bench with ``ROLE=gn bash scripts/pan_bench_probe.sh``.
 
 Pairing note: PAN requires a bond+trust on at least one side. Use ``--pair`` on
 ``connect`` (or pair once with ``bluetoothctl``) before the first connection.

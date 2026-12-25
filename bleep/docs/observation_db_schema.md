@@ -10,6 +10,7 @@ The observation database is a SQLite database located at `~/.bleep/observations.
 
 | Version | Added Features | Migration Notes |
 |---------|---------------|-----------------|
+| 33 | Per-device bearer preference (W-BR4, 2026-11-27) | `devices`: added `preferred_bearer` (`le`/`bredr`/NULL) — an **opt-in BLEEP-side** preference, distinct from BlueZ's `Device1.PreferredBearer`, honoured by BLEEP's own `gatt-enum`/`connect` **auto** path (survives an orphaned `Device1` / unbonded peer; identity-aware so it follows a rotating NRPA). Set via `bleep bearer pref <mac> le\|bredr` (clear with `auto`/`clear`); an explicit `--transport`/`--bearer` always overrides. Store/read: `set_device_bearer_pref` / `get_device_bearer_pref`. Additive `ALTER TABLE … ADD COLUMN` per-column migration; **default `auto` behaviour unchanged while NULL**. No new index (keyed by `mac` PK / existing `idx_devices_identity_key`). |
 | 1 | Initial schema with devices, services, characteristics tables | |
 | 2 | Renamed problematic column names to avoid Python keyword conflicts:<br>- `class` → `device_class` in devices table<br>- `state` → `transport_state` in media_transports table | Backward compatibility maintained |
 | 3 | Added `device_type` field for improved device classification:<br>- Values: 'unknown', 'classic', 'le', or 'dual' | Basic classification added |
@@ -21,7 +22,7 @@ The observation database is a SQLite database located at `~/.bleep/observations.
 | 8 | MAC address normalisation to uppercase | One-time migration converts all MAC columns (`devices.mac`, `adv_reports.mac`, `services.mac`, `classic_services.mac`, `char_history.mac`, `media_players.mac`, `media_transports.mac`, `pbap_metadata.mac`, `aoi_analysis.mac`, `device_type_evidence.mac`, `sdp_records.mac`) to `UPPER()`.  `_normalize_mac()` enforces uppercase on all write paths. |
 | 9 | UUID normalisation to uppercase | One-time migration converts UUID columns in `services.uuid`, `characteristics.uuid`, `classic_services.uuid`, `sdp_records.uuid`, and `char_history.service_uuid`/`char_uuid` to `UPPER()`.  `_normalize_uuid()` enforces uppercase on all write paths. |
 | 10 | Data fidelity enrichment | Added `descriptors` table. `devices`: added `tx_power`, `modalias`, `icon`, `service_data`, `advertising_data`.  `services`: added `is_primary`, `includes`.  `characteristics`: added `mtu`.  New APIs: `get_characteristic_id()`, `upsert_descriptors()`.  `upsert_services` ON CONFLICT now updates `handle_start`/`handle_end`/`name` via COALESCE. |
-| 11 | AoI augmentation (added in package v2.8.4; current package 3.1.0) | `aoi_analysis`: added `pairing_profile` (JSON), `sdp_summary` (JSON), `post_pair_delta` (JSON) columns.  Stores JustWorks pairing probe results, Classic SDP analysis summary, and post-pair service delta per device.  Non-destructive `ALTER TABLE ADD COLUMN` migration; NULL columns ignored by older code.  `store_aoi_analysis()` updated with 9-column INSERT and full ON CONFLICT update. |
+| 11 | AoI augmentation (added in package v2.8.4; current package 3.2.1) | `aoi_analysis`: added `pairing_profile` (JSON), `sdp_summary` (JSON), `post_pair_delta` (JSON) columns.  Stores JustWorks pairing probe results, Classic SDP analysis summary, and post-pair service delta per device.  Non-destructive `ALTER TABLE ADD COLUMN` migration; NULL columns ignored by older code.  `store_aoi_analysis()` updated with 9-column INSERT and full ON CONFLICT update. |
 | 12 | Phase 2 persistence gap closure (v3.0) | **New tables:** `pairing_events` (full pairing workflow per attempt), `security_maps` (per-enumeration landmine/permission maps), `media_enumerations` (full media-enum snapshots), `audio_recon` (host-level audio recon).  **New device columns:** `uuids` (JSON), `paired` (BOOLEAN), `trusted` (BOOLEAN), `bonded` (BOOLEAN), `sighting_count` (INT), `fingerprint_changed` (BOOLEAN).  **New sdp_records columns:** `mas_instance_id` (INT), `supported_message_types` (TEXT), `supported_features` (TEXT).  All 7 data domains now persist to DB: scan ads, signal notifications, pairing events, media enumerations, audio recon, security maps, survey metadata. |
 | 13 | AoI analysis details (v3.0) | `aoi_analysis`: added `analysis_details` (JSON) column for storing full analysis output alongside summary fields. Non-destructive `ALTER TABLE ADD COLUMN` migration. |
 | 14 | Remote Bluetooth version detection (v3.0) | `devices`: added 6 columns for remote BT version info — `lmp_version` (INT), `lmp_subversion` (INT), `bt_manufacturer` (INT), `bt_spec_version` (TEXT, full SIG name e.g. "Bluetooth® Core Specification 5.0"), `lmp_features` (TEXT, JSON feature page hex strings), `version_queried_at` (DATETIME). Populated by `query_remote_version()` and stored via `query_and_store_remote_version()`. |
@@ -31,6 +32,21 @@ The observation database is a SQLite database located at `~/.bleep/observations.
 | 18 | `sdp_records.source` provenance (2026-07-24) | Added a `source` TEXT column recording which SDP discovery source produced each record: `"dbus"`, `"browse"`, `"xml"`, `"records"`, or a merged `"a+b"` label (from `discover_services_sdp(source="merge"/"all")`). Additive migration (`ALTER TABLE … ADD COLUMN`); existing rows get NULL (unknown provenance). `upsert_sdp_record()` stores `source` but **excludes it from change-detection**, so re-observing identical content from a different source never creates a spurious history row. Powers `SDPAnalyzer`'s `source_discrepancy` anomaly. |
 | 19 | Multi-antenna provenance | Added `devices.seen_by` (JSON list of adapters `hciN` that observed the device, union-merged on upsert), `devices.enumerated_by` (TEXT, adapter that last GATT-enumerated), and `adv_reports.adapter` (TEXT, collecting antenna; included in the consecutive-identical dedup key). Additive `ALTER TABLE … ADD COLUMN` migration; existing rows get NULL. |
 | 20 | Enumerator recency (2026-09-04) | Added `devices.enumerated_at` (DATETIME, last **successful** GATT). Survey / `enum-scan` / AoI stamp it with `enumerated_by`. Additive `ALTER TABLE`. Used with `--enum-cooldown` so collector re-sights do not immediately re-enumerate. |
+| 21 | HFP/AT-command surface (2026-10-09) | **New table** `hfp_observations` (+ `idx_hfp_observations_mac`, `_ts`): per-probe HFP-AG fingerprint — `profile`, `channel`, `reachable`, `brsf`, `slc` (JSON: CIND order/ranges/values, CHLD, codecs), `identity` (JSON: CGMI/CGMM/CGMR/CGSN), `network` (JSON), `findings` (JSON), `raw` (JSON transcript), `adapter`. `probe_ag()` persists on every probe. APIs `store_hfp_observation()`, `get_hfp_observations()`. |
+| 22 | Resolved media codec (2026-10-09) | `media_transports`: added `codec_name` (TEXT). `snapshot_media_transport()` resolves vendor codecs (A2DP codec 0xFF) from the negotiated configuration to aptX / aptX HD / LDAC / LHDC via `bt_ref.constants.identify_vendor_codec()`; standard codecs via `get_codec_name()`. Additive `ALTER TABLE`. |
+| 23 | Audio capture quality (2026-10-09) | **New table** `audio_captures` (+ `idx_audio_captures_mac`, `_ts`): per-recording quality — `path`, `codec`, `duration_s`, `sample_rate`, `channels`, `bit_depth`, `peak_dbfs`, `rms_dbfs`, `verdict`, `issues` (JSON), `adapter`. `audio-record` persists via `store_audio_capture()`; APIs `store_audio_capture()`, `get_audio_captures()`. |
+| 24 | Address-type-aware retention + RPA identity linkage (2026-10-09) | `devices`: added `addr_subtype` (TEXT: `public`/`static-random`/`rpa`/`nrpa`/`unknown`, classified from the address bits by `analysis.identity.classify_ble_address`, set on upsert) and `identity_key` (TEXT). **New table** `identities` (one row per physical device; collapses RPA rotation). `rebuild_identities()` persists the payload-strategy collapse (+ idempotent addr_subtype backfill); `retention_plan()` is a dry-run address-type-aware pruning planner and `apply_retention()` the gated delete. APIs: `rebuild_identities()`, `retention_plan()`, `apply_retention()`. CLI `db identities` / `db retention [--apply]`. Additive `ALTER TABLE` + `CREATE TABLE`. |
+| 25 | BR/EDR discoverability — Inquiry Access Codes (2026-10-09) | `devices`: added `discoverable_mode` (TEXT: `general`/`limited`/`unknown`). `classic-scan` records GIAC (`0x9E8B33`) responders as `general`; `classic-scan --limited` runs a raw-HCI LIAC (`0x9E8B00`) inquiry (`ble_ops/classic/limited_inquiry.py`) and records limited-discoverable devices (pairing window) as `limited`. Surfaced in `db show`. Additive `ALTER TABLE`. |
+| 26 | Extended-advertising provenance | `adv_reports`: added PHY / periodic-advertising-interval columns parsed from the HCI LE Extended Advertising Report (BT5 controllers only). Additive `ALTER TABLE`; existing rows get NULL. |
+| 27 | Brute write-acceptance map | `security_maps`: added `write_results` (JSON) recording which characteristics accepted a probe write during a brute pass. Additive `ALTER TABLE`. |
+| 28 | Honeypot events (2026-10-14) | **New table** `honeypot_events` (+ `idx_honeypot_events_peer`, `_ts`): inbound honeypot interactions (GATT read/write/subscribe, RFCOMM/AT, HFP, OBEX-push, L2CAP), **ingested idempotently** (sha1 `event_hash`) from the event-log JSONL. Standalone — no `devices` FK (the attacker is not necessarily an enumerated device). APIs: `ingest_honeypot_events()`, `query_honeypot_events()`, `honeypot_attacker_rollup()`, `honeypot_summary()`. CLI `db honeypot [--summary]`; subsystem `bleep myrmecocystus {events,attackers,summary,status}`. `CREATE TABLE IF NOT EXISTS` migration. |
+| 29 | Automatic PIN storage (2026-10-14) | **New table** `device_pin_codes` (FK `devices(mac)` cascade; + `idx_device_pin_codes_mac`, `_last_used`): stored legacy PINs / SSP passkeys per device for automatic reuse, several candidates per device ranked by net success; `pin_enc` forward-compat column (`"none"` = cleartext v1). APIs: `upsert_device_pin_code()`, `get_device_pin_code()`/`get_device_pin_candidates()`, `get_device_pin_codes()`, `increment_pin_success()/_failure()`, `remove_device_pin_code()`. CLI `db pin-code(s)`; consumed by `pair --use-database-pin`/`--store-pin` and the brute path (F4/FW3). `CREATE TABLE IF NOT EXISTS` migration. |
+| 30 | LE-Audio recon | **New table** `le_audio_recon` (`bleep/core/observations/_le_audio.py`): append-only LE-Audio Tier-A recon snapshots per device — PACS / ASCS / BASS presence + BIG-encryption flag + the full recon `report` JSON. APIs: `ingest_le_audio_recon()`, `get_le_audio_recon()`. `CREATE TABLE IF NOT EXISTS` migration. |
+| 31 | Signal/event envelope log (SIG-6) | **New table** `signal_events`: append-only log of D-Bus property-change signals and other events that have no `char_history` home. `mac` is **nullable** so adapter-level (non-device-scoped) events can be recorded. `CREATE TABLE IF NOT EXISTS` migration. |
+| 32 | Durable identity fingerprint + device-role hint (W-ID3/W-ID6, 2026-11-27) | `devices`: added `adv_uuid_hash` / `gatt_uuid_hash` (stable 12-hex digests of the **distinctive** advertised- and GATT-service-UUID sets — order- and 16/128-bit-SIG-form-invariant, computed over the UUID **set** so a privacy handset's rotating opaque adv payload never feeds them) and `product_hint` (device-role guess such as `fast_pair_handset`; **additive to `device_type`** — never changes the transport class). Computed by `ble_ops.le.fingerprint.identity_fingerprint()` (role by `analysis.product_hint.infer_product_hint()`); **auto-persisted via a columns-only `UPDATE` — never bumps `last_seen` or re-derives `device_type`** — when a GATT enumeration writes services (`upsert_services`), and on `db fingerprint <mac> --persist`. Surfaced in `db show` (`Role hint` line) and `db fingerprint`. Additive `ALTER TABLE … ADD COLUMN` per-column migration + `idx_devices_adv_uuid_hash` / `idx_devices_gatt_uuid_hash`. |
+| 33 | Per-device bearer preference (W-BR4, 2026-12) | `devices`: added `preferred_bearer` (TEXT, `le`/`bredr`) — opt-in BLEEP-side bearer preference honoured only on the `auto` `gatt-enum`/`connect` path (distinct from BlueZ's `Device1.PreferredBearer`); identity-aware, default behaviour unchanged while NULL. Additive `ALTER TABLE … ADD COLUMN`. Set via `bleep bearer pref <mac> le\|bredr`. |
+| 34 | Service-level encryption-gate rollup (Phase D/E, 2026-12) | `security_maps`: added `service_rollup` (JSON `{service_uuid: {gate_category: [char_uuid]}}`) — a self-contained per-service view of which characteristics are gated and why, derived from `permission_map` + the GATT mapping (no new state), persisted alongside the maps. Additive `ALTER TABLE … ADD COLUMN`. |
+| 35 | Device identity-field change history (C2, 2026-12-04) | **New table** `device_field_history` `{mac, field, old_value, new_value, ts, source}` + `idx_dfh_mac` / `idx_dfh_mac_field` / `idx_dfh_ts`: append-only, **FK-less** (survives a device prune, like `adv_reports`/`signal_events`), structured per-column history of changes to the tracked `devices` identity columns, with a **source** provenance tag (`scan`/`gatt-enum`/`classic-enum`/`classic-scan`/`connect`/`dis`/`reset`/`backfill`). Replaces C1's `signal_events` ride-along (one-time idempotent **backfill** of existing `device_field_change` rows). Written atomically from `upsert_device` (new keyword-only `source=`) on a genuine change, and by `reset_device_uuids`. APIs: `get_device_field_history()`. CLI `db field-history`. **Also this version:** `devices.uuids` became a **MONOTONIC UNION** (A.3 — never shrinks/empties, canonicalised; cleared with `db fingerprint --reset-uuids`). `CREATE TABLE IF NOT EXISTS` migration. |
 
 ## Database Relationship Diagram
 
@@ -377,7 +393,7 @@ Primary table for storing discovered Bluetooth devices. This is the central tabl
 | icon | TEXT | NULL | Icon hint from BlueZ (e.g., `'phone'`, `'audio-card'`) derived from device class. Added in schema v10. |
 | service_data | JSON | NULL | Service-specific advertising data keyed by service UUID. Added in schema v10. |
 | advertising_data | JSON | NULL | Raw advertising data structures from `org.bluez.Device1.AdvertisingData`. Added in schema v10. |
-| uuids | JSON | NULL | JSON array of advertised service UUIDs. Added in schema v12. |
+| uuids | JSON | NULL | JSON array of advertised service UUIDs. Added in schema v12. **As of v35 (A.3) this is a MONOTONIC UNION** — `upsert_device` stores `canonical(stored) ∪ canonical(incoming)`, canonicalised to one form, so it **never shrinks and never empties** (a partial/empty scan is a no-op). This keeps the W-ID6 `adv_uuid_hash` stable across NRPA rotation. Semantics are therefore **cumulative advertised** (not latest); clear the accumulation with `db fingerprint <mac> --reset-uuids` when a device genuinely changed its services. Changes are logged to `device_field_history`. |
 | paired | BOOLEAN | NULL | Whether the device is currently paired. Added in schema v12. |
 | trusted | BOOLEAN | NULL | Whether the device is trusted. Added in schema v12. |
 | bonded | BOOLEAN | NULL | Whether the device has a stored long-term key (bonded). Added in schema v12. |
@@ -386,7 +402,7 @@ Primary table for storing discovered Bluetooth devices. This is the central tabl
 | lmp_version | INT | NULL | Remote LMP version byte from `Read_Remote_Version_Information`. Added in schema v14. |
 | lmp_subversion | INT | NULL | Remote LMP subversion from `Read_Remote_Version_Information`. Added in schema v14. |
 | bt_manufacturer | INT | NULL | Remote Bluetooth controller manufacturer company ID. Added in schema v14. |
-| bt_spec_version | TEXT | NULL | Human-readable Bluetooth spec version (e.g. `"Bluetooth 5.0"`). Added in schema v14. |
+| bt_spec_version | TEXT | NULL | Human-readable Bluetooth spec version (e.g. `"Bluetooth® Core Specification 5.0"`) from an authoritative `query_remote_version()` (sets `version_queried_at`). May instead hold a passively-**inferred lower bound** marked `≥ … (inferred from LE features)` written by `promote_inferred_bt_version()` from AD 0x27 during a scan — gap-fill only (never overwrites an authoritative value) and leaves `version_queried_at` NULL. Added in schema v14. |
 | lmp_features | TEXT | NULL | JSON array of LMP feature page hex strings. Added in schema v14. |
 | version_queried_at | DATETIME | NULL | Timestamp of last successful remote version query. Added in schema v14. |
 | firmware_revision | TEXT | NULL | DIS Firmware Revision String (0x2A26). Added in schema v15. |
@@ -400,20 +416,25 @@ Primary table for storing discovered Bluetooth devices. This is the central tabl
 | seen_by | JSON | NULL | JSON array of adapter names (`hciN`) that observed this device. Union-merged on upsert so a second antenna adds to the set. Added in schema v19. |
 | enumerated_by | TEXT | NULL | Adapter that last successfully **GATT (LE)**-enumerated this device. Last-writer-wins. Written only on `EnumerationResult.success`. Survey JSON emits the field when set. AoI reports / `db show` also read it. Added in schema v19. |
 | enumerated_at | DATETIME | NULL | Naive-UTC ISO timestamp of that last successful **GATT (LE)** enumeration. Survey `--enum-cooldown` skips devices newer than this. Added in schema v20. |
+| addr_subtype | TEXT | NULL | BLE address sub-type: `public` / `static-random` / `rpa` / `nrpa` / `unknown`, classified from the address bits by `analysis.identity.classify_ble_address` (set on upsert; backfilled by `rebuild_identities`). Drives address-type-aware retention. Added in schema v24. See [Bluetooth addressing](bluetooth_addressing.md). |
+| identity_key | TEXT | NULL | Stable identity that collapses RPA/rotating-address churn — member rows of one physical device share the key (see the `identities` table). Written by `rebuild_identities()`. Added in schema v24. |
+| discoverable_mode | TEXT | NULL | BR/EDR Inquiry Access Code response: `general` (answered GIAC `0x9E8B33`) / `limited` (answered LIAC `0x9E8B00` — pairing window) / `unknown`. Set by `classic-scan` / `classic-scan --limited`. Added in schema v25. |
+| adv_uuid_hash | TEXT | NULL | Stable 12-hex digest of the **distinctive advertised**-service-UUID set (ubiquitous GAP/GATT/DIS excluded; order- and 16/128-bit-SIG-form-invariant). Rotation-invariant — computed over the UUID set, so a privacy handset's rotating opaque adv payload never feeds it; lets a later NRPA sighting re-bind to a known device by hash. Written by a columns-only UPDATE (never bumps `last_seen`). Added in schema v32 (W-ID6). See [gatt_enumeration](gatt_enumeration.md). |
+| gatt_uuid_hash | TEXT | NULL | Stable 12-hex digest of the **distinctive GATT**-service-UUID set (from the `services` table; same exclusions/invariances as `adv_uuid_hash`). NULL until a GATT enumeration is persisted. Added in schema v32 (W-ID6). |
+| product_hint | TEXT | NULL | Device-role guess derived from distinctive service/service-data UUIDs + Appearance/Class-of-Device (e.g. `fast_pair_handset` / `fast_pair_accessory` / `fast_pair_device` / `le_audio_handset` / `le_audio_device` / `hearing_device`). **Additive to `device_type`** — a hint only, never changes the transport class and never an identity merge. Written by `analysis.product_hint.infer_product_hint()`. Added in schema v32 (W-ID3). |
+| preferred_bearer | TEXT | NULL | **Opt-in BLEEP-side** per-device bearer preference (`le`/`bredr`), honoured by BLEEP's own `gatt-enum`/`connect` **auto** path — distinct from BlueZ's `Device1.PreferredBearer` (W-BR2). Survives an orphaned `Device1`/unbonded peer; **identity-aware** (a `mac` with no own preference inherits the most-recent `identity_key` sibling's, so it follows a rotating NRPA). Set via `bleep bearer pref <mac> le\|bredr` (clear with `auto`/`clear`); an explicit `--transport`/`--bearer` always wins; default `auto` behaviour unchanged while NULL. Added in schema v33 (W-BR4). |
 
-> **PLANNED — schema v21, per-transport enumeration stamps.** `enumerated_by` /
-> `enumerated_at` are **LE/GATT-only** and keep that meaning. The planned
-> two-phase enumerator adds `br_enumerated_by` (TEXT) and `br_enumerated_at`
-> (DATETIME) recording the adapter and naive-UTC timestamp of the last
-> successful BR/EDR SDP enumeration (≥1 record returned); `--enum-cooldown`
-> is then evaluated per transport against the matching column. Separate
-> columns are deliberate — combining transports is an analysis-side concern.
-> Additive `ALTER TABLE` migration, no rewrite of existing rows. Design:
-> `todo_tracker.md` → "Option B — two-phase transport-priority enumerator".
+> **NOTE — enumeration stamps are LE/GATT-only.** `enumerated_by` / `enumerated_at`
+> record the last successful **GATT (LE)** enumeration. A per-transport BR/EDR
+> enumeration stamp (`br_enumerated_by` / `br_enumerated_at`) remains a planned
+> option (see `todo_tracker.md` → two-phase transport-priority enumerator); it was
+> **not** what schema v21 became (v21 added the `hfp_observations` table).
 
 **Indexes:**
 - `idx_devices_device_type` on `device_type` - Fast filtering by device type
 - `idx_devices_last_seen` on `last_seen` - Time-based queries and "recent devices" filtering
+- `idx_devices_addr_subtype` on `addr_subtype` (schema v24); `idx_devices_identity_key` on `identity_key` (schema v24)
+- `idx_devices_adv_uuid_hash` on `adv_uuid_hash`; `idx_devices_gatt_uuid_hash` on `gatt_uuid_hash` (schema v32) - re-bind a rotating sighting to a known device by UUID-set hash
 
 **Usage Notes:**
 - MAC addresses are normalized to uppercase for consistency (since schema v8)
@@ -648,6 +669,44 @@ Stores the complete history of characteristic values for time-series analysis. E
 - Entries are automatically inserted during `multi_read_all` operations and characteristic monitoring
 - The composite index on `(mac, service_uuid, char_uuid)` enables fast timeline queries for specific characteristics
 
+### device_field_history
+
+Append-only, per-column history of changes to a device's **identity/metadata columns** (schema v35, C2). Each
+row records one tracked `devices` column changing to a different value, with the prior and new values as
+separate columns plus a provenance tag. It complements `char_history` (characteristic *values*) and
+`signal_events` (D-Bus property-change *signals*): this is the identity-column change log.
+
+**Primary Key:** `id` (INTEGER AUTOINCREMENT)
+
+**Foreign Key:** none — **deliberately FK-less** (like `adv_reports`/`signal_events`), so the change history
+**survives a `prune_devices_older_than` device-row prune** (an aged-out device's identity drift is still
+forensic signal).
+
+**Indexes:**
+- `idx_dfh_mac` on `(mac)`
+- `idx_dfh_mac_field` on `(mac, field)` — fast per-device-per-column timeline
+- `idx_dfh_ts` on `ts`
+
+| Column | Type | Constraints | Description |
+|--------|------|------------|-------------|
+| id | INTEGER | PRIMARY KEY, AUTOINCREMENT | Unique identifier. |
+| mac | TEXT | NOT NULL | Device MAC address (no FK — see above). |
+| field | TEXT | NOT NULL | The `devices` column that changed (one of the tracked identity columns: `device_class`, `bt_spec_version`, `bt_manufacturer`, `appearance`, `manufacturer_id`, `modalias`, `firmware_revision`, `software_revision`, `model_number`, `dis_manufacturer_name`, `pnp_vendor_id`, `pnp_product_id`, `pnp_product_version`, `uuids`). |
+| old_value | TEXT | NULL | Stringified prior value (NULL on a reset/clear). |
+| new_value | TEXT | NULL | Stringified new value (NULL on a `uuids` reset). |
+| ts | DATETIME | DEFAULT CURRENT_TIMESTAMP | When the change was recorded (UTC). |
+| source | TEXT | NULL | Provenance of the observation that caused the change: `scan`, `gatt-enum`, `classic-enum`, `classic-scan`, `connect`, `dis`, `reset` (from `db fingerprint --reset-uuids`), `backfill` (one-time v35 migration from `signal_events`), or NULL. |
+
+**Usage Notes:**
+- Written **atomically** on the same cursor as the triggering `upsert_device`, **best-effort** (a journal
+  failure never fails the device write). Only on an *existing* row, only when the stored value was non-NULL
+  and *genuinely* differs (`uuids` compared as a set / A.3 monotonic-union growth).
+- Set the provenance by calling `upsert_device(mac, source="<tag>", **cols)` (keyword-only; not a device column).
+- Read via `get_device_field_history(mac, field=None, limit=100)` (newest-first) or the CLI `db field-history
+  <mac> [--field <column>] [--limit N]`; a compact tail also appears in `db show`.
+- Supersedes the earlier C1 approach of logging `device_field_change` rows into `signal_events` (those rows
+  were backfilled into this table on the v35 migration).
+
 ### media_players
 
 Stores snapshots of AVRCP (Audio/Video Remote Control Profile) media player state. Used for tracking media playback capabilities and current state.
@@ -688,7 +747,8 @@ Stores snapshots of A2DP (Advanced Audio Distribution Profile) media transport s
 | mac | TEXT | NULL | Device MAC address. **Note:** No foreign key constraint - media transports may exist without device records. |
 | transport_state | TEXT | NULL | Current transport state: `'idle'`, `'pending'`, `'active'`, `'disconnected'`. **Note:** Column renamed from `'state'` in schema v2 to avoid Python keyword conflict. |
 | volume | INT | NULL | Current volume level (typically 0-127 or 0-100 depending on device). |
-| codec | INT | NULL | Audio codec identifier. Common values: `0x00` (SBC), `0x02` (MPEG-1,2 Audio), `0x04` (AAC), etc. |
+| codec | INT | NULL | A2DP codec identifier byte. Common values: `0x00` (SBC), `0x02` (AAC), `0xFF` (vendor-specific — aptX/aptX HD/LDAC/LHDC, identified from the configuration). |
+| codec_name | TEXT | NULL | Resolved human-readable codec (`SBC` / `aptX` / `aptX HD` / `LDAC` / `LHDC` / …). For a vendor codec (`0xFF`), resolved from the negotiated configuration's vendor + codec IDs via `identify_vendor_codec()`. Added in schema v22. |
 | ts | DATETIME | NULL | Snapshot timestamp in ISO 8601 format (UTC). When the transport state was captured. |
 
 **Usage Notes:**
@@ -925,6 +985,145 @@ Host-level audio reconnaissance snapshots (Schema v12). Unlike other tables, thi
 - Host-level snapshots — rows are not associated with a specific device (`mac` is absent)
 - Append-only — one row per audio-recon run
 - Written via `store_audio_recon()`; read via `get_audio_recon(limit=10)` (most-recent snapshots first; default cap is 10)
+
+### hfp_observations
+
+Per-probe HFP/HSP Audio-Gateway AT-command surface fingerprint (schema v21) — the
+same fingerprint the menura HFP personas are built from, tracked over time.
+
+**Primary Key:** `id` (INTEGER AUTOINCREMENT). Append-only (one row per probe).
+
+| Column | Type | Description |
+|--------|------|-------------|
+| id | INTEGER | PK AUTOINCREMENT |
+| mac | TEXT | Device MAC (FK → `devices(mac)` ON DELETE CASCADE) |
+| ts | DATETIME | Probe timestamp (UTC) |
+| profile | TEXT | `hfp-ag` or `hsp-ag` |
+| channel | INT | RFCOMM channel of the AG |
+| reachable | BOOLEAN | Whether the SLC was established |
+| brsf | INT | `+BRSF` AG feature bitmask |
+| slc | JSON | SLC result — `+CIND` order/ranges/values, `+CHLD`, codecs, indicators |
+| identity | JSON | `+CGMI`/`+CGMM`/`+CGMR`/`+CGSN` as disclosed |
+| network | JSON | `+COPS`/`+CNUM`/service state |
+| findings | JSON | Probe findings/notes (e.g. "IMEI disclosed over HFP") |
+| raw | JSON | AT transcript (`send → {lines, trailer}`) |
+| adapter | TEXT | Collecting adapter (`hciN`) |
+
+**Written by** `probe_ag()` (best-effort) on every `classic-hfp probe`. **APIs:**
+`store_hfp_observation()`, `get_hfp_observations(mac, limit=20)`. **Indexes:**
+`idx_hfp_observations_mac`, `idx_hfp_observations_ts`.
+
+### audio_captures
+
+Per-recording audio-capture quality (schema v23).
+
+**Primary Key:** `id` (INTEGER AUTOINCREMENT). Append-only.
+
+| Column | Type | Description |
+|--------|------|-------------|
+| id | INTEGER | PK AUTOINCREMENT |
+| mac | TEXT | Device MAC (FK → `devices(mac)` ON DELETE CASCADE) |
+| ts | DATETIME | Capture timestamp (UTC) |
+| path | TEXT | Output WAV path |
+| codec | TEXT | Resolved codec (e.g. `SBC`, `aptX HD`) |
+| duration_s | REAL | Duration (seconds) |
+| sample_rate | INT | Sample rate (Hz) |
+| channels | INT | Channel count |
+| bit_depth | TEXT | Effective/nominal bit depth (e.g. `21/24`) |
+| peak_dbfs | REAL | Peak level (dBFS) |
+| rms_dbfs | REAL | RMS level (dBFS) |
+| verdict | TEXT | Quality verdict (GOOD / OK WITH ISSUES / SILENT / EMPTY) |
+| issues | JSON | Detected issues (clipping/dropouts/DC/…) |
+| adapter | TEXT | Collecting adapter |
+
+**Written by** `audio-record` (all modes) via `store_audio_capture()`. **APIs:**
+`store_audio_capture()`, `get_audio_captures(mac, limit=20)`. **Indexes:**
+`idx_audio_captures_mac`, `idx_audio_captures_ts`.
+
+### identities
+
+Stable device identities that collapse RPA/rotating-address churn (schema v24) — one
+row per physical device; member `devices` rows carry the same `identity_key`. See
+[Bluetooth addressing](bluetooth_addressing.md).
+
+**Primary Key:** `identity_key` (TEXT). Rebuilt (DELETE + repopulate) on each run.
+
+| Column | Type | Description |
+|--------|------|-------------|
+| identity_key | TEXT | PK — stable key hashed from the member set |
+| label | TEXT | Best human label (name / payload sig), or NULL |
+| strategy | TEXT | Grouping strategy (`payload`) |
+| member_count | INT | Number of member addresses |
+| addr_subtypes | JSON | Distinct `addr_subtype`s among members |
+| first_seen / last_seen | DATETIME | Span across members |
+| updated_at | DATETIME | When the identity was last rebuilt |
+
+**Written by** `rebuild_identities()` (reuses `analysis.identity.collapse_identities`,
+payload strategy) — which also backfills `devices.addr_subtype` and writes
+`devices.identity_key`. Consumed by address-type-aware retention. **CLI:** `db identities`.
+
+### honeypot_events
+
+Inbound honeypot interactions (schema v28) captured while BLEEP serves a decoy — every
+honeypot surface (BLE `gatt-server`, classic SPP/AT, HFP-AG) and the adjacent inbound
+listeners (OBEX-push, L2CAP) emit `log_event(...)` to the JSONL event log, which
+`ingest_honeypot_events()` folds into this table **idempotently** (by `event_hash`), so
+captures survive JSONL rotation and become queryable/joinable. **Standalone — no `devices`
+FK** (the attacker is not necessarily a BLEEP-enumerated device).
+
+**Primary Key:** `id` (INTEGER AUTOINCREMENT). **Unique:** `event_hash`.
+
+| Column | Type | Description |
+|--------|------|-------------|
+| id | INTEGER | PK (autoincrement) |
+| ts | DATETIME | Event timestamp (naive-UTC ISO, from the JSONL record) |
+| protocol | TEXT | Capture protocol: `gatt` / `rfcomm` / `hfp` / `obexpush` / `l2cap` |
+| kind | TEXT | Event kind: `read` / `write` / `subscribe` / `connect` / `command` / `disconnect` / … |
+| peer_mac | TEXT | Attacker peer address (NULL when the surface cannot attribute it, e.g. BlueZ `StartNotify`) |
+| adapter | TEXT | Local adapter (`hciN`) the honeypot was bound to |
+| detail | JSON | Per-event payload (e.g. `{char_uuid, value_hex}` for GATT, `{cmd}` for AT/HFP) |
+| event_hash | TEXT | UNIQUE sha1 of `ts\|protocol\|kind\|peer_mac\|adapter\|detail` — the idempotency key |
+
+**Indexes:** `idx_honeypot_events_peer` on `peer_mac`, `idx_honeypot_events_ts` on `ts`.
+
+**Written by** `ingest_honeypot_events(path=None)` (INSERT OR IGNORE). **Queried by**
+`query_honeypot_events(peer, since, limit)`, `honeypot_attacker_rollup(since)`, and
+`honeypot_summary(since, top)`. **CLI:** `db honeypot [<PEER>] [--summary] [--since] [--limit]`;
+**subsystem:** `bleep myrmecocystus {events,attackers,summary,status}`.
+
+### device_pin_codes
+
+Stored pairing credentials (schema v29) for **automatic reuse** — the legacy PINs (and, flagged
+low-reuse, SSP passkeys) that worked for a device, so a later pairing can skip the prompt/brute.
+The spec gives a device **one active PIN**, but several **candidates** coexist (brute attempts; a
+PIN changed between engagements), ranked by net success. **PINs are secrets:** masked in logs/CLI
+by default; the DB-file permission is the trust boundary; `pin_enc` is the forward-compat hook for
+optional at-rest encryption (`"none"` = cleartext in v1 — deemed unnecessary for the single-user DB).
+
+**Primary Key:** `id` (INTEGER AUTOINCREMENT). **Unique:** `(mac, pin_type, pin_code)`.
+
+| Column | Type | Description |
+|--------|------|-------------|
+| id | INTEGER | PK (autoincrement) |
+| mac | TEXT | Device address (FK `devices(mac)` ON DELETE CASCADE) |
+| pin_code | TEXT | The stored credential (opaque form; cleartext when `pin_enc='none'`) |
+| pin_enc | TEXT | Encoding of `pin_code` — `'none'` (v1 cleartext); forward-compat for encryption |
+| pin_type | TEXT | `legacy` (BlueZ `RequestPinCode`, reusable) / `ssp_passkey` (`RequestPasskey`, low-reuse) |
+| source | TEXT | How it was learned: `user_entered` / `stored_from_pairing` / `brute` |
+| success_count | INTEGER | Times this candidate produced a successful pairing (ranks it up) |
+| failure_count | INTEGER | Times it failed (ranks it down) |
+| last_used | DATETIME | Last success/failure stamp |
+| ts | DATETIME | First recorded |
+
+**Indexes:** `idx_device_pin_codes_mac` on `mac`, `idx_device_pin_codes_last_used` on `last_used`.
+
+**Written by** `upsert_device_pin_code(mac, pin_code, pin_type, source)` (ON CONFLICT bumps `source`/
+`ts`, keeps counters) and `increment_pin_success/_failure(mac, pin_code)`. **Read by**
+`get_device_pin_code(mac, pin_type)` (best candidate) / `get_device_pin_candidates(mac, pin_type)`
+(ranked) / `get_device_pin_codes(mac)` (all types). **Removed by** `remove_device_pin_code(...)`
+(operator-driven, never automatic). **CLI:** `db pin-codes` / `db pin-code <MAC> [--set PIN]
+[--pin-type ...] [--remove] [--show-pin]`. **Consumed by** `pair --use-database-pin` (offer first) /
+`--store-pin` (persist on success) and the brute path (`source="brute"`).
 
 ## Device Type Classification Logic
 

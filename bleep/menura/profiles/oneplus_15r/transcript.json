@@ -1,0 +1,20 @@
+{
+  "name": "oneplus-15r",
+  "source": "live HFP-AG raw AT surface probe 2026-10-08 (OnePlus 15R, CPH2771, 78:ED:BC:23:67:96); see bleep/docs/menura/profiles/oneplus_15r.enumeration_2026-10-08.md. Expected identity values are persona placeholders, not real device PII.",
+  "steps": [
+    {"send": "AT+BRSF=756", "expect": {"lines": ["+BRSF: 3951"], "trailer": "OK"}, "note": "re-captured 2026-12-19: live device now advertises hf_indicators (bit10) + eSCO-S4 (bit11) -> 3951 (was 879 on 2026-10-08; firmware drift). Samsung=4079 (adds ecc)."},
+    {"send": "AT+CMEE=1", "expect": {"lines": [], "trailer": "OK"}},
+    {"send": "AT+CIND=?", "expect": {"lines": ["+CIND: (\"call\",(0,1)),(\"callsetup\",(0-3)),(\"service\",(0-1)),(\"signal\",(0-5)),(\"roam\",(0,1)),(\"battchg\",(0-5)),(\"callheld\",(0-2))"], "trailer": "OK"}, "note": "re-captured 2026-12-19: BlueDroid mixed notation — call/roam '(0,1)' comma, ranges '(0-3)' hyphen. Identical Android form to Samsung (both live-captured). Was all-comma in the 2026-10-08 transcription."},
+    {"send": "AT+CGSN", "expect": {"lines": [], "trailer": "+CME ERROR: 0"}, "note": "does NOT disclose IMEI (vs Samsung)"},
+    {"send": "AT+CGMI", "expect": {"lines": ["+CGMI: \"OnePlus\""], "trailer": "OK"}, "note": "quoted manufacturer via per-command response (R1)"},
+    {"send": "AT+CGMM", "expect": {"lines": ["+CGMM: CPH2771"], "trailer": "OK"}, "note": "3GPP-prefixed via default (N1)"},
+    {"send": "AT+XAPL=0000-0000-0000,10", "expect": {"lines": ["+XAPL=iPhone,2"], "trailer": "OK"}, "note": "implements Apple ext (R1 response)"},
+    {"send": "AT+CNUM", "expect": {"lines": ["+CNUM: ,\"+15555550199\",145,,4"], "trailer": "OK"}, "note": "SIM provisioned -> answers (placeholder subscriber #)"},
+    {"send": "AT+CGMR", "expect": {"lines": [], "trailer": "+CME ERROR: 0"}},
+    {"send": "AT+GCAP", "expect": {"lines": [], "trailer": "+CME ERROR: 0"}},
+    {"send": "AT+IPHONEACCEV=1,1,1", "expect": {"lines": [], "trailer": "OK"}, "note": "tolerated -> bare OK"},
+    {"send": "AT+BIND?", "expect": {"lines": [], "trailer": "OK"}},
+    {"send": "AT+CHLD=?", "expect": {"lines": ["+CHLD: (0,1,2,3)"], "trailer": "OK"}},
+    {"send": "AT+XEVENT=USER-AGENT,COM.PLANTRONICS,PLT V8200 Series,151,5.52", "expect": {"lines": [], "trailer": "OK"}, "note": "vendor HF-info ext tolerated -> bare OK (real OnePlus answered OK across MITM captures 2026-12-17/18; a bare ERROR was a honeypot tell). See bti-reassess-honeypot."}
+  ]
+}

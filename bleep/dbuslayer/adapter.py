@@ -13,6 +13,7 @@ from bleep.core.constants import (
 import dbus
 import dbus.mainloop.glib
 from gi.repository import GLib
+import os
 import shutil
 import subprocess
 import time
@@ -22,7 +23,7 @@ from typing import Optional
 from bleep.bt_ref.constants import *
 from bleep.bt_ref.exceptions import *
 from bleep.bt_ref.utils import dbus_to_python
-from bleep.core.log import get_logger
+from bleep.core.log import get_logger, logging__user_action
 from bleep.core.errors import BleepError
 from bleep.dbuslayer.bus import get_bus as _get_bus
 from bleep.dbuslayer.manager import (
@@ -30,6 +31,18 @@ from bleep.dbuslayer.manager import (
 )
 
 logger = get_logger(__name__)
+
+# CB-1: substrings that mark a failed inner ``bluetoothctl`` mgmt command. The tool
+# exits 0 even when the command fails, so success must also be gated on the output not
+# containing any of these (case-insensitive).
+_MGMT_FAIL_MARKERS = (
+    "fail",            # "Set Dev Class failed, ..."
+    "invalid param",   # "status 0x0d (Invalid Parameters)"
+    "not supported",
+    "not available",
+    "permission denied",
+    "unable to",
+)
 
 # B-2: bound Adapter1.ConnectDevice at the D-Bus layer.
 #
@@ -408,7 +421,9 @@ class system_dbus__bluez_adapter:
         try:
             powered = self.adapter_properties.Get(ADAPTER_INTERFACE, "Powered")
             return bool(powered)
-        except Exception:
+        except Exception as exc:  # readiness probe must never raise; keep broad catch
+            # T-DBUS-1: surface the cause at DEBUG so "not ready" ≠ silent read failure.
+            logger.debug("is_ready: Powered read failed, reporting not-ready (%s)", exc)
             return False
 
     def get_connected_devices(self) -> list:
@@ -424,7 +439,10 @@ class system_dbus__bluez_adapter:
                 "org.freedesktop.DBus.ObjectManager",
             )
             managed = obj_mgr.GetManagedObjects()
-        except dbus.exceptions.DBusException:
+        except dbus.exceptions.DBusException as exc:
+            # T-DBUS-1: a bus-query failure is not "nothing connected" — log it so an
+            # empty result can be told apart from a genuinely empty adapter.
+            logger.debug("get_connected_devices: GetManagedObjects failed (%s)", exc)
             return []
 
         connected = []
@@ -454,7 +472,9 @@ class system_dbus__bluez_adapter:
                 "org.freedesktop.DBus.ObjectManager",
             )
             managed = obj_mgr.GetManagedObjects()
-        except dbus.exceptions.DBusException:
+        except dbus.exceptions.DBusException as exc:
+            # T-DBUS-1: distinguish "no adapters" from "could not enumerate" (e.g. bluetoothd down).
+            logger.debug("list_adapters: GetManagedObjects failed (%s)", exc)
             return []
 
         adapters = []
@@ -617,7 +637,13 @@ class system_dbus__bluez_adapter:
                 timeout=10,
             )
             output = (result.stdout + result.stderr).strip()
-            success = result.returncode == 0
+            # CB-1: ``bluetoothctl`` returns exit 0 even when an inner mgmt command
+            # fails (e.g. ``Set Dev Class failed, status 0x0d (Invalid Parameters)``),
+            # so the exit code alone yields a false success. Also scan the output for
+            # failure markers and treat any hit as failure.
+            lowered = output.lower()
+            inner_failure = any(m in lowered for m in _MGMT_FAIL_MARKERS)
+            success = (result.returncode == 0) and not inner_failure
             if not success:
                 logger.warning(f"bluetoothctl command failed: {output}")
             return success, output
@@ -637,22 +663,363 @@ class system_dbus__bluez_adapter:
         select = f"mgmt.select {self._mgmt_index()}"
         return self._run_bluetoothctl_mgmt(select, " ".join(cmd_parts))
 
-    def set_class(self, major: int, minor: int) -> bool:
-        """Set the device class via the kernel management socket.
+    # -- Class of Device: multi-tool setter (CB-2) --------------------------
+    #
+    # Tool preference: the kernel **mgmt** path is always preferred. ``hciconfig``
+    # is a *deprecated* BlueZ tool and is used only as a fallback — when mgmt fails
+    # (e.g. ``Set Dev Class failed, status 0x0d`` on CSR controllers) *and* hciconfig
+    # is actually present in the environment. For a permanent change we write
+    # ``main.conf [General] Class`` and report (never perform) the daemon restart.
+    # Every runtime path verifies the result by reading the Class back.
+
+    MAIN_CONF_PATH = "/etc/bluetooth/main.conf"
+
+    def set_class(
+        self,
+        major: int,
+        minor: int,
+        *,
+        method: str = "auto",
+        persist: bool = False,
+        save_original: bool = True,
+        verify: bool = True,
+        cod_value: Optional[int] = None,
+    ) -> bool:
+        """Set the adapter Class of Device, preferring mgmt and falling back to HCI.
 
         Parameters
         ----------
-        major : int
-            Major device class (e.g. 1=Computer, 2=Phone, 4=Audio/Video).
-        minor : int
-            Minor device class within the major category.
+        major, minor : int
+            Major (0–0x1f) / minor (0–0x3f) device class. e.g. 4/2 = Audio/Video,
+            Hands-free.
+        method : {"auto", "mgmt", "hci", "main-conf"}
+            Tool selection. ``auto`` tries mgmt first and falls back to the
+            deprecated ``hciconfig`` HCI write only if mgmt fails *and* hciconfig is
+            available. ``mgmt``/``hci`` force a single runtime tool. ``main-conf``
+            (or ``persist=True``) writes a permanent value to ``main.conf``.
+        persist : bool
+            Shorthand for ``method="main-conf"`` (permanent).
+        save_original : bool
+            Capture the pre-change class to a state file so :meth:`revert_class`
+            can restore it (runtime methods only).
+        verify : bool
+            Read the Class back and confirm it matches before reporting success.
 
-        Requires CAP_NET_ADMIN or root.
+        Requires CAP_NET_ADMIN or root. Returns True only on a *verified* success.
         """
-        ok, out = self._mgmt_cmd("mgmt.class", str(major), str(minor))
-        if ok:
-            logger.info(f"Device class set to major={major} minor={minor}")
-        return ok
+        if not (0 <= int(major) <= 0x1F) or not (0 <= int(minor) <= 0x3F):
+            logger.error(f"Invalid class major={major} minor={minor} "
+                         f"(major 0–0x1f, minor 0–0x3f)")
+            return False
+        major, minor = int(major), int(minor)
+
+        if persist or method == "main-conf":
+            return self._set_class_main_conf(major, minor)
+
+        if method not in ("auto", "mgmt", "hci", "mgmt-hci"):
+            logger.error(f"Unknown class method {method!r}")
+            return False
+
+        if save_original:
+            self._save_class_state()
+
+        # T1-5: "mgmt-hci" sends HCI Write-Class-of-Device through bluetoothd's mgmt socket
+        # (MGMT_OP_HCI_CMD_SYNC 0x5B) — cooperating with bluetoothd, carrying the full CoD. It is
+        # KERNEL-gated (a 2026 mgmt addition); `auto` tries it first and falls through cleanly when
+        # unsupported (e.g. kernel ≤6.6 / BlueZ ≤5.72), preserving the proven mgmt/hci chain.
+        order = {"auto": ("mgmt-hci", "mgmt", "hci"), "mgmt": ("mgmt",),
+                 "hci": ("hci",), "mgmt-hci": ("mgmt-hci",)}[method]
+        last_err = ""
+        for tool in order:
+            if tool == "mgmt":
+                ok, out = self._set_class_mgmt(major, minor)
+            elif tool == "mgmt-hci":
+                ok, out = self._set_class_mgmt_hci(major, minor, cod_value=cod_value)
+            else:
+                ok, out = self._set_class_hci(major, minor, cod_value=cod_value)
+            if not ok:
+                last_err = out
+                logger.warning(f"class set via {tool} failed: {out}")
+                continue
+            if verify and not self._verify_class(major, minor):
+                last_err = f"{tool} reported success but readback mismatched"
+                logger.warning(last_err)
+                continue
+            logging__user_action(f"Device class set to major={major} minor={minor} via {tool}"
+                                  + ("" if verify else " (unverified)"))
+            return True
+
+        logger.error(f"Failed to set device class via {'/'.join(order)}: {last_err}")
+        return False
+
+    def set_class_value(self, cod: int, *, method: str = "auto",
+                        save_original: bool = True, verify: bool = True) -> bool:
+        """Set the full 24-bit Class of Device *cod* (e.g. a persona's exact value).
+
+        Decodes major/minor for the mgmt path and passes the exact value to the HCI
+        path (which can carry the service bits mgmt cannot). Used by the honeypot to
+        present a persona's phone CoD instead of the host's default Computer class.
+        """
+        cod = int(cod)
+        if not (0 <= cod <= 0xFFFFFF):
+            logger.error(f"Invalid CoD value 0x{cod:x} (must be 24-bit)")
+            return False
+        major, minor = (cod >> 8) & 0x1F, (cod >> 2) & 0x3F
+        return self.set_class(major, minor, method=method,
+                              save_original=save_original, verify=verify,
+                              cod_value=cod)
+
+    def _set_class_mgmt(self, major: int, minor: int) -> tuple[bool, str]:
+        """Kernel mgmt path (preferred)."""
+        return self._mgmt_cmd("mgmt.class", str(major), str(minor))
+
+    def _set_class_mgmt_hci(self, major: int, minor: int,
+                            cod_value: Optional[int] = None) -> tuple[bool, str]:
+        """T1-5: HCI ``Write_Class_Of_Device`` (opcode 0x0C24) via bluetoothd's mgmt socket
+        (``MGMT_OP_HCI_CMD_SYNC`` 0x5B) — cooperating with bluetoothd, carrying the full 24-bit
+        CoD (service bits included), without the raw-HCI ``HCI_CHANNEL_USER`` adapter-down dance.
+
+        **Kernel-gated:** probed via ``mgmt_supports``; on a kernel without 0x5B it returns a
+        clean ``(False, "unsupported")`` so ``set_class(auto)`` falls through to the mgmt/hci
+        chain. Verification is done by the caller's read-back."""
+        try:
+            from bleep.hardware import mgmt as _mgmt
+        except Exception as exc:  # noqa: BLE001 — module import should not break class-setting
+            return False, f"mgmt module unavailable: {exc}"
+        idx = _mgmt.adapter_index(self.adapter_name)
+        probe = __import__("struct").pack("<HBBH", 0x1001, 0, 0, 0)  # Read Local Version probe
+        if _mgmt.mgmt_supports(idx, _mgmt.MGMT_OP_HCI_CMD_SYNC, probe) is not True:
+            return False, "HCI_CMD_SYNC (0x5B) unsupported on this kernel"
+        if cod_value is not None:
+            value = int(cod_value) & 0xFFFFFF
+        else:
+            current = self.get_class() or 0
+            value = (int(current) & 0xFFE000) | (major << 8) | (minor << 2)
+        try:
+            _mgmt.hci_cmd_sync(idx, 0x0C24, value.to_bytes(3, "little"))  # Write Class of Device
+            return True, f"hci_cmd_sync Write-CoD 0x{value:06x}"
+        except _mgmt.MgmtError as exc:
+            return False, str(exc)
+
+    def _set_class_hci(self, major: int, minor: int,
+                       cod_value: Optional[int] = None) -> tuple[bool, str]:
+        """Deprecated-but-working fallback: raw HCI ``Write_Class_Of_Device``.
+
+        With *cod_value* (a full 24-bit CoD, e.g. a persona's exact
+        ``class_of_device``) it writes that value verbatim — service bits included.
+        Otherwise it preserves the controller's current service-class bits and
+        replaces only the major/minor, so the full value stays coherent. Guarded on
+        hciconfig being present — absent → honest failure, never a silent no-op.
+        """
+        if not shutil.which("hciconfig"):
+            return False, "hciconfig not available in this environment"
+        if cod_value is not None:
+            value = int(cod_value) & 0xFFFFFF
+        else:
+            current = self.get_class() or 0
+            value = (int(current) & 0xFFE000) | (major << 8) | (minor << 2)
+        hexval = f"0x{value:06x}"
+        try:
+            result = subprocess.run(
+                ["hciconfig", self.adapter_name, "class", hexval],
+                capture_output=True, text=True, timeout=10,
+            )
+            out = (result.stdout + result.stderr).strip()
+            lowered = out.lower()
+            ok = result.returncode == 0 and not any(
+                m in lowered for m in _MGMT_FAIL_MARKERS
+            )
+            return ok, out or f"hciconfig class {hexval}"
+        except Exception as e:  # noqa: BLE001
+            return False, str(e)
+
+    def _verify_class(self, major: int, minor: int,
+                      retries: int = 3, delay: float = 0.3) -> bool:
+        """Read the Class back and confirm major/minor match (with brief retries)."""
+        for _ in range(max(1, retries)):
+            val = self.get_class()
+            if val is not None:
+                if ((int(val) >> 8) & 0x1F) == major and ((int(val) >> 2) & 0x3F) == minor:
+                    return True
+            time.sleep(delay)
+        return False
+
+    def _class_state_path(self) -> str:
+        cache = os.path.join(os.path.expanduser("~"), ".cache", "bleep")
+        return os.path.join(cache, f"cod_{self.adapter_name}.txt")
+
+    def _save_class_state(self) -> None:
+        """Persist the current class so :meth:`revert_class` can restore it."""
+        val = self.get_class()
+        if val is None:
+            return
+        try:
+            path = self._class_state_path()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as fh:
+                fh.write(f"0x{int(val):06x}\n")
+        except OSError as e:
+            logger.debug(f"could not save class state: {e}")
+
+    def revert_class(self) -> bool:
+        """Restore the class saved before the last temporary set on this adapter."""
+        path = self._class_state_path()
+        try:
+            with open(path) as fh:
+                saved = int(fh.read().strip(), 16)
+        except (OSError, ValueError):
+            logger.error(f"no saved class to revert for {self.adapter_name} "
+                         f"(expected {path})")
+            return False
+        logging__user_action(f"reverting {self.adapter_name} class to 0x{saved:06x}")
+        # Restore the full 24-bit value (service bits included) — a prior persona CoD
+        # changes the service bits too, so a major/minor-only restore would leave them.
+        return self.set_class_value(saved, save_original=False)
+
+    # --- BD_ADDR (public address) — sibling of set_class/revert_class ---------
+    def _address_state_path(self) -> str:
+        cache = os.path.join(os.path.expanduser("~"), ".cache", "bleep")
+        return os.path.join(cache, f"bdaddr_{self.adapter_name}.txt")
+
+    def _save_address_state(self) -> None:
+        """Persist the current BD_ADDR so :meth:`revert_address` can restore it."""
+        from bleep.hardware import bd_addr as _bd
+        val = _bd.get_public_address(self.adapter_name)
+        if not val:
+            return
+        try:
+            path = self._address_state_path()
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w") as fh:
+                fh.write(val.strip().upper() + "\n")
+        except OSError as e:
+            logger.debug(f"could not save BD_ADDR state: {e}")
+
+    def _verify_address(self, expected: str, retries: int = 4, delay: float = 0.4) -> bool:
+        """Read the BD_ADDR back and confirm it matches (with brief retries — the CSR
+        path power-cycles the controller, so the new value settles after a moment)."""
+        from bleep.hardware import bd_addr as _bd
+        want = str(expected).strip().upper()
+        for _ in range(max(1, retries)):
+            cur = _bd.get_public_address(self.adapter_name)
+            if cur and cur.strip().upper() == want:
+                return True
+            time.sleep(delay)
+        return False
+
+    def set_public_address(self, address: str, *, method: str = "auto",
+                           persist: bool = False, save_original: bool = True,
+                           verify: bool = True) -> bool:
+        """Set the adapter public BD_ADDR, preferring mgmt and falling back to btmgmt,
+        then native **CSR BCCMD** for CSR controllers (where mgmt 0x0039 is
+        unsupported). The sibling of :meth:`set_class`.
+
+        ``method`` : {"auto","mgmt","btmgmt","csr"}. By default the CSR path writes the
+        **volatile** store, so the change reverts on a cold re-plug and never alters
+        flash. ``persist=True`` writes the CSR **flash** store instead — permanent and
+        NOT reversible without re-flashing (CSR-only). Requires CAP_NET_ADMIN / root.
+        Returns True only on a *verified* success. (The CSR BCCMD framing lives in
+        ``hardware/bd_addr.py``, re-implemented from BlueZ ``tools/bdaddr.c``.)
+        """
+        from bleep.hardware import bd_addr as _bd
+        addr = str(address).strip().upper()
+        if not _bd.is_valid_bdaddr(addr):
+            logger.error(f"Invalid BD_ADDR {address!r}")
+            return False
+        if save_original:
+            self._save_address_state()
+        try:
+            used = _bd.set_adapter_bdaddr(self.adapter_name, addr, method=method,
+                                          persist=persist)
+        except _bd.MgmtError as e:
+            logger.error(f"Failed to set BD_ADDR on {self.adapter_name}: {e}")
+            return False
+        if verify and not self._verify_address(addr):
+            logger.warning(f"BD_ADDR set via {used} but readback mismatched")
+            return False
+        logging__user_action(f"{self.adapter_name} BD_ADDR set to {addr} via {used}"
+                             + ("" if verify else " (unverified)"))
+        return True
+
+    def revert_address(self) -> bool:
+        """Restore the BD_ADDR saved before the last temporary set on this adapter."""
+        from bleep.hardware import bd_addr as _bd
+        path = self._address_state_path()
+        try:
+            with open(path) as fh:
+                saved = fh.read().strip()
+        except OSError:
+            logger.error(f"no saved BD_ADDR to revert for {self.adapter_name} "
+                         f"(expected {path})")
+            return False
+        if not _bd.is_valid_bdaddr(saved):
+            logger.error(f"saved BD_ADDR {saved!r} is malformed")
+            return False
+        logging__user_action(f"reverting {self.adapter_name} BD_ADDR to {saved}")
+        return self.set_public_address(saved, save_original=False)
+
+    def _set_class_main_conf(self, major: int, minor: int) -> bool:
+        """Permanent path: write ``[General] Class`` in main.conf; report restart.
+
+        Backs up main.conf, sets the major/minor value (BlueZ OR-s in the service
+        bits from registered profiles at startup), and tells the operator a daemon
+        restart is required. Never restarts bluetoothd (a destructive host change,
+        mirroring ``deploy --profile legacy-compat``).
+        """
+        value = (major << 8) | (minor << 2)
+        hexval = f"0x{value:06x}"
+        path = self.MAIN_CONF_PATH
+        if not os.path.isfile(path):
+            logger.error(f"{path} not found; cannot persist class")
+            return False
+        try:
+            with open(path) as fh:
+                lines = fh.readlines()
+        except OSError as e:
+            logger.error(f"cannot read {path}: {e}")
+            return False
+
+        # Line-based edit that preserves comments/structure.
+        out_lines, in_general, replaced, general_idx = [], False, False, None
+        for i, line in enumerate(lines):
+            stripped = line.strip()
+            if stripped.startswith("[") and stripped.endswith("]"):
+                if in_general and not replaced:
+                    pass  # leaving [General] without finding Class; handled below
+                in_general = stripped.lower() == "[general]"
+                if in_general:
+                    general_idx = len(out_lines)
+            if in_general and not replaced:
+                # match 'Class =' or '#Class =' (commented default)
+                body = stripped.lstrip("#").strip()
+                if body.lower().startswith("class") and "=" in body:
+                    out_lines.append(f"Class = {hexval}\n")
+                    replaced = True
+                    continue
+            out_lines.append(line)
+
+        if not replaced:
+            if general_idx is None:
+                out_lines.insert(0, "[General]\n")
+                general_idx = 0
+            out_lines.insert(general_idx + 1, f"Class = {hexval}\n")
+
+        backup = f"{path}.bleep.bak-{int(time.time())}"
+        try:
+            shutil.copy2(path, backup)
+            with open(path, "w") as fh:
+                fh.writelines(out_lines)
+        except OSError as e:
+            logger.error(f"cannot write {path} (need root?): {e}")
+            return False
+
+        # F5b: one operator-facing record for this permanent, timeline-worthy change —
+        # console + usermode.log + a general.log anchor. Replaces the prior logger.info
+        # (general-only, no console) plus two bare print()s (console-only, --json-corrupting).
+        logging__user_action(
+            f"main.conf [General] Class = {hexval} in {path} (backup: {backup}). "
+            f"Permanent change staged — RESTART REQUIRED: sudo systemctl restart bluetooth")
+        return True
 
     def set_local_name(
         self, name: str, short_name: Optional[str] = None
@@ -689,14 +1056,90 @@ class system_dbus__bluez_adapter:
         ok, _ = self._mgmt_cmd("mgmt.sc", mode)
         return ok
 
-    def set_le(self, enabled: bool) -> bool:
-        """Toggle LE transport support via management socket."""
+    def _verify_mgmt_setting(self, bit: int, expected: bool, *,
+                             attempts: int = 6, delay: float = 0.15) -> Optional[bool]:
+        """Best-effort READ_INFO readback of one mgmt current-settings bit (W-BR3).
+
+        Returns True/False when the live setting could be read and compared, or **None**
+        when the readback is unavailable (non-root / no mgmt socket) — in which case the
+        caller must fall back to the write-signal rather than report a false failure.
+
+        ``bluetoothctl`` sends the mgmt command and exits on EOF **before** the kernel's
+        Command-Complete updates ``current_settings`` (measured: the bit flips ~200 ms later),
+        so a single immediate readback races the propagation. We therefore poll with a short
+        backoff (~0.75 s total) and return True as soon as the bit matches; only a bit that is
+        *still* wrong after the whole window is a conclusive failure (a silent no-op or a kernel
+        rejection, e.g. disabling a transport an active link needs)."""
+        try:
+            from bleep.hardware import mgmt as _M
+            idx = int(self._mgmt_index())
+            for i in range(attempts):
+                actual = _M.controller_setting_enabled(idx, bit)
+                if actual is None:
+                    return None  # readback unavailable → caller trusts the write-signal
+                if actual == expected:
+                    return True
+                if i < attempts - 1:
+                    time.sleep(delay)
+            return False  # conclusive: bit never reached the expected state within the window
+        except Exception as exc:  # noqa: BLE001 — readback is strictly best-effort
+            logger.debug(f"mgmt setting readback unavailable: {exc}")
+            return None
+
+    def set_le(self, enabled: bool, *, verify: bool = True) -> bool:
+        """Toggle LE transport support via management socket (W-BR3).
+
+        With ``verify`` (default), confirm the change by reading the controller's mgmt
+        current-settings back (READ_INFO): a write that reported success but did **not** take
+        effect is downgraded to failure. The readback is best-effort — when it is unavailable
+        (non-root / no mgmt socket) the write-signal stands, so this never converts a genuine
+        success into a reported failure."""
         ok, _ = self._mgmt_cmd("mgmt.le", "on" if enabled else "off")
+        if ok and verify:
+            from bleep.hardware import mgmt as _M
+            confirmed = self._verify_mgmt_setting(_M.MGMT_SETTING_LE, enabled)
+            if confirmed is False:
+                logger.warning(f"set_le({enabled}) reported success but readback shows LE "
+                               f"{'disabled' if enabled else 'enabled'} — downgrading to failure")
+                return False
         return ok
 
-    def set_bredr(self, enabled: bool) -> bool:
-        """Toggle BR/EDR transport support via management socket."""
+    def set_bredr(self, enabled: bool, *, verify: bool = True) -> bool:
+        """Toggle BR/EDR transport support via management socket (W-BR3).
+
+        With ``verify`` (default), confirm via a READ_INFO readback (see :meth:`set_le`)."""
         ok, _ = self._mgmt_cmd("mgmt.bredr", "on" if enabled else "off")
+        if ok and verify:
+            from bleep.hardware import mgmt as _M
+            confirmed = self._verify_mgmt_setting(_M.MGMT_SETTING_BREDR, enabled)
+            if confirmed is False:
+                logger.warning(f"set_bredr({enabled}) reported success but readback shows BR/EDR "
+                               f"{'disabled' if enabled else 'enabled'} — downgrading to failure")
+                return False
+        return ok
+
+    def set_bondable(self, enabled: bool, *, verify: bool = True) -> bool:
+        """Toggle the adapter's *bondable* state via management socket (W-BO4).
+
+        When bondable is off the controller still connects and exchanges data but
+        refuses to create **new** bonds (pairing); existing bonds are untouched and no
+        active link is dropped — so, unlike ``set le|bredr off``, disabling it is benign
+        and needs no confirmation guard.
+
+        With ``verify`` (default), confirm via a READ_INFO readback of
+        ``MGMT_SETTING_BONDABLE`` (see :meth:`set_le`): a write that reported success but
+        did not take effect is downgraded to failure. The readback is best-effort — when
+        it is unavailable (non-root / no mgmt socket) the write-signal stands, so this
+        never converts a genuine success into a reported failure."""
+        ok, _ = self._mgmt_cmd("mgmt.bondable", "on" if enabled else "off")
+        if ok and verify:
+            from bleep.hardware import mgmt as _M
+            confirmed = self._verify_mgmt_setting(_M.MGMT_SETTING_BONDABLE, enabled)
+            if confirmed is False:
+                logger.warning(f"set_bondable({enabled}) reported success but readback shows "
+                               f"bondable {'disabled' if enabled else 'enabled'} — downgrading "
+                               f"to failure")
+                return False
         return ok
 
     def set_privacy(self, enabled: bool) -> bool:
@@ -728,6 +1171,11 @@ class system_dbus__bluez_adapter:
         Pass an empty list to clear the filter.  Requires BlueZ
         ``--experimental`` flag.
         """
+        # T1-8: record the capability decision up front (non-breaking; the
+        # try/except below remains the enforcement path).
+        from bleep.core import compat as _compat
+        _compat.warn_if_unsupported("admin_policy", "set-service-allow-list",
+                                    adapter=self.adapter_path)
         try:
             policy_obj = self.system_bus.get_object(
                 BLUEZ_SERVICE_NAME, self.adapter_path,
@@ -736,7 +1184,7 @@ class system_dbus__bluez_adapter:
             policy_iface.SetServiceAllowList(
                 dbus.Array(uuids, signature="s"),
             )
-            logger.info(f"Service allow list set: {uuids}")
+            logging__user_action(f"Service allow list set: {uuids}")
             return True
         except dbus.exceptions.DBusException as exc:
             logger.warning(f"SetServiceAllowList failed: {exc}")
@@ -748,6 +1196,12 @@ class system_dbus__bluez_adapter:
         Returns ``None`` if the interface is unavailable (BlueZ built without
         ``--experimental``).
         """
+        # T1-8: gate on the capability before the read (cheap — compat caches the
+        # introspect); the try/except stays as the backstop.
+        from bleep.core import compat as _compat
+        _name = self.adapter_path.rsplit("/", 1)[-1]
+        if not _compat.supports("admin_policy", adapter=_name):
+            return None
         try:
             val = self.adapter_properties.Get(
                 ADMIN_POLICY_STATUS_INTERFACE, "ServiceAllowList",

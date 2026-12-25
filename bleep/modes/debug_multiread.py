@@ -124,108 +124,38 @@ def cmd_multiread_all(args: List[str], state: DebugState) -> None:
         if not device_addr:
             device_addr = 'unknown-device'
 
-        readable_chars = []
-        goto_read_chars = False
+        print_and_log("[*] Discovering characteristics...", LOG__GENERAL)
 
-        print_and_log("[*] Attempting to discover characteristics...", LOG__GENERAL)
-
+        # F-DBG-MR1: collect every characteristic as a Characteristic OBJECT. The read loop below needs
+        # objects (it reads `.uuid` / `.flags` / `.service`), but the device-level `get_services()` and
+        # `get_characteristics(service_uuid: str)` return bare UUID *strings* — the previous two-pass
+        # discovery compared those strings to `char.flags` and even passed a Service *object* to the
+        # `service_uuid: str` parameter (which silently returned []), so it found 0 characteristics on any
+        # real LE device. Resolve each service UUID (cached) to its Service object and ask the object for
+        # its characteristics; `Service.get_characteristics()` auto-populates and returns Characteristic
+        # objects. Collect them unfiltered so the readability filter + read-probe below runs on every one.
+        all_chars = []
         try:
-            from bleep.dbuslayer.device_le import system_dbus__bluez_device__low_energy
-
-            if isinstance(state.current_device, system_dbus__bluez_device__low_energy):
-                services = state.current_device.get_services()
-                if services:
-                    print_and_log(f"[+] Found {len(services)} services", LOG__GENERAL)
-                    for service in services:
-                        try:
-                            svc_uuid = service.uuid if hasattr(service, 'uuid') else str(service)
-                            print_and_log(f"[*] Getting characteristics for service {svc_uuid}...", LOG__DEBUG)
-                            chars = state.current_device.get_characteristics(service)
-                            if chars:
-                                for char in chars:
-                                    if hasattr(char, 'flags') and 'read' in char.flags:
-                                        readable_chars.append(char)
-                                        print_and_log(f"[+] Found readable characteristic: {char.uuid}", LOG__DEBUG)
-                        except Exception as e:
-                            print_and_log(f"[-] Error getting characteristics for service {service}: {e}", LOG__DEBUG)
-
-                    if readable_chars:
-                        print_and_log(f"[+] Found {len(readable_chars)} readable characteristics", LOG__GENERAL)
-                        all_chars = readable_chars
-                        goto_read_chars = True
-        except Exception as e:
-            print_and_log(f"[-] Error discovering characteristics: {e}", LOG__DEBUG)
-
-        if not goto_read_chars:
-            print_and_log("[*] Using fallback implementation for multiread_all", LOG__DEBUG)
-            print_and_log("[*] Discovering services and characteristics...", LOG__GENERAL)
-            try:
-                services = state.current_device.services_resolved(deep=True)
-                if not services:
-                    services = state.current_device.get_services()
-                    if not services:
-                        print_and_log("[-] No services found", LOG__GENERAL)
-                        return
-                print_and_log(f"[+] Found {len(services)} services", LOG__GENERAL)
-            except Exception as exc:
-                print_and_log(f"[-] Error resolving services: {exc}", LOG__DEBUG)
-                print_detailed_dbus_error(exc)
+            service_uuids = state.current_device.get_services()
+            if not service_uuids:
+                print_and_log("[-] No services found", LOG__GENERAL)
                 return
-
-            all_chars = []
-            for service in services:
+            print_and_log(f"[+] Found {len(service_uuids)} services", LOG__GENERAL)
+            for svc_uuid in service_uuids:
                 try:
-                    svc_uuid = service.uuid if hasattr(service, 'uuid') else str(service)
-                    print_and_log(f"[*] Getting characteristics for service {svc_uuid}...", LOG__GENERAL)
-
-                    try:
-                        chars = state.current_device.get_characteristics(service)
-                    except AttributeError:
-                        try:
-                            chars = service.get_characteristics()
-                        except AttributeError:
-                            chars = getattr(service, 'characteristics', [])
-
-                    if not chars:
-                        try:
-                            svc_path = getattr(service, 'object_path', None)
-                            if svc_path:
-                                from bleep.dbuslayer.characteristic import get_characteristics
-                                chars = get_characteristics(svc_path)
-                        except Exception as e:
-                            print_and_log(f"[-] Error getting characteristics via D-Bus: {e}", LOG__DEBUG)
-
+                    service = state.current_device.get_service(svc_uuid)
+                    chars = service.get_characteristics() if service is not None else []
                     if chars:
-                        for char in chars:
-                            char_uuid = char.uuid if hasattr(char, 'uuid') else str(char)
-                            flags_str = ""
-                            if hasattr(char, 'flags'):
-                                flags_str = f"Flags: {char.flags}"
-                            elif hasattr(char, 'properties'):
-                                flags_str = f"Properties: {char.properties}"
-                            print_and_log(f"[DEBUG] Characteristic: {char_uuid} - {flags_str}", LOG__DEBUG)
                         all_chars.extend(chars)
                         print_and_log(f"[+] Found {len(chars)} characteristics in service {svc_uuid}", LOG__GENERAL)
                     else:
                         print_and_log(f"[-] No characteristics found for service {svc_uuid}", LOG__GENERAL)
-
-                        if svc_uuid in [
-                            '00001801-0000-1000-8000-00805F9B34FB',
-                            '00001800-0000-1000-8000-00805F9B34FB',
-                            '000000FF-0000-1000-8000-00805F9B34FB',
-                        ]:
-                            print_and_log(f"[*] Known service UUID detected: {svc_uuid}", LOG__GENERAL)
-                            from bleep.dbuslayer.characteristic import Characteristic
-                            if svc_uuid == '00001801-0000-1000-8000-00805F9B34FB':
-                                char_uuid = "00002A05-0000-1000-8000-00805F9B34FB"
-                                char_obj = Characteristic(char_uuid)
-                                char_obj.uuid = char_uuid
-                                char_obj.flags = ['indicate']
-                                char_obj.service = service
-                                all_chars.append(char_obj)
-                                print_and_log(f"[+] Added known characteristic: {char_uuid}", LOG__DEBUG)
                 except Exception as e:
-                    print_and_log(f"[-] Error getting characteristics for service {service}: {e}", LOG__DEBUG)
+                    print_and_log(f"[-] Error getting characteristics for service {svc_uuid}: {e}", LOG__DEBUG)
+        except Exception as exc:
+            print_and_log(f"[-] Error discovering characteristics: {exc}", LOG__DEBUG)
+            print_detailed_dbus_error(exc)
+            return
 
         if not all_chars:
             print_and_log("[-] No characteristics found", LOG__GENERAL)
@@ -251,8 +181,10 @@ def cmd_multiread_all(args: List[str], state: DebugState) -> None:
                         state.current_device.read_characteristic(char_uuid)
                         is_readable = True
                         print_and_log(f"[+] {char_uuid} is readable (no explicit flags)", LOG__DEBUG)
-                    except Exception:
-                        pass
+                    except Exception as exc:
+                        print_and_log(
+                            f"[-] {char_uuid} read probe failed (treated as not readable): {exc}",
+                            LOG__DEBUG)
 
                 if is_readable:
                     readable_chars.append(char)

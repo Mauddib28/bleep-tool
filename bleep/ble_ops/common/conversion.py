@@ -920,6 +920,123 @@ def _decode_profile_value(char_uuid: str, raw) -> Optional[str]:
         return None
 
 
+def gatt_has_characteristics(svc_map: Any) -> bool:
+    """True if *svc_map* contains at least one GATT characteristic.
+
+    Single source of truth (G5) for the "connected but empty GATT tree" test shared by
+    ``gatt-enum`` and ``enum-scan``. Handles both mapping shapes: the live
+    ``ble_device__mapping`` (``{svc_uuid: {"chars": {...}}}``) and the "Services"-wrapped
+    tree (``{"Services": {svc_uuid: {"Characteristics": {...}}}}``).
+    """
+    if not isinstance(svc_map, dict):
+        return bool(svc_map)
+    container = svc_map.get("Services") if "Services" in svc_map else svc_map
+    if not isinstance(container, dict):
+        return bool(container)
+    for svc in container.values():
+        if isinstance(svc, dict) and (svc.get("Characteristics") or svc.get("chars")):
+            return True
+    return False
+
+
+def _class_of_device(device_props: Any) -> int:
+    """Extract the Class-of-Device (a uint24) from a ``Device1`` properties dict, or 0
+    when absent/unparseable. A non-zero CoD means the peer is **BR/EDR-capable** (a pure-LE
+    device has none) — the signal that a GATT-over-BR/EDR (PSM 0x1F) read may apply."""
+    if not isinstance(device_props, dict):
+        return 0
+    for key in ("Class", "class", "class_of_device", "CoD"):
+        val = device_props.get(key)
+        if val:
+            try:
+                return int(str(val), 0) if isinstance(val, str) else int(val)
+            except (TypeError, ValueError):
+                continue
+    return 0
+
+
+def gatt_empty_hint(address: str, *, device_props: Any = None) -> str:
+    """The canonical operator line for a device that connected but resolved no GATT
+    characteristics (G5/G9). One source shared by ``gatt-enum`` and ``enum-scan``.
+
+    "No characteristics" means no *application* characteristics: BlueZ folds the standard
+    GAP/GATT/DIS attributes into device properties, so a device whose GATT is only the
+    standard housekeeping services reads empty through the managed (D-Bus) API even though
+    its attribute table is readable at the ATT layer. The hint tailors its advice to the
+    peer's transport (from its Class-of-Device in *device_props*, when supplied):
+
+    * BR/EDR-capable (has a CoD): it may publish GATT over the **BR/EDR ATT bearer**
+      (L2CAP PSM 0x1F) — read it with ``classic-gatt``; if also dual-mode LE, its GATT may
+      instead live under an LE resolvable-private address (RPA).
+    * LE-only (no CoD): its GATT more likely lives under an LE RPA.
+    * transport unknown (no *device_props*): both paths are offered.
+    """
+    cod = _class_of_device(device_props)
+    bredr_line = (
+        f"    BR/EDR path: if it publishes GATT over the BR/EDR ATT bearer, read it with "
+        f"`bleep classic-gatt {address}` (raw ATT over L2CAP PSM 0x1F)."
+    )
+    rpa_line = (
+        "    LE path: if it is dual-mode / LE and its GATT lives under an LE "
+        "resolvable-private address (RPA), re-run against the LE address, or use dual-mode "
+        "identity correlation."
+    )
+    head = (
+        f"[!] {address}: connected but no application GATT characteristics were resolved "
+        "(BlueZ folds the standard GAP/GATT/DIS attributes into device properties, so a "
+        "standard database reads empty through the managed API)."
+    )
+    if cod:
+        return "\n".join([
+            head,
+            f"    This peer is BR/EDR-capable (Class 0x{cod:06X}).",
+            bredr_line, rpa_line,
+        ])
+    if device_props is not None:
+        return "\n".join([
+            head,
+            "    This peer looks LE-only (no Class-of-Device).",
+            rpa_line,
+        ])
+    return "\n".join([head, bredr_line, rpa_line])
+
+
+def services_not_resolved_hint(address: str, *, forced_le: bool = False,
+                               bearer_flag: str = "--transport") -> str:
+    """The canonical operator line for a device that *connected over LE* but whose GATT
+    services never resolved (``ServicesNotResolvedError``) — F-ID-B.
+
+    This is the distinct sibling of :func:`gatt_empty_hint`: there the LE database resolves
+    but is empty of application characteristics; here it does **not resolve at all** within
+    the window. For a dual-mode or privacy-rotating (NRPA) handset this is the tell-tale that
+    its GATT is cooperative only over **BR/EDR-ATT** — the LE bearer connects (so the connect
+    acceptance is met) but exposes no resolvable attribute database over LE. (Observed on the
+    OnePlus 15R NRPA: uniform SNR over LE, full enumeration over BR/EDR-ATT — see the identity
+    work.) The hint points the operator at the bearer that works rather than leaving a bare
+    "services not resolved".
+
+    ``bearer_flag`` is the *calling command's* bearer option so the "re-run over BR/EDR" advice
+    is copy-pasteable: ``gatt-enum``/``acquire`` take ``--transport`` (the default), ``connect``
+    takes ``--bearer``. ``bleep classic-gatt`` is offered first because it is the dedicated
+    BR/EDR-ATT reader and is always valid regardless of the calling command.
+
+    ``forced_le`` tailors the advice when the LE bearer was explicitly forced (which, by design,
+    does not fall back to BR/EDR), so the operator knows to drop it or switch bearers.
+    """
+    lines = [
+        f"[!] {address}: connected over LE but its GATT services did not resolve. A dual-mode "
+        "or privacy-rotating (NRPA) peer often exposes its GATT only over BR/EDR-ATT (the LE "
+        "bearer connects but presents no resolvable database over LE).",
+        f"    Read it over BR/EDR-ATT with `bleep classic-gatt {address}` (raw ATT over L2CAP "
+        f"PSM 0x1F), or re-run this command with `{bearer_flag} bredr`.",
+    ]
+    if forced_le:
+        lines.append(
+            f"    Note: you forced `{bearer_flag} le`, which does not fall back to BR/EDR by "
+            f"design — drop it or use `{bearer_flag} bredr` to read over BR/EDR-ATT.")
+    return "\n".join(lines)
+
+
 def format_gatt_tree(
     mapping: Dict[str, Any],
     mine_map: Dict[str, Any] | None = None,

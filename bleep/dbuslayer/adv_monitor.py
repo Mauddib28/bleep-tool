@@ -20,9 +20,9 @@ Architecture
 * **AdvMonitorManager** — thin wrapper that discovers the manager interface
   on the adapter and exposes ``register``/``unregister``/capability queries.
 
-Reference: ``workDir/BlueZDocs/org.bluez.AdvertisementMonitor.rst``,
-``workDir/BlueZDocs/org.bluez.AdvertisementMonitorManager.rst``,
-``workDir/BlueZScripts/example-adv-monitor``.
+Reference: ``BlueZDocs/org.bluez.AdvertisementMonitor.rst``,
+``BlueZDocs/org.bluez.AdvertisementMonitorManager.rst``,
+``BlueZScripts/example-adv-monitor``.
 """
 
 from __future__ import annotations
@@ -353,6 +353,13 @@ class AdvMonitorManager:
 
     def register(self, app: AdvMonitorApp) -> bool:
         """Register *app* with bluetoothd.  Returns True on success."""
+        # T1-8: record the capability decision (AdvMonitorManager1 needs --experimental);
+        # non-breaking — call_async_await's False-on-failure stays the enforcement path.
+        try:
+            from bleep.core import compat as _compat
+            _compat.warn_if_unsupported("advmon", "register-advmon", adapter=self.adapter_path)
+        except Exception:  # noqa: BLE001 — a capability note must never break registration
+            pass
         return call_async_await(
             self._mgr_iface.RegisterMonitor,
             app.get_app_path(),
@@ -367,3 +374,72 @@ class AdvMonitorManager:
             label="UnregisterMonitor",
             error_log_level=LOG__DEBUG,
         )
+
+
+def probe_advmon(adapter: str = "hci0", *, timeout: float = 2.0) -> Optional[Dict[str, Any]]:
+    """Best-effort per-adapter AdvertisementMonitor capability probe (T1-4):
+    ``{"supported": True, "types": [...], "features": [...]}`` or **None** when the
+    ``AdvertisementMonitorManager1`` interface is absent (BlueZ Experimental off / older BlueZ /
+    no session bus). ``features`` containing ``controller-patterns`` means the controller
+    **offloads** pattern matching (low-power); empty means host-side filtering only. Timeout-bounded
+    and never raises — so it is safe to call from `--check-env`/`track` without stalling."""
+    name = adapter if (adapter and str(adapter).startswith("hci")) else "hci0"
+    try:
+        import dbus
+        bus = dbus.SystemBus()
+        props = dbus.Interface(
+            bus.get_object(BLUEZ_SERVICE_NAME, f"/org/bluez/{name}"), DBUS_PROPERTIES)
+        # Get() raises org.freedesktop.DBus.Error.* if the manager interface is not present.
+        types = [str(t) for t in props.Get(
+            ADV_MONITOR_MANAGER_INTERFACE, "SupportedMonitorTypes", timeout=timeout)]
+        feats = [str(f) for f in props.Get(
+            ADV_MONITOR_MANAGER_INTERFACE, "SupportedFeatures", timeout=timeout)]
+        return {"supported": True, "types": types, "features": feats}
+    except Exception:  # noqa: BLE001 — absent interface / no bus / timeout → capability simply unavailable
+        return None
+
+
+def advmon_offloaded(adapter: str = "hci0") -> Optional[bool]:
+    """True if the controller offloads AdvMonitor pattern matching (``controller-patterns``);
+    False if supported but host-filtered; None if AdvMonitor is unavailable on *adapter*."""
+    cap = probe_advmon(adapter)
+    if cap is None:
+        return None
+    return "controller-patterns" in cap.get("features", [])
+
+
+def advmon_backing(adapter: str = "hci0", *, cap: Optional[Dict[str, Any]] = None) -> str:
+    """Report which mechanism backs AdvertisementMonitor on *adapter* (Core-6.0 Monitoring Advertisers
+    work, MA-0a). One of:
+
+    * ``"unavailable"`` — ``AdvertisementMonitorManager1`` absent (BlueZ Experimental off / older BlueZ
+      / no session bus / USB-IP controller that never exposes the manager).
+    * ``"host"`` — supported but no controller offload (host-side pattern filtering; ``features`` lack
+      ``controller-patterns``).
+    * ``"msft"`` — the controller **offloads** pattern matching on a **pre-6.0** radio: this is
+      Microsoft's ``AdvertisementMonitor`` vendor extension (the only way BlueZ obtains controller
+      offload before Core 6.0).
+    * ``"standard-6.0"`` — the controller offloads **and** is a confirmed Core-6.0 radio, i.e. the
+      standardized Monitoring-Advertisers HCI backing.
+
+    ``"standard-6.0"`` is claimed **only** on an authoritative 6.0 confirmation
+    (:func:`bleep.core.capabilities.controller_is_bt6` → True); a USB "6.0 Radio" label or the raw HCI
+    version integer is never sufficient. Never raises.
+
+    Pass *cap* (a prior :func:`probe_advmon` result, or ``None``) to reuse an already-probed capability
+    dict and skip the extra D-Bus round-trip (coalesces redundant probes on the readiness / --check-env
+    paths)."""
+    if cap is None:
+        cap = probe_advmon(adapter)
+    if cap is None:
+        return "unavailable"
+    if "controller-patterns" not in (cap.get("features") or []):
+        return "host"
+    # Offloaded: distinguish the standardized 6.0 backing from the MSFT vendor extension by the
+    # controller's authoritatively-probed 6.0 status (never by version/label).
+    try:
+        from bleep.core.capabilities import controller_is_bt6
+        is6 = controller_is_bt6(adapter)
+    except Exception:  # noqa: BLE001 — unknown 6.0 status → the known pre-6.0 offload is MSFT
+        is6 = None
+    return "standard-6.0" if is6 is True else "msft"

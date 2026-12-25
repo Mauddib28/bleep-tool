@@ -21,10 +21,10 @@ Architecture
 * **GattServerManager** — thin wrapper around ``GattManager1`` on the adapter
   for ``register_application``/``unregister_application``.
 
-Reference: ``workDir/BlueZDocs/org.bluez.GattManager.rst``,
-``workDir/BlueZDocs/org.bluez.GattCharacteristic.rst`` (Server section),
-``workDir/BlueZDocs/org.bluez.GattProfile.rst``,
-``workDir/BlueZScripts/example-gatt-server``.
+Reference: ``BlueZDocs/org.bluez.GattManager.rst``,
+``BlueZDocs/org.bluez.GattCharacteristic.rst`` (Server section),
+``BlueZDocs/org.bluez.GattProfile.rst``,
+``BlueZScripts/example-gatt-server``.
 """
 
 from __future__ import annotations
@@ -304,7 +304,7 @@ class GattProfileSkeleton(dbus.service.Object):
     to automatically connect to devices advertising the specified GATT service
     UUIDs.  bluetoothd calls :meth:`Release` when the profile is unregistered.
 
-    Reference: ``workDir/BlueZDocs/org.bluez.GattProfile.rst``.
+    Reference: ``BlueZDocs/org.bluez.GattProfile.rst``.
     """
 
     def __init__(
@@ -423,6 +423,12 @@ class GattServerManager:
         self, app: GattApplication, options: Optional[Dict] = None
     ) -> bool:
         """Register *app* with bluetoothd.  Returns True on success."""
+        from bleep.core import compat
+        compat.warn_if_unsupported(
+            "gatt_server",
+            "GattManager.RegisterApplication",
+            adapter=self.adapter_path,
+        )
         return call_async_await(
             self._mgr_iface.RegisterApplication,
             app.get_path(),

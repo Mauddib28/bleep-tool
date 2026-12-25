@@ -4,7 +4,7 @@ Elements are the addressable entities within a mesh node.  The daemon calls
 ``MessageReceived`` / ``DevKeyMessageReceived`` on them to deliver incoming
 mesh messages.
 
-Reference: ``workDir/bluez/doc/mesh-api.txt`` lines 927–1064.
+Reference: ``bluez/doc/mesh-api.txt`` lines 927–1064.
 """
 
 from __future__ import annotations

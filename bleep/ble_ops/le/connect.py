@@ -54,6 +54,14 @@ from bleep.ble_ops.le.reconnect import ReconnectionMonitor, reconnect_check
 _ADAPTER_CACHE: Dict[Optional[str], tuple] = {}
 _ADAPTER_CACHE_LOCK = _threading.Lock()
 
+# B-ENUM-1: cap the outer connect/resolve loop's *transient*-retry path. An InProgress/Failed
+# DBus error does not count toward ``max_attempts`` (a legitimately transient BlueZ state should
+# not burn a retry), but without any bound a *persistently* transient peer/controller spins the
+# loop forever at ~1 s/iteration — hanging the whole enumeration on one target. This caps the
+# cumulative transient retries so the call eventually fails instead of hanging. 15 × ~1 s is
+# generous: a real InProgress/Failed resolves within a few seconds.
+_MAX_TRANSIENT_RETRIES = 15
+
 
 def _get_cached_adapter(adapter_name: Optional[str] = None):
     """Return a reused adapter instance for *adapter_name* (None = default)."""
@@ -80,18 +88,85 @@ __all__ = [
 
 # Helper -----------------------------------------------------------------------------------------
 
-def _wait_for_services(device: _LEDevice, timeout: int = 15) -> bool:
-    """Block until *ServicesResolved* is *True* or *timeout* seconds elapsed."""
+def _poll_services_resolved(device: _LEDevice, timeout: float):
+    """Poll ``ServicesResolved`` up to *timeout* seconds. Returns ``(ok, last_exc)``."""
     start = _time.monotonic()
+    _last_exc = None
     while _time.monotonic() - start < timeout:
         try:
             if device.is_services_resolved():
-                return True
-        except _errors.BLEEPError:
-            # Device may disconnect briefly → retry until timeout
-            pass
+                return True, None
+        except _errors.BLEEPError as exc:
+            # Device may disconnect briefly → retry until timeout. Logged ONCE by the
+            # caller, never per-iteration, to avoid flooding the poll loop.
+            _last_exc = exc
         _time.sleep(0.25)
+    return False, _last_exc
+
+
+def _wait_for_services(device: _LEDevice, timeout: int = 15) -> bool:
+    """Block until *ServicesResolved* is *True* or *timeout* seconds elapsed.
+
+    R1 ([3.7.18]) — stale-ACL recovery. If the budget expires while the link is
+    *connected* but services never resolved, that is the stale-ACL signature: BlueZ
+    auto-reconnected a bonded device (or a prior enum left a lingering ACL) into
+    ``Connected=True`` / ``ServicesResolved=False``, and the earlier ``connect()``
+    returned via its audio-safe "already connected, skipping connect attempt"
+    early-return without ever re-running GATT discovery. Rather than fail straight to
+    :class:`ServicesNotResolvedError`, attempt ONE recovery via the existing
+    :meth:`force_service_resolution` (BlueZ ``RefreshServices``; else disconnect→reconnect)
+    and re-poll. Gated on ``is_connected()`` so a not-yet-connected device still falls
+    through to the caller's connect/retry loop, and so we never tear down an unrelated
+    idle link. See ``bleep/docs/testbed_sanitization.md``.
+    """
+    ok, _last_exc = _poll_services_resolved(device, timeout)
+    if ok:
+        return True
+
+    # R1: only intervene for the connected-but-unresolved (stale) case.
+    try:
+        _connected = device.is_connected()
+    except Exception:  # noqa: BLE001 — treat an unprobeable link as not-our-case
+        _connected = False
+    if _connected:
+        print_and_log(
+            f"[le-connect] {device.mac_address}: connected but GATT unresolved after "
+            f"{timeout}s — forcing re-resolution (stale-ACL recovery, R1)", LOG__GENERAL)
+        try:
+            if device.force_service_resolution(timeout=min(float(timeout), 10.0)):
+                return True
+        except _errors.BLEEPError as exc:
+            print_and_log(f"[le-connect] force re-resolution failed: {exc}", LOG__DEBUG)
+        # One short re-poll in case resolution landed just after the recovery returned.
+        ok, _last_exc = _poll_services_resolved(device, 3.0)
+        if ok:
+            return True
+
+    print_and_log(
+        f"[le-connect] services not resolved within {timeout}s"
+        + (f" (last probe error: {_last_exc})" if _last_exc is not None else ""),
+        LOG__DEBUG)
     return False
+
+
+def _proactively_bond(device) -> bool:
+    """C1 (Phase C): trust + bond *device* so encryption-gated characteristics read back over the
+    encrypted link. Returns True if bonded (or already paired), False otherwise. Best-effort — never
+    raises; a failure just means the gated reads stay gated."""
+    try:
+        device.set_trusted(True)   # avoid an AuthorizeService prompt for a Just-Works bond
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        if hasattr(device, "is_paired") and device.is_paired():
+            return True
+        device.Pair(timeout=30)   # system_dbus__bluez_device__low_energy.Pair (wraps Device1.Pair)
+        print_and_log("[pair] bonded; reading over the encrypted link", LOG__GENERAL)
+        return True
+    except Exception as exc:  # noqa: BLE001 — degrade: read what we can unbonded
+        print_and_log(f"[pair] bonding failed ({exc}); reading unbonded (gated chars may still fail)",
+                      LOG__GENERAL)
+        return False
 
 
 def _log_disconnect_reason(device_path: str) -> None:
@@ -155,6 +230,8 @@ def connect_and_enumerate__bluetooth__low_energy(
     skip_pair_fallback: bool = False,
     adapter_name: str | None = None,
     skip_scan: bool = False,
+    force_le_bearer: bool = False,
+    pair: bool = False,
 ):
     """Connect to *target_bt_addr* and enumerate its GATT database.
 
@@ -205,6 +282,14 @@ def connect_and_enumerate__bluetooth__low_energy(
     skip_scan : bool
         If True, skip PRE-FLIGHT discovery (the target is already a Device1 on
         this adapter, e.g. after ``Adapter1.ConnectDevice``). Default False.
+    force_le_bearer : bool
+        B-2/B-4 (W-BR1): when True, bring the link up with
+        ``Device1.Bearer.LE1.Connect()`` (``bearer_le_connect``) instead of the
+        bearer-agnostic ``Device1.Connect()``, so a *dual-mode* peer cannot come
+        up over BR/EDR. There is **no silent BR/EDR fallback**: if the LE bearer
+        cannot be brought up the call raises ``ConnectionError`` as an LE
+        failure. Default False keeps the legacy bearer-agnostic connect exactly.
+        Pair with ``transport="le"`` so the pre-flight discovery filter is LE too.
 
     Returns
     -------
@@ -215,6 +300,16 @@ def connect_and_enumerate__bluetooth__low_energy(
     # Resolve deprecated timeout_connect → connect_wait_timeout alias.
     if connect_wait_timeout is None:
         connect_wait_timeout = float(timeout_connect)
+
+    # B-ENUM-2: normalize max_attempts. A caller may pass None (aoi forwards None for le/unknown
+    # targets, intending "the default") — but None/0/negative break the outer loop's
+    # ``max_attempts > 1`` and ``attempt < max_attempts`` comparisons (TypeError on a failure
+    # path, surfaced as a confusing error instead of ConnectionError/ServicesNotResolvedError).
+    # Treat any falsy/invalid value as a single outer attempt.
+    try:
+        max_attempts = max(1, int(max_attempts))
+    except (TypeError, ValueError):
+        max_attempts = 1
 
     print_and_log(f"[*] connect_and_enumerate::target = {target_bt_addr}", LOG__DEBUG)
 
@@ -275,14 +370,40 @@ def connect_and_enumerate__bluetooth__low_energy(
     # ------------------------------------------------------------------
     # CONNECT + SERVICE-RESOLVE (with optional outer retry loop)
     # ------------------------------------------------------------------
+    # C1: register a Just-Works pairing agent on
+    # THIS (central/enumerator) side so BlueZ can complete the bond that a security-gated read needs.
+    # Without an agent a central-initiated pairing aborts ("Passkey entry failed") — proven on-air
+    # 2026-12-03. Pure D-Bus (works on any Python, unlike the raw-ATT B1 path which needs 3.14+).
+    _pair_agent = None
+    if pair:
+        try:
+            from bleep.dbuslayer.agent import register_pairing_agent
+            _pair_agent, _ = register_pairing_agent(auto_accept=True, io="NoInputNoOutput")
+            print_and_log("[pair] registered Just-Works agent (NoInputNoOutput, auto-accept) "
+                          "for bonded reads", LOG__GENERAL)
+        except Exception as _ae:  # noqa: BLE001 — best-effort; enumeration continues unbonded
+            print_and_log(f"[pair] agent registration failed ({_ae}); continuing without", LOG__GENERAL)
+
     attempt = 0
+    _transient_retries = 0
     while True:
         try:
             # ----------------------------------------------------------
             # 1. Connect (with retry + pair-fallback + stall mitigation)
             # ----------------------------------------------------------
             try:
-                if not device.connect(retry=connect_retries, wait_timeout=connect_wait_timeout):
+                from bleep.core import pairing_opts as _pairing_opts  # WI-3: operator override
+                if force_le_bearer:
+                    # B-2/B-4 (W-BR1): genuinely force the LE bearer so a dual-mode
+                    # peer cannot silently come up over BR/EDR. A failure here is an
+                    # LE-connect failure — we do NOT fall back to BR/EDR.
+                    if not device.bearer_le_connect():
+                        raise _errors.ConnectionError(
+                            target_bt_addr,
+                            "LE bearer connect failed (Bearer.LE1.Connect; no BR/EDR fallback)",
+                        )
+                elif not device.connect(retry=_pairing_opts.connect_retries(connect_retries),
+                                      wait_timeout=connect_wait_timeout):
                     raise _errors.ConnectionError(target_bt_addr, "connect failed")
             except (_errors.NotAuthorizedError, _errors.PermissionError):
                 if skip_pair_fallback:
@@ -293,8 +414,10 @@ def connect_and_enumerate__bluetooth__low_energy(
                     raise
                 print_and_log("[*] Connection requires pairing – attempting explicit pair", LOG__GENERAL)
                 try:
-                    device.pair(timeout=30)
-                    device.set_trusted(True)
+                    # Reuse _proactively_bond (set_trusted + Device1.Pair) — fixes the long-standing
+                    # `device.pair()` typo here (the method is Device1.Pair → device.Pair; the old call
+                    # would AttributeError, uncaught by the DBusException handler below).
+                    _proactively_bond(device)
                     if not device.connect(retry=3):
                         raise _errors.ConnectionError(target_bt_addr, "connect failed after pairing")
                 except dbus.exceptions.DBusException as exc:
@@ -335,7 +458,16 @@ def connect_and_enumerate__bluetooth__low_energy(
         except dbus.exceptions.DBusException as outer_exc:
             _err_name = outer_exc.get_dbus_name() or ""
             if "InProgress" in _err_name or "Failed" in _err_name:
-                # Transient BlueZ state – don't count toward max_attempts.
+                # Transient BlueZ state – don't count toward max_attempts, but DO bound the
+                # cumulative retries so a persistently-transient peer/controller cannot spin
+                # the loop forever (B-ENUM-1).
+                _transient_retries += 1
+                if _transient_retries >= _MAX_TRANSIENT_RETRIES:
+                    print_and_log(
+                        f"[*] {target_bt_addr}: persistent transient BlueZ state "
+                        f"({_err_name or 'InProgress/Failed'}) after {_transient_retries} "
+                        "retries — giving up", LOG__GENERAL)
+                    raise
                 _time.sleep(1)
                 continue
             attempt += 1
@@ -369,6 +501,12 @@ def connect_and_enumerate__bluetooth__low_energy(
                 continue
             raise
 
+    # C1: proactively bond BEFORE the value-read pass so encryption-gated characteristics read back
+    # over the encrypted link (otherwise BlueZ auto-pairs per-read and, if that fails, masks the gate
+    # as a disconnect). Trust first so no AuthorizeService prompt is needed for a Just-Works bond.
+    if pair:
+        _proactively_bond(device)
+
     # ------------------------------------------------------------------
     # 3. Enumerate GATT database
     # ------------------------------------------------------------------
@@ -377,6 +515,12 @@ def connect_and_enumerate__bluetooth__low_energy(
     mapping = device.ble_device__mapping
     mine_map = device.ble_device__mine_mapping
     perm_map = device.ble_device__permission_mapping
+
+    if _pair_agent is not None:
+        try:
+            _pair_agent.unregister()   # reads done; the bond persists for any later gatt-read
+        except Exception:  # noqa: BLE001
+            pass
 
     # ------------------------------------------------------------------
     # 4. Start connection monitoring if requested

@@ -51,7 +51,9 @@ from bleep.bt_ref.constants import (
     get_profile_name,
 )
 from bleep.core.log import print_and_log, LOG__DEBUG, LOG__GENERAL, LOG__USER
-from bleep.core.errors import map_dbus_error, BLEEPError, NotAuthorizedError
+from bleep.core.errors import (
+    map_dbus_error, BLEEPError, NotAuthorizedError, NotAvailableError,
+)
 from bleep.core import preflight as _preflight
 
 __all__ = ["MediaStreamManager"]
@@ -215,11 +217,35 @@ class MediaStreamManager:
         profile_uuid: Optional[str] = None,
         direct: bool = False,
         force_endpoint: bool = False,
+        acquire_mode: str = "default",
+        pace: bool = False,
+        pace_lead_ms: int = 40,
+        adapter_name: Optional[str] = None,
     ):
         self.device_mac = device_mac
         self.profile_uuid = profile_uuid or A2DP_SINK_UUID
         self.direct = direct
         self.force_endpoint = force_endpoint
+        # Optional controller override (e.g. "hci1"). When the device is not
+        # currently present in GetManagedObjects (so the live path can't be
+        # resolved), _device_path() falls back to this controller instead of the
+        # first enumerated adapter — lets the caller pin a non-default controller
+        # on a multi-adapter host.
+        self.adapter_name = adapter_name
+        # Media-clock pacing of the encode→transport write loop (opt-in).
+        # Passed to AudioCodecEncoder.
+        self.pace = bool(pace)
+        self.pace_lead_ms = int(pace_lead_ms)
+        # Passive-acquire strategy for direct mode (no effect in endpoint mode):
+        #   "default" — Acquire() as before: grabs the fd and INITIATES AVDTP Start
+        #               on an idle transport (existing behaviour, unchanged).
+        #   "try"     — TryAcquire(): attach only to an already-streaming ('pending')
+        #               transport; never initiate. Fails NotAvailable otherwise.
+        #   "safe"    — read State first; refuse to acquire a transport owned/streaming
+        #               by another provider ('active'/'pending'/'broadcasting') unless
+        #               force_endpoint is set — avoids disrupting the original owner.
+        # All three log a detailed pre-acquire snapshot.
+        self.acquire_mode = (acquire_mode or "default").strip().lower()
         self._transport: Optional[MediaTransport] = None
         self._transport_fd: Optional[int] = None
         self._read_mtu: Optional[int] = None
@@ -476,6 +502,33 @@ class MediaStreamManager:
                 LOG__USER,
             )
 
+    @staticmethod
+    def _log_transport_snapshot(snap: dict) -> None:
+        """Log a detailed pre-acquire transport snapshot + what Acquire will do.
+
+        The ``state``-dependent interpretation makes the disruption edge cases
+        explicit (BlueZ ``org.bluez.MediaTransport.rst``): ``idle`` → Acquire
+        INITIATES AVDTP Start; ``pending`` → streaming but unowned, Acquire takes
+        the fd (may pre-empt the configuring provider); ``active`` → owned by
+        another process, Acquire fails NotAuthorized.
+        """
+        state = snap.get("state")
+        interp = {
+            "idle": "not streaming — Acquire() will INITIATE AVDTP Start (BLEEP becomes the owner)",
+            "pending": "streaming but NOT acquired — Acquire()/TryAcquire() takes the fd (may pre-empt a provider about to acquire)",
+            "broadcasting": "broadcast stream, not acquired — Acquire() takes the fd",
+            "active": "streaming AND acquired by another process — Acquire() will fail NotAuthorized",
+        }.get(state, "unknown state — behaviour not determinable")
+        print_and_log(
+            "[*] Transport snapshot (pre-acquire): "
+            f"path={snap.get('path')} state={state} "
+            f"codec={snap.get('codec_name') or snap.get('codec')} "
+            f"role={snap.get('uuid_name')} volume={snap.get('volume')} "
+            f"delay={snap.get('delay')} config={snap.get('configuration')}",
+            LOG__GENERAL,
+        )
+        print_and_log(f"[*]   → {interp}", LOG__DEBUG)
+
     # ------------------------------------------------------------------
     # Endpoint-based transport acquisition
     # ------------------------------------------------------------------
@@ -490,7 +543,10 @@ class MediaStreamManager:
         mac_fragment = self.device_mac.upper().replace(":", "_")
         try:
             managed_objects = get_managed_objects()
-        except Exception:
+        except Exception as exc:
+            # T-DBUS-1: distinguish "device not present" from "could not read managed objects".
+            print_and_log(f"[media_stream] _resolve_device_path({self.device_mac}): "
+                          f"GetManagedObjects failed ({exc})", LOG__DEBUG)
             return None
         for path in managed_objects:
             path_str = str(path)
@@ -513,7 +569,7 @@ class MediaStreamManager:
         resolved = self._resolve_device_path()
         if resolved:
             return resolved
-        adapter = _first_adapter_name() or "hci0"
+        adapter = self.adapter_name or _first_adapter_name() or "hci0"
         mac_underscored = self.device_mac.replace(":", "_")
         return f"/org/bluez/{adapter}/dev_{mac_underscored}"
 
@@ -613,6 +669,34 @@ class MediaStreamManager:
                 f"Device did not reconnect within timeout{hint}"
             )
 
+    def _codec_mismatch_transport(self) -> Optional[Tuple[str, int]]:
+        """Return ``(transport_path, codec)`` for a transport BlueZ established on this
+        device whose codec BLEEP's encoder cannot drive (anything but SBC/MP3/AAC — e.g.
+        a vendor codec ``0xff``), else ``None``.
+
+        Used to explain an endpoint-registration timeout accurately (F13): when the
+        device negotiated its preferred codec, BLEEP's SBC endpoint is simply never
+        selected — a codec mismatch, distinct from endpoint contention. Reads codec
+        values straight from ``GetManagedObjects()`` (no proxy construction).
+        """
+        from bleep.bt_ref.constants import SBC_CODEC_ID, MP3_CODEC_ID, AAC_CODEC_ID
+        supported = {SBC_CODEC_ID, MP3_CODEC_ID, AAC_CODEC_ID}
+        mac_fragment = self.device_mac.upper().replace(":", "_")
+        try:
+            mo = get_managed_objects()
+        except Exception:  # noqa: BLE001 — diagnostic only; never mask the real error
+            return None
+        for path, ifaces in mo.items():
+            if MEDIA_TRANSPORT_INTERFACE not in ifaces:
+                continue
+            sp = str(path)
+            if _device_base_from_path(sp).rsplit("dev_", 1)[-1].upper() != mac_fragment:
+                continue
+            codec = ifaces[MEDIA_TRANSPORT_INTERFACE].get("Codec")
+            if codec is not None and int(codec) not in supported:
+                return sp, int(codec)
+        return None
+
     def _acquire_via_endpoint(
         self,
         codec_preference: Optional[str] = None,
@@ -679,19 +763,70 @@ class MediaStreamManager:
 
         ep_kwargs: dict = {"profile_uuid": complement_uuid}
         if codec_preference:
-            from bleep.bt_ref.constants import codec_name_to_id
-            cid = codec_name_to_id(codec_preference)
-            if cid is not None:
-                ep_kwargs["codec_id"] = cid
+            pref = codec_preference.strip().lower().replace("-", "_")
+            if pref in ("aptx_hd", "aptxhd"):
+                self._preflight_vendor_codec("aptx_hd")
+                # A2DP vendor codec: register with Codec=0xFF (vendor) and the
+                # aptX-HD vendor capabilities; SelectConfiguration returns the
+                # aptX-HD config so BlueZ negotiates aptX-HD with the device.
+                from bleep.bt_ref.constants import (
+                    VENDOR_SPECIFIC_CODEC_ID,
+                    APTX_HD_CAPABILITIES,
+                    APTX_HD_DEFAULT_CONFIGURATION,
+                )
+                ep_kwargs["codec_id"] = VENDOR_SPECIFIC_CODEC_ID
+                ep_kwargs["capabilities"] = APTX_HD_CAPABILITIES
+                ep_kwargs["configuration"] = APTX_HD_DEFAULT_CONFIGURATION
                 print_and_log(
-                    f"[*] Requesting codec preference: {codec_preference} (id=0x{cid:02x})",
+                    "[*] Requesting codec preference: aptX-HD "
+                    "(A2DP vendor 0x000000D7 / codec 0x0024)",
                     LOG__GENERAL,
                 )
-            else:
+            elif pref in ("aptx", "apt_x"):
+                # Classic aptX vendor endpoint (vendor plan V2).
+                from bleep.bt_ref.constants import (
+                    VENDOR_SPECIFIC_CODEC_ID,
+                    APTX_CAPABILITIES,
+                    APTX_DEFAULT_CONFIGURATION,
+                )
+                ep_kwargs["codec_id"] = VENDOR_SPECIFIC_CODEC_ID
+                ep_kwargs["capabilities"] = APTX_CAPABILITIES
+                ep_kwargs["configuration"] = APTX_DEFAULT_CONFIGURATION
                 print_and_log(
-                    f"[!] Unknown codec '{codec_preference}', falling back to SBC",
+                    "[*] Requesting codec preference: aptX "
+                    "(A2DP vendor 0x0000004F / codec 0x0001)",
+                    LOG__GENERAL,
+                )
+            elif pref == "ldac":
+                # LDAC vendor endpoint (vendor plan V4). On-air UNVALIDATED (no decoder;
+                # F13 acquisition gate) — opt-in only, never auto-matched.
+                from bleep.bt_ref.constants import (
+                    VENDOR_SPECIFIC_CODEC_ID,
+                    LDAC_CAPABILITIES,
+                    LDAC_DEFAULT_CONFIGURATION,
+                )
+                ep_kwargs["codec_id"] = VENDOR_SPECIFIC_CODEC_ID
+                ep_kwargs["capabilities"] = LDAC_CAPABILITIES
+                ep_kwargs["configuration"] = LDAC_DEFAULT_CONFIGURATION
+                print_and_log(
+                    "[*] Requesting codec preference: LDAC "
+                    "(A2DP vendor 0x0000012D / codec 0x00AA) — on-air UNVALIDATED",
                     LOG__USER,
                 )
+            else:
+                from bleep.bt_ref.constants import codec_name_to_id
+                cid = codec_name_to_id(codec_preference)
+                if cid is not None:
+                    ep_kwargs["codec_id"] = cid
+                    print_and_log(
+                        f"[*] Requesting codec preference: {codec_preference} (id=0x{cid:02x})",
+                        LOG__GENERAL,
+                    )
+                else:
+                    print_and_log(
+                        f"[!] Unknown codec '{codec_preference}', falling back to SBC",
+                        LOG__USER,
+                    )
 
         self._bleep_endpoint = BleepMediaEndpoint(**ep_kwargs)
         self._bleep_endpoint.register()
@@ -717,6 +852,32 @@ class MediaStreamManager:
 
         if not transport_path:
             self._bleep_endpoint.unregister()
+
+            # Accurate diagnostic (F13): if BlueZ established a transport on this device
+            # with a vendor codec, the device negotiated its *preferred* codec and BLEEP's
+            # registered endpoint was never selected (Release, not SetConfiguration) — the
+            # F13 endpoint-selection issue, NOT endpoint contention (no competing endpoint
+            # present; confirmed on PLT/DS220, including when BLEEP offered the matching
+            # LDAC endpoint). The accurate guidance is to stream the established transport
+            # via --direct — BLEEP now encodes the vendor codecs (V1/V2/V4), proven on air.
+            mismatch = self._codec_mismatch_transport()
+            if mismatch is not None:
+                tp_path, codec = mismatch
+                raise BLEEPError(
+                    f"BlueZ established an A2DP transport on {self.device_mac} using codec "
+                    f"0x{codec:02x} ({get_codec_name(codec)}) but did NOT select BLEEP's "
+                    f"registered endpoint (it received Release, not SetConfiguration) — the "
+                    f"AVDTP endpoint-selection issue on codec-preferring sinks (finding F13), "
+                    f"not endpoint contention (no competing endpoint was present).\n"
+                    f"    Transport: {tp_path} (codec 0x{codec:02x})\n"
+                    f"    BLEEP can encode SBC/MP3/AAC/aptX/aptX-HD/LDAC, so the fix is:\n"
+                    f"      * Rerun with '--direct' to acquire this established transport and "
+                    f"stream to it (on-air-proven for LDAC on this class of sink).\n"
+                    f"      * In Debug Mode: 'mediaenum {self.device_mac}' to list the "
+                    f"device's codecs/SEPs.\n"
+                    f"    See "
+                    f"bleep/docs/a2dp_vendor_codec_encode.md."
+                )
 
             # Re-run the contention probe post-timeout — the primary probe
             # may have missed a non-BlueALSA competitor that only a deep
@@ -796,7 +957,13 @@ class MediaStreamManager:
             raise mapped
 
     def _acquire_direct(self) -> Tuple[int, int, int]:
-        """Acquire an existing transport directly (legacy/constrained mode)."""
+        """Acquire an existing transport directly (passive mode).
+
+        State-aware and fully logged.  ``acquire_mode`` selects the strategy
+        ("default" | "try" | "safe"); see ``__init__``.  The default path calls
+        ``Acquire()`` exactly as before (behaviour preserved) with an added
+        pre-acquire snapshot.
+        """
         transport = self._get_transport()
         if not transport:
             complement = PROFILE_UUID_COMPLEMENTS.get(self.profile_uuid)
@@ -812,28 +979,79 @@ class MediaStreamManager:
                 f"for full details."
             )
 
+        # Detailed pre-acquire snapshot + interpretation (all modes). Makes the
+        # active-vs-passive edge cases visible before any fd is taken.
+        snap = transport.snapshot()
+        state = (snap.get("state") or "unknown")
+        self._log_transport_snapshot(snap)
+
+        # "safe" mode: never disrupt another owner. Refuse an already-streaming /
+        # owned transport unless explicitly forced.
+        if self.acquire_mode == "safe" and state in ("active", "pending", "broadcasting"):
+            if not self.force_endpoint:
+                raise BLEEPError(
+                    f"Refusing to acquire transport in state '{state}' "
+                    f"({snap.get('path')}) — it is already streaming/owned by "
+                    f"another provider; acquiring it could fail that provider's "
+                    f"channel. Re-run without --safe-acquire to pre-empt it, with "
+                    f"--try-acquire to attach only if 'pending', or stop the owning "
+                    f"daemon first."
+                )
+            print_and_log(
+                f"[!] --safe-acquire overridden by --force-endpoint: acquiring "
+                f"state='{state}' transport anyway (may disrupt the current owner)",
+                LOG__USER,
+            )
+
+        use_try = self.acquire_mode == "try"
+        verb = "try-acquire (non-initiating)" if use_try else "acquire"
+        print_and_log(
+            f"[*] Direct {verb} on {snap.get('path')} (state={state}, "
+            f"codec={snap.get('codec_name') or snap.get('codec')})",
+            LOG__GENERAL,
+        )
         try:
-            fd, read_mtu, write_mtu = transport.acquire()
+            if use_try:
+                fd, read_mtu, write_mtu = transport.try_acquire()
+            else:
+                fd, read_mtu, write_mtu = transport.acquire()
             self._transport_fd = fd
             self._read_mtu = read_mtu
             self._write_mtu = write_mtu
             print_and_log(
-                f"[+] Acquired transport: fd={fd}, "
+                f"[+] Acquired transport ({verb}): fd={fd}, "
                 f"read_mtu={read_mtu}, write_mtu={write_mtu}",
                 LOG__GENERAL,
             )
             return fd, read_mtu, write_mtu
         except Exception as e:
-            mapped = (
-                map_dbus_error(e) if hasattr(e, 'get_dbus_name')
-                else BLEEPError(str(e))
-            )
-            if isinstance(mapped, NotAuthorizedError):
-                state = transport.get_state() or "unknown"
-                self._print_not_authorized_guidance(state)
+            # Preserve already-mapped BLEEP errors (the wrappers raise
+            # NotAuthorizedError/NotAvailableError via map_dbus_error); only map
+            # raw D-Bus exceptions. The old `hasattr(get_dbus_name)` test re-wrapped
+            # mapped errors into a plain BLEEPError, silently bypassing the
+            # type-specific guidance below.
+            if isinstance(e, BLEEPError):
+                mapped = e
+            elif hasattr(e, 'get_dbus_name'):
+                mapped = map_dbus_error(e)
+            else:
+                mapped = BLEEPError(str(e))
+            if isinstance(mapped, NotAvailableError):
+                # TryAcquire only succeeds on a 'pending' transport.
+                print_and_log(
+                    f"[-] --try-acquire failed: transport {snap.get('path')} is "
+                    f"'{state}', not 'pending' (nothing streaming-but-unacquired to "
+                    f"attach to). Use default --direct to initiate a stream on an "
+                    f"idle transport.",
+                    LOG__USER,
+                )
+            elif isinstance(mapped, NotAuthorizedError):
+                self._print_not_authorized_guidance(
+                    transport.get_state() or state
+                )
             else:
                 print_and_log(
-                    f"[-] Failed to acquire transport: {mapped}",
+                    f"[-] Failed to {verb} transport: {mapped}",
                     LOG__USER,
                 )
             raise mapped
@@ -869,7 +1087,96 @@ class MediaStreamManager:
         """
         if self.direct:
             return self._acquire_direct()
+        # V3 auto codec-match: '--codec auto' picks the best BLEEP-encodable codec the
+        # device's A2DP Sink SEPs advertise (aptX-HD if present + encoder available,
+        # else SBC) instead of defaulting to SBC. Opt-in: the silent default stays SBC.
+        if codec_preference and str(codec_preference).strip().lower() == "auto":
+            codec_preference = self._auto_codec_preference()
         return self._acquire_via_endpoint(codec_preference=codec_preference)
+
+    def _detect_device_codecs(self) -> set:
+        """Return the set of A2DP codecs this device's **Sink** SEPs advertise, as BLEEP
+        codec labels: ``'sbc'``, ``'aac'``, and vendor names from ``identify_vendor_codec``
+        (``'aptx'``/``'aptx_hd'``/``'ldac'``/…). Read from ``GetManagedObjects()``; empty
+        set on error. Version-agnostic (standard ObjectManager + MediaEndpoint1)."""
+        from bleep.bt_ref.constants import (
+            A2DP_SINK_UUID, SBC_CODEC_ID, AAC_CODEC_ID, VENDOR_SPECIFIC_CODEC_ID,
+            identify_vendor_codec,
+        )
+        out: set = set()
+        try:
+            mo = get_managed_objects()
+        except Exception:  # noqa: BLE001
+            return out
+        mac_fragment = self.device_mac.upper().replace(":", "_")
+        for path, ifaces in mo.items():
+            ep = ifaces.get(MEDIA_ENDPOINT_INTERFACE)
+            if ep is None:
+                continue
+            if _device_base_from_path(str(path)).rsplit("dev_", 1)[-1].upper() != mac_fragment:
+                continue
+            if str(ep.get("UUID", "")).upper() != A2DP_SINK_UUID.upper():
+                continue
+            codec = ep.get("Codec")
+            if codec is None:
+                continue
+            c = int(codec)
+            if c == SBC_CODEC_ID:
+                out.add("sbc")
+            elif c == AAC_CODEC_ID:
+                out.add("aac")
+            elif c == VENDOR_SPECIFIC_CODEC_ID:
+                v = identify_vendor_codec(bytes(bytearray(ep.get("Capabilities", []) or [])))
+                if v:
+                    out.add(v)
+        return out
+
+    def _preflight_vendor_codec(self, pref: str) -> None:
+        """W2: fail fast when an explicitly-requested vendor codec is not advertised.
+
+        aptX-HD only negotiates if the device's A2DP **Sink** SEPs advertise it; registering
+        an aptX-HD endpoint BlueZ will never select otherwise just blocks ~15 s in
+        ``wait_for_transport`` before a timeout. Raises :class:`BLEEPError` with a clear
+        message instead. Fires only when SEPs are resolved (``_detect_device_codecs`` returns
+        a non-empty set) **and** the codec is absent — so a not-yet-connected device is not
+        falsely rejected — and ``--force-endpoint`` skips it. No-op for non-vendor prefs.
+        """
+        if pref != "aptx_hd" or self.force_endpoint:
+            return
+        offered = self._detect_device_codecs()
+        if offered and "aptx_hd" not in offered:
+            raise BLEEPError(
+                f"Device {self.device_mac} does not advertise aptX-HD (its A2DP Sink SEPs "
+                f"offer: {sorted(offered)}). aptX-HD cannot be negotiated — use --codec "
+                f"auto/SBC, pick an aptX-HD-capable sink, or pass --force-endpoint to "
+                f"register the endpoint anyway."
+            )
+
+    def _auto_codec_preference(self) -> Optional[str]:
+        """V3: resolve ``--codec auto`` to a concrete codec_preference for endpoint
+        registration — the best BLEEP-**encodable** codec the device offers. Priority:
+        aptX-HD (only when ``openaptxenc`` is present) → SBC (``None`` = the SBC default).
+        BLEEP has no LDAC/AAC/aptX *encoder* yet, so those are not selected even when the
+        device prefers them."""
+        from bleep.ble_ops.audio.audio_codec import aptx_hd_encode_available
+        codecs = self._detect_device_codecs()
+        # openaptxenc encodes both aptX-HD and classic aptX; prefer aptX-HD > aptX > SBC
+        # among the codecs BLEEP can encode. (LDAC/AAC not yet encodable — V4/V2 scope.)
+        if aptx_hd_encode_available():
+            for vendor in ("aptx_hd", "aptx"):
+                if vendor in codecs:
+                    print_and_log(
+                        f"[*] Codec auto-match: device offers {vendor} and BLEEP can "
+                        f"encode it → registering a {vendor} endpoint",
+                        LOG__GENERAL,
+                    )
+                    return vendor
+        print_and_log(
+            f"[*] Codec auto-match: no higher BLEEP-encodable codec among {sorted(codecs) or '{}'}"
+            " → using SBC",
+            LOG__DEBUG,
+        )
+        return None
     
     def release_transport(self) -> None:
         """Release the acquired transport and clean up endpoint resources."""
@@ -1004,8 +1311,11 @@ class MediaStreamManager:
                 self.release_transport()
                 return False
             
-            # Initialize encoder
-            encoder = AudioCodecEncoder(codec_id, codec_info.get("configuration"))
+            # Initialize encoder (media-clock pacing passed through; opt-in)
+            encoder = AudioCodecEncoder(
+                codec_id, codec_info.get("configuration"),
+                pace=self.pace, pace_lead_ms=self.pace_lead_ms,
+            )
             
             # Encode and write to transport
             print_and_log(
@@ -1018,9 +1328,9 @@ class MediaStreamManager:
             self.release_transport()
             
             if success:
-                print_and_log(f"[+] Audio playback completed", LOG__GENERAL)
+                print_and_log("[+] Audio playback completed", LOG__GENERAL)
             else:
-                print_and_log(f"[-] Audio playback failed", LOG__USER)
+                print_and_log("[-] Audio playback failed", LOG__USER)
             
             return success
             
@@ -1036,19 +1346,64 @@ class MediaStreamManager:
                 pass
             return False
     
+    def _resume_device_playback(self) -> bool:
+        """Best-effort AVRCP ``Play`` to resume a device that paused during capture
+        setup.
+
+        Some phones (e.g. the OnePlus 15R) pause A2DP playback when the stream's
+        consumer changes — the endpoint-mode connection cycle or a ``--direct``
+        acquire — and do **not** auto-resume, leaving the transport ``idle`` so the
+        capture records silence. Issuing a Play after acquisition gets audio
+        flowing. Prefers ``MediaPlayer1`` (modern), falls back to the deprecated
+        ``MediaControl1``. Non-fatal: logs and returns ``False`` on any error.
+        """
+        try:
+            dev_path = self._device_path()
+        except Exception:  # noqa: BLE001
+            return False
+        bus = dbus.SystemBus()
+        try:
+            for path, ifaces in get_managed_objects().items():
+                sp = str(path)
+                if sp.startswith(dev_path + "/") and "org.bluez.MediaPlayer1" in ifaces:
+                    dbus.Interface(
+                        bus.get_object(BLUEZ_SERVICE_NAME, sp),
+                        "org.bluez.MediaPlayer1",
+                    ).Play()
+                    print_and_log(
+                        f"[*] Resumed playback (MediaPlayer1 {sp.split('/')[-1]})",
+                        LOG__GENERAL,
+                    )
+                    return True
+        except Exception as exc:  # noqa: BLE001
+            print_and_log(f"[media] MediaPlayer1 Play failed: {exc}", LOG__DEBUG)
+        try:
+            dbus.Interface(
+                bus.get_object(BLUEZ_SERVICE_NAME, dev_path),
+                "org.bluez.MediaControl1",
+            ).Play()
+            print_and_log("[*] Resumed playback (MediaControl1)", LOG__GENERAL)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            print_and_log(f"[media] MediaControl1 Play failed: {exc}", LOG__DEBUG)
+        return False
+
     def record_audio(
         self,
         output_file: str,
-        duration: Optional[int] = None
+        duration: Optional[int] = None,
+        codec_preference: Optional[str] = None,
+        autoplay: bool = True,
+        lhdc_framing=None,
     ) -> bool:
         """
         Record audio from Bluetooth device.
-        
+
         Orchestrates:
         1. Transport acquisition (D-Bus)
         2. Audio decoding (audio_codec.py)
         3. Transport release (D-Bus)
-        
+
         Parameters
         ----------
         output_file : str
@@ -1056,7 +1411,20 @@ class MediaStreamManager:
         duration : Optional[int]
             Recording duration in seconds. If None, records until the transport
             FD closes (device stops streaming) or an error/EOS occurs.
-        
+        codec_preference : Optional[str]
+            Preferred codec for the BLEEP-registered endpoint (e.g. ``'aptx_hd'``
+            for higher fidelity than SBC). Only meaningful in endpoint mode; the
+            device must advertise an A2DP source endpoint for that codec.
+        autoplay : bool
+            After acquiring the transport, send an AVRCP ``Play`` to resume devices
+            that pause when the A2DP stream's consumer changes (e.g. the OnePlus
+            pauses on the endpoint cycle / direct acquire and does not auto-resume).
+            Default True; set False to leave device playback state untouched.
+        lhdc_framing : Optional[LhdcFraming]
+            LHDC V5 de-framing strategy, passed straight through to the decoder (only
+            used on the LHDC V5 external-decode path). ``None`` resolves from the
+            ``LHDC_FRAMING`` env var or the default. See ``resolve_lhdc_framing``.
+
         Returns
         -------
         bool
@@ -1064,8 +1432,33 @@ class MediaStreamManager:
         """
         try:
             # Acquire transport
-            fd, read_mtu, write_mtu = self.acquire_transport()
-            
+            fd, read_mtu, write_mtu = self.acquire_transport(
+                codec_preference=codec_preference)
+
+            # Resume playback on devices that paused during acquisition/cycle, so
+            # the just-configured transport actually carries data. The AVRCP player
+            # object re-appears a few seconds after the endpoint-cycle reconnect, so
+            # retry until a Play is actually delivered (bounded), then nudge once
+            # more in case the device needs a second prompt. Best-effort; never
+            # fatal — a failure just means a possibly-silent capture, which the
+            # post-capture quality report will flag.
+            if autoplay:
+                played = False
+                for _ in range(8):            # ~12 s window for AVRCP to come up
+                    if self._resume_device_playback():
+                        played = True
+                        break
+                    time.sleep(1.5)
+                if played:
+                    time.sleep(0.8)
+                    self._resume_device_playback()
+                else:
+                    print_and_log(
+                        "[!] Could not resume device playback (no AVRCP player "
+                        "appeared); capture may be silent if the device is paused.",
+                        LOG__USER,
+                    )
+
             # Get codec from transport
             codec_info = self.get_codec_info()
             codec_id = codec_info.get("codec_id")
@@ -1085,15 +1478,16 @@ class MediaStreamManager:
             success = decoder.decode_audio_stream(
                 fd, output_file, codec_id, read_mtu, duration=duration,
                 configuration=codec_info.get("configuration"),
+                lhdc_framing=lhdc_framing,
             )
             
             # Release transport
             self.release_transport()
             
             if success:
-                print_and_log(f"[+] Audio recording completed", LOG__GENERAL)
+                print_and_log("[+] Audio recording completed", LOG__GENERAL)
             else:
-                print_and_log(f"[-] Audio recording failed", LOG__USER)
+                print_and_log("[-] Audio recording failed", LOG__USER)
             
             return success
             

@@ -22,7 +22,7 @@ See [BlueZ D-Bus Interface Property Reference](bluez_interface_properties.md) fo
 ### Synopsis
 
 ```bash
-bleep gatt-enum <ADDRESS> [--deep] [--report] [--correlate] [--adapter hciN]
+bleep gatt-enum <ADDRESS> [--deep] [--report] [--correlate] [--transport {auto,le,bredr}] [--adapter hciN]
 ```
 
 ### Arguments
@@ -34,6 +34,8 @@ bleep gatt-enum <ADDRESS> [--deep] [--report] [--correlate] [--adapter hciN]
 | `--report` | No | Print landmine & security reports as JSON instead of the GATT tree |
 | `--correlate` | No | If the target resolves no GATT (e.g. a dual-mode device whose GATT lives under an LE resolvable-private address), heuristically correlate by Name/Icon/Class to a candidate LE address and retry. Opt-in and non-merging: presented as a hint, never auto-merged (`cli/parsers/gatt.py` ~11-15; handler `modes/gatt_enum.py` ~65-107). |
 | `--adapter` | No | BlueZ controller (default `hci0`). Device1 is constructed on this adapter. |
+| `--mtu N` | No | Re-read each characteristic over raw ATT at a chosen ATT MTU (recovers values a default-MTU read truncates). Native `AttClient` on Python 3.14+, else gatttool — see [raw ATT subsystem](raw_att.md). |
+| `--transport {auto,le,bredr}` | No | Bearer to enumerate GATT over (W-BR1, `[3.6.39]`). `auto` (default) = the LE GATT path, unchanged. `le` = force the LE bearer end-to-end (`Bearer.LE1.Connect`, no silent BR/EDR fallback). `bredr` = enumerate the GATT DB over the **BR/EDR-ATT** bearer (PSM 0x001F) — routes to the [`classic-gatt`](bl_classic_mode.md) reader. **Note:** `bredr` reads GATT over BR/EDR; it is **not** the `classic-connect` verb (SDP + RFCOMM profiles, no GATT). See the delineation table in `bl_classic_mode.md` §2.16. |
 
 ### Standard Mode (no flags)
 
@@ -48,6 +50,15 @@ Key behaviours:
 - Results are persisted to the observation database (services and characteristics upserted).
 
 Implementation path: `bleep/modes/gatt_enum.py` (`run()`) → `connect_and_enumerate__bluetooth__low_energy(deep_enumeration=False)` → `device.services_resolved(deep=False)` → `_enumerate_gatt_values(deep=False)` in `bleep/dbuslayer/device_le.py`.
+
+**Stale-ACL recovery (R1, `[3.7.18]`).** If a target is `Connected=True` but `ServicesResolved=False`
+when enumeration begins — the signature of a stale/auto-reconnected bond, where `connect()` takes its
+audio-safe "already connected, skipping connect attempt" early-return — `_wait_for_services`
+(`ble_ops/le/connect.py`) now forces **one** re-resolution via `DeviceLE.force_service_resolution`
+(BlueZ `RefreshServices`, else disconnect→reconnect) before raising `ServicesNotResolvedError`, instead
+of failing with *"connected over LE but its GATT services did not resolve."* This heals the common case
+automatically, but when assessing a decoy you control, **sanitize stale bonds first** for a deterministic
+fresh connect — see `testbed_sanitization.md` (`scripts/testbed_sanitize.py`).
 
 ### Deep Mode (`--deep`)
 
@@ -95,6 +106,140 @@ bleep gatt-enum CC:50:E3:B6:BC:A6 --report
 # Deep enumeration with reports
 bleep gatt-enum CC:50:E3:B6:BC:A6 --deep --report
 ```
+
+---
+
+## `acquire` — Atomic Acquire-and-Enumerate (W-ID1)
+
+A privacy handset (Fast Pair / Google Nearby) re-randomises its LE address (a **non-resolvable
+private address**, NRPA) every few minutes. The classic two-process flow — `scan` to find the MAC,
+then `gatt-enum <mac>` — loses the race: by the time the second process starts, the MAC has rotated
+and the connect fails with `DeviceNotFoundError`. `acquire` closes this in **one process**: it runs a
+short LE discovery, selects the **freshest** live advertisement matching a *fingerprint*, and
+immediately connects and enumerates that address.
+
+### Synopsis
+
+```bash
+bleep acquire (--by-service-data UUID | --by-protocol PROTO | --by-uuid UUID
+               | --by-company ID | --by-name REGEX | --by-type TYPE)...
+              [--prefer-nrpa] [--scan-timeout SEC]
+              [--deep] [--report] [--transport {auto,le,bredr}] [--mtu N] [--correlate] [--adapter hciN]
+```
+
+### Arguments
+
+| Argument | Meaning |
+|---|---|
+| `--by-service-data UUID` | Match advertisers carrying this service-data UUID (repeatable; e.g. `FCF1` for Google Nearby). The **reliable** predicate for service-data-only advertisers — these UUIDs are *not* in the advertised-UUID (AD) list that `--by-uuid` checks. |
+| `--by-protocol PROTO` | Match a decoded beacon/adv protocol token (`google_nearby`, `google_fast_pair`, `ibeacon`, `eddystone`, `le_audio_broadcast`, …) — same decoder as scan's beacon tags (`analysis/adv_dissect.py`). |
+| `--by-uuid` / `--by-company` / `--by-name` / `--by-type` | Match an advertised service UUID / manufacturer company ID / name regex / classified device type. Repeatable; AND across different predicate kinds. |
+| `--prefer-nrpa` | Restrict candidates to **private-random identities** (NRPA/RPA) so an identity-scoped acquire is not mis-pointed at a co-present **public/static** advertiser that shares the same service-data UUID (e.g. a honeypot that also advertises FCF1). |
+| `--scan-timeout SEC` | LE discovery window before selection (default 8). |
+| `--deep` / `--report` / `--transport` / `--mtu` / `--correlate` / `--adapter` | Passed through to the enumeration half — **identical** semantics to `gatt-enum`. |
+
+Candidates matching the fingerprint are ranked by **RSSI descending** (strongest = closest/most
+present — the freshness proxy for a live discovery snapshot); the top one is connected. The selection
+core is `ble_ops/le/acquire.py::select_candidates` (pure, side-effect-free: it does not connect,
+persist, or mutate); the enumeration half is `modes/gatt_enum.run` unchanged. Static-MAC `gatt-enum`
+is untouched.
+
+> **Operational note — a gated/privacy peer may connect but not *resolve* over LE.** `acquire`
+> reliably wins the **selection + connect** race against a rotating NRPA (verified on-air: a handset
+> that re-randomised its address four times across ten runs was selected and connected every time).
+> But some privacy handsets answer the LE connection yet **never resolve their GATT services**
+> (`ServicesNotResolvedError`) — their GATT database is cooperative only over the **BR/EDR-ATT**
+> bearer once an encrypted bond exists. For such a peer, the *structure* and the fingerprint
+> **reference** come from `classic-gatt` (over the bonded identity), not from the LE acquire — and a
+> fresh NRPA therefore does **not** self-persist its GATT over LE. The acquire still succeeds at its
+> job (identify + connect the live rotating target); the read depth is a property of the peer's LE
+> bearer, not of acquire. See **GATT over BR/EDR — `classic-gatt`** below.
+
+### Examples
+
+```bash
+# Acquire the live Google-Nearby NRPA handset and deep-enumerate it, ignoring the FCF1 honeypot
+bleep acquire --by-service-data FCF1 --prefer-nrpa --deep --adapter hci4
+
+# Same, matched by decoded protocol instead of the raw UUID, over the BR/EDR-ATT bearer
+bleep acquire --by-protocol google_nearby --prefer-nrpa --transport bredr --adapter hci4
+```
+
+### Re-binding a rotating NRPA to a known device — `db fingerprint` (W-ID2)
+
+Because a device's **enumerated service-UUID set is stable across address rotations**, a fresh
+unknown NRPA can be linked back to a known/bonded device by that fingerprint:
+
+```bash
+# After enumerating the fresh sighting, rank known bonds by GATT-UUID overlap (hint only)
+bleep db fingerprint 12:34:56:78:9A:BC --bonded-only
+```
+
+`db fingerprint` fingerprints the target by its **distinctive** enumerated services (ubiquitous
+GAP/GATT/DIS excluded so they cannot manufacture false overlaps) and ranks DB devices by set overlap
+(Jaccard + overlap count → confidence). It is a **presentational hint — never an identity merge, no
+IRK verification** (core `ble_ops/le/fingerprint.py`). The live-correlation sibling,
+`gatt-enum --correlate`, now also weights **GATT-UUID overlap** and no longer hard-requires a Name
+match (`ble_ops/le/correlate.py`, W-ID2(a)), so an empty-name NRPA can correlate on its UUID set.
+
+Both sides read the `services` table, so a candidate is only rankable once its GATT has been
+**persisted**. `gatt-enum` persists on a resolved LE enumeration, and **`classic-gatt` now persists
+too** (see below) — which is what gives a dual-mode peer whose GATT lives on BR/EDR-ATT a reference
+under its **bonded** identity. (On-air check: a bonded handset's identity held *zero* service rows
+until `classic-gatt <identity>` was run, after which `db fingerprint <nrpa-sighting> --bonded-only`
+returned it as the top-1 match with a full distinctive-set overlap.)
+
+#### Durable fingerprint + device-role hint (W-ID3 / W-ID6)
+
+Set-overlap re-binding (above) runs live against the `services` table. **W-ID6** additionally
+**persists** a stable identity fingerprint on the `devices` row so a later encounter can re-bind
+without recomputing overlaps, and **W-ID3** attaches a device-role hint:
+
+* `gatt_uuid_hash` / `adv_uuid_hash` — a 12-hex-char digest of the **distinctive** GATT- and
+  advertised-UUID set (order- and 16/128-bit-form-invariant; taken over the UUID *set*, so the
+  rotating opaque adv payload never feeds it — two sightings of one physical device share a digest
+  across MAC rotation).
+* `product_hint` — a role guess such as `fast_pair_handset` / `fast_pair_accessory` /
+  `le_audio_device` / `hearing_device`, inferred from the Fast Pair/Nearby + LE-Audio + telephony
+  UUIDs plus Appearance/Class-of-Device (`analysis.product_hint.infer_product_hint`). It is
+  **additive to the transport `device_type`** ({unknown,classic,le,dual}) — it never changes it.
+
+These are computed by `ble_ops.le.fingerprint.identity_fingerprint()` and written by a
+**columns-only UPDATE** (never bumps `last_seen` or re-derives `device_type`). They auto-persist
+whenever a GATT enumeration writes services (the `upsert_services` chokepoint — so `gatt-enum`,
+`acquire` and `classic-gatt` all populate them for free) and on demand via
+`db fingerprint <mac> --persist`. Both are surfaced in `db show` (the `Role hint` line, which falls
+back to a *live* inference for an advertisement-only sighting that was never enumerated) and in the
+`db fingerprint` header. Live: the bonded OnePlus identity reports `product_hint=fast_pair_handset`
+(signals: nearby, telephony, le_audio, phone_cod) with both hashes populated.
+
+---
+
+## GATT over BR/EDR — `classic-gatt`
+
+`gatt-enum` and `enum-scan` read GATT over **LE** (ATT on the LE L2CAP fixed channel, CID `0x0004`,
+via BlueZ). Some devices instead (or also) publish a GATT server over **BR/EDR** — ATT on the fixed
+L2CAP PSM `0x001F` (Core Vol 3, Part G §5.4). BlueZ folds the standard GAP/GATT/DIS attributes of such
+a database into **device properties**, so `gatt-enum` can connect and resolve the service UUIDs yet
+report **no (application) characteristics**, and `gatt-read`/`gatt-write` (D-Bus) cannot reach the raw
+attribute table.
+
+Read that database with **`classic-gatt <MAC>`** — a raw **bidirectional** ATT client over PSM `0x1F`
+(full details and flags in [`bl_classic_mode.md` §2.16](bl_classic_mode.md)). It is *bidirectional*
+because ATT is symmetric: some devices' GATT client probes the connecting peer on connect (e.g. a
+`Read By Type` for *Server Supported Features* `0x2B3A`), and a reader that ignores those inbound
+requests stalls — `classic-gatt` answers them with minimal-server replies while it discovers and reads.
+Add `--trace` to watch the live PDU dialog (always recorded to the debug log).
+
+`classic-gatt` **persists** its enumerated services + characteristics to the shared
+`services`/`characteristics` tables (mirroring the LE `gatt-enum` persistence; best-effort, console
+output unchanged). So a BR/EDR-ATT-only peer becomes queryable via `db show`, and — critically —
+provides the GATT-UUID **reference** under its bonded identity that `db fingerprint` (above) ranks a
+rotating NRPA sighting against.
+
+When `gatt-enum`/`enum-scan` resolve an empty tree, the hint they print (`gatt_empty_hint`) is
+transport-aware: for a **BR/EDR-capable** peer (it has a Class-of-Device) it points here; for an
+**LE-only** peer it points at the LE resolvable-private-address path (`--correlate`).
 
 ---
 
@@ -284,11 +429,80 @@ module loaded.  Run `bleep --check-env` to verify audio tool availability.
 > device may enumerate successfully from a desktop with PulseAudio but fail
 > from a headless server without any audio stack.
 
+> **Second, distinct cause (LE honeypots):** the *same* error appears when the
+> target is a **dual-mode LE GATT peripheral** — BlueZ connects BR/EDR and finds
+> no classic profile. Make the target LE-only (`sudo btmgmt --index N bredr off`)
+> so the central connects over LE. Proven via `btmon` (central issued classic
+> `Create Connection`, 0 `LE Create Connection`). See `honeypot_decoy_fidelity.md` §2.
+
+---
+
+### Troubleshooting: enumeration stalls at an encryption-gated characteristic
+
+**Symptom.** `gatt-enum` connects and prints the full service/characteristic **tree
+structure**, but reports `ServicesResolved=False`, `Connected: False`, every value
+`<not read>`, and the affected characteristics land in the landmine map under
+`unknown_failure` and the permission map under `in_review → uncategorized`. Re-runs are
+non-deterministic (0 values one run, several the next).
+
+**Root cause (HCI-proven).** A characteristic requires an encrypted link. Reading it
+returns ATT `Insufficient Encryption (0x0F)`; BlueZ then **auto-initiates SMP pairing**
+to elevate security. If the enumerating host has **no pairing agent** (or the Just-Works
+bond cannot complete), the pairing fails and BlueZ **tears the link down** — stopping the
+value-read pass **before** any characteristic at a higher handle than the gated one is
+read. Because BlueZ masks the raw `0x0F` behind its pairing attempt, the D-Bus `ReadValue`
+error BLEEP sees is a *disconnect*, not `INSUFFICIENT_ENCRYPTION` — so the gated
+characteristic is currently mis-filed as `unknown_failure` instead of `requires_encryption`
+(`bleep/dbuslayer/device_le.py::_classify_read_errors` only reaches the `requires_encryption`
+branch on an explicit ATT-error D-Bus result).
+
+**Worked example (BLE-MIDI, live 2026-12-03).** On a BlueZ GATT decoy the **BLE-MIDI I/O
+characteristic `7772E5DB-…` (handle 0x0015)** requires encryption per the BLE-MIDI spec, and
+it sits **below** the served app service (handle 0x0031+). `btmon` on the central:
+`LE Connection Complete` → ATT discovery (Read By Group/Type, Find Information) → value reads
+of Device Name (0x0003), Appearance (0x0005), PnP ID (0x0012) **OK** → read of 0x0015 →
+`ATT Error: Insufficient Encryption (0x0F)` → `SMP Pairing Request` (central, NoInputNoOutput)
+→ `SMP Pairing Response` (target, KeyboardDisplay) → `SMP Pairing Failed: Passkey entry failed`
+→ `Disconnect: Authentication Failure (0x05)`. The app characteristics are never value-read.
+
+**Fix — `gatt-enum --recover-gates` (recovers the true gate).** After enumeration, this releases the
+managed ACL and **raw-ATT re-reads** the ambiguous characteristics over a fresh L2CAP ATT channel
+(`ble_ops/le/att_raw.probe_handles`). A raw read does **not** trigger BlueZ auto-pairing, so a gated
+attribute returns its bare ATT code — which is filed under the confirmed category
+(`requires_encryption` for `0x0f`/`0x0c`, `requires_authentication` for `0x05`, `requires_authorization`
+for `0x08`) instead of `unknown_failure`; a characteristic that actually reads back is moved to
+`readable`. Best-effort and opt-in (default behaviour unchanged; skipped under `--report`/no-DB).
+```bash
+python3 -m bleep gatt-enum <addr> --adapter hciX --recover-gates
+#   BLE-MIDI 7772E5DB → requires_encryption (confirmed), not unknown_failure
+```
+
+**Resilient enumeration (automatic).** If a read drops the ACL (e.g. a gated read that triggers a failed
+auto-pair), the value-read pass **reconnects (bounded) and continues** enumerating the remaining
+characteristics — the offending characteristic's error is still tracked in the maps, but every attribute
+*after* it is no longer lost to the disconnect. No flag needed.
+
+**Read the value too — `gatt-enum --pair`.** To read *past* the gate (get the encrypted value, not just
+its category), `--pair` registers a Just-Works (`NoInputNoOutput`, auto-accept) agent on the enumerating
+host and bonds the target **before** the value-read pass, so gated reads run over the encrypted link. A
+central-initiated pair without an agent aborts `Passkey entry failed` (proven on-air); the agent fixes
+that. Pure D-Bus — works on any Python (unlike `--recover-gates`, whose raw-ATT socket needs Python 3.14+).
+Leaves a bond on the target. On a slow link, add `--resolve-timeout S`.
+```bash
+python3 -m bleep gatt-enum <addr> --adapter hciX --pair --resolve-timeout 30
+#   bonds, then reads BLE-MIDI 7772E5DB and the app characteristics over the encrypted link
+```
+
 ---
 
 ## Output Format
 
 Both commands produce tree-formatted output via `format_gatt_tree()` (`bleep/ble_ops/common/conversion.py`).  The tree handles both the lowercase mapping format (standard/non-deep) and the uppercase format (deep).
+
+After the tree, `gatt-enum` prints a **Service Security Rollup** when any characteristic is gated — the
+services whose characteristics require encryption/authentication/authorization (or were withheld),
+grouped by reason (derived from the permission map via `gate_recovery.service_gate_rollup`; also in the
+JSON as `service_security_rollup`). It answers "Service 0x1848 — N chars require encryption".
 
 Example tree structure:
 
@@ -368,4 +582,7 @@ Decoding is applied in:
 
 ---
 
-*Last updated: 2026-09-13 (Corrected gatt-enum implementation/persistence path to `bleep/modes/gatt_enum.py` via `_scan_mod._persist_mapping()`; documented the `--correlate` flag.)*
+*Last updated: 2026-12-03 (`[3.7.26]`: added the "encryption-gated characteristic" troubleshooting section
+(ATT `0x0F` → SMP pairing → disconnect cuts enumeration; BLE-MIDI `7772E5DB` worked example; agent
+workaround; planned agent-flag/continue-reconnect fix) + a dual-mode LE-only note. 2026-11-26 (`[3.7.0]`):
+added the `acquire` atomic-acquire section + `db fingerprint`/`--correlate` GATT-UUID linkage (W-ID1/W-ID2); documented that `classic-gatt` now persists its GATT to the DB (the fingerprint reference) and the gated/privacy-peer LE-resolution caveat — both live-validated on-air. 2026-11-19: added the "GATT over BR/EDR — `classic-gatt`" section and the transport-aware empty-GATT hint (G8/G9); 2026-09-13: corrected gatt-enum implementation/persistence path to `bleep/modes/gatt_enum.py` via `_scan_mod._persist_mapping()`; documented the `--correlate` flag.)*

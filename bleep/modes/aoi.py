@@ -26,6 +26,7 @@ if TYPE_CHECKING:
 
 from bleep.analysis.aoi_analyser import AOIAnalyser, BytesEncoder
 from bleep.core.log import print_and_log, LOG__GENERAL, LOG__DEBUG
+from bleep.core import filters as _filters
 from bleep.ble_ops.le.enum_controller import EnumerationController
 from bleep.bt_ref.utils import get_name_from_uuid
 
@@ -38,17 +39,9 @@ _MAC_RE = re.compile(
 )
 
 
-def _prepare_for_json(obj: Any) -> Any:
-    """Convert non-serializable types (bytes, tuples) for JSON output."""
-    if isinstance(obj, bytes):
-        return obj.hex()
-    elif isinstance(obj, dict):
-        return {k: _prepare_for_json(v) for k, v in obj.items()}
-    elif isinstance(obj, list):
-        return [_prepare_for_json(item) for item in obj]
-    elif isinstance(obj, tuple):
-        return tuple(_prepare_for_json(item) for item in obj)
-    return obj
+# M-11b: single source of truth in core.output (promoted from here); kept as a
+# module-local alias so existing call sites and imports are unchanged.
+from bleep.core.output import prepare_for_json as _prepare_for_json
 
 
 def _validate_mac(mac: str) -> Optional[str]:
@@ -133,13 +126,15 @@ def _resolve_device_type(live_type: str, seeded_type: Optional[str], mac: str, *
 # ---------------------------------------------------------------------------
 
 def _discover_sdp(mac: str, *, connectionless: bool = False,
-                  timeout: int = 30, use_db: bool = True) -> List[Dict[str, Any]]:
+                  timeout: int = 30, use_db: bool = True,
+                  adapter_name: str | None = None) -> List[Dict[str, Any]]:
     """Run SDP discovery; returns a list of SDP records (may be empty)."""
     try:
         from bleep.ble_ops.classic.sdp import discover_services_sdp
         from bleep.core import observations as obs
         records = discover_services_sdp(
             mac, timeout=timeout, connectionless=connectionless,
+            adapter=adapter_name,   # M-1b
         )
         if records and use_db:
             try:
@@ -209,11 +204,34 @@ def _perform_deep_reenumeration(mac: str, device_type: str, *,
             logger.debug("deep LE re-enum failed: %s", exc)
     if device_type in ("classic", "dual"):
         try:
-            sdp = _discover_sdp(mac, timeout=timeout, use_db=use_db)
+            sdp = _discover_sdp(mac, timeout=timeout, use_db=use_db, adapter_name=adapter_name)
             delta["sdp_delta"] = sdp
         except Exception as exc:
             logger.debug("deep SDP re-enum failed: %s", exc)
     return delta
+
+
+def _teardown_bond(mac: str, adapter_name: Optional[str]) -> bool:
+    """Remove the host-side bond a deep-mode pair probe created (opt-in ``--pair-teardown``).
+
+    Best-effort; never raises. Reuses :func:`bleep.pairing.remove_stale_bond` with
+    ``rediscover=False`` (which only reads ``adapter.adapter_path`` and issues ``RemoveDevice``),
+    so a multi-target deep run does not accumulate stale bonds. Returns True if a removal was
+    attempted. The peer-side key is unaffected — this clears only the host-side bond.
+    """
+    try:
+        from types import SimpleNamespace
+        from bleep.pairing import find_device_path, remove_stale_bond
+        path = find_device_path(mac, adapter_name)
+        if not path:
+            return False
+        adapter_shim = SimpleNamespace(adapter_path=f"/org/bluez/{adapter_name or 'hci0'}")
+        remove_stale_bond(mac, path, adapter_shim, rediscover=False)
+        print_and_log(f"    [pair-teardown] removed host-side bond for {mac}", LOG__GENERAL)
+        return True
+    except Exception as exc:  # noqa: BLE001 — teardown is best-effort; never break the scan
+        print_and_log(f"    [pair-teardown] could not remove bond for {mac}: {exc}", LOG__DEBUG)
+        return False
 
 
 # ---------------------------------------------------------------------------
@@ -263,7 +281,9 @@ def _scan_target(mac: str, analyzer: AOIAnalyser, *,
                  deep: bool = False, timeout: int = 30,
                  use_db: bool = True, connectionless: bool = False,
                  seeded_type: Optional[str] = None,
-                 adapter_name: Optional[str] = None) -> None:
+                 adapter_name: Optional[str] = None,
+                 hfp_enum: str = "off", hfp_authorized: bool = False,
+                 pair_teardown: bool = False) -> None:
     """Full AoI scan pipeline for a single target MAC.
 
     *seeded_type* is an optional survey/DB-supplied transport hint. When live
@@ -275,6 +295,13 @@ def _scan_target(mac: str, analyzer: AOIAnalyser, *,
     normalized = _validate_mac(mac)
     if not normalized:
         print_and_log(f"[-] Invalid MAC, skipping: {mac}", LOG__GENERAL)
+        return
+
+    # F7: defence-in-depth — never connect/enumerate an ignored MAC even if the
+    # scan loop's source filter was bypassed (a direct caller, or a stale/foreign
+    # AoI file produced before the ignore decision). See core/filters.py.
+    if _filters.is_ignored(normalized):
+        print_and_log(f"[*] AoI target ignored (filter): {normalized}", LOG__GENERAL)
         return
 
     print_and_log(f"[*] AoI target: {normalized}", LOG__GENERAL)
@@ -352,11 +379,28 @@ def _scan_target(mac: str, analyzer: AOIAnalyser, *,
     if device_type in ("classic", "dual", "unknown"):
         sdp_records = _discover_sdp(
             normalized, connectionless=connectionless,
-            timeout=timeout, use_db=use_db,
+            timeout=timeout, use_db=use_db, adapter_name=adapter_name,
         )
         if sdp_records:
             device_data["sdp_summary"] = sdp_records
             print_and_log(f"    SDP: {len(sdp_records)} record(s)", LOG__GENERAL)
+
+    # 3b. HFP/HSP AT enumeration (ranked passive→brute; off by default). Runs when the
+    #     target advertises an Audio Gateway SDP record. Reuses the same variant ladder as
+    #     `scan`/`classic-hfp probe`; brute requires ROE (--authorized). See docs/at_enumeration.md.
+    if hfp_enum and hfp_enum != "off" and device_type in ("classic", "dual", "unknown"):
+        _has_ag = any(any(t in str(r.get("uuid", "")).upper() for t in ("111F", "1112"))
+                      for r in sdp_records)
+        if _has_ag or hfp_enum == "passive":
+            try:
+                from bleep.ble_ops.classic.hfp_client import probe_ag
+                hfp_report = probe_ag(normalized, variant=hfp_enum,
+                                      authorized=bool(hfp_authorized), adapter=adapter_name)
+                device_data["hfp_at"] = hfp_report.as_dict()
+                print_and_log(f"    HFP-AT ({hfp_enum}): "
+                              f"{len(hfp_report.findings)} finding(s)", LOG__GENERAL)
+            except Exception as exc:  # noqa: BLE001 — enrichment must never break the scan
+                print_and_log(f"    HFP-AT enumeration error: {exc}", LOG__DEBUG)
 
     # 4. Pairing probe — only in deep mode. Pairing performs a real bond and
     #    mutates adapter/device bonding state, so it must never be triggered by
@@ -377,6 +421,12 @@ def _scan_target(mac: str, analyzer: AOIAnalyser, *,
         )
         device_data["post_pair_delta"] = delta
         print_and_log("    Post-pair re-enum done", LOG__GENERAL)
+
+    # 5b. Opt-in bond teardown: the deep pair probe created a real host-side bond; with
+    #     --pair-teardown, remove it now that the post-pair delta is captured so a multi-target
+    #     deep run does not accumulate stale bonds (default off → bond left in place).
+    if deep and pair_teardown and pairing_profile.get("paired"):
+        device_data["pairing_profile"]["torn_down"] = _teardown_bond(normalized, adapter_name)
 
     # 6. Persist
     analyzer.save_device_data(normalized, device_data)
@@ -414,10 +464,10 @@ def run(args: argparse.Namespace, output: "OutputContext | None" = None) -> int:
 
     set_output_mode(output.mode)
 
-    return _run_impl(args)
+    return _run_impl(args, output)
 
 
-def _run_impl(args: argparse.Namespace) -> int:
+def _run_impl(args: argparse.Namespace, output=None) -> int:
     """Core AoI implementation shared by run() and main()."""
 
     # Determine database usage
@@ -430,6 +480,12 @@ def _run_impl(args: argparse.Namespace) -> int:
     analyzer = AOIAnalyser(use_db=use_db, db_only=db_only)
 
     command = getattr(args, "command", None)
+
+    # M-11b: emit one structured result per subcommand in --json/--quiet; terminal
+    # output (all via print_and_log) is unchanged and routed to stderr in json.
+    def _emit(**fields):
+        if output is not None and not output.is_terminal:
+            output.emit_result(_prepare_for_json({"event": "aoi", "command": command, **fields}))
 
     # ---------------------------------------------------------------
     # SCAN
@@ -466,6 +522,7 @@ def _run_impl(args: argparse.Namespace) -> int:
             except Exception as exc:
                 print_and_log(f"[-] Refresh scan failed (continuing): {exc}", LOG__GENERAL)
 
+        _scanned: list = []
         for file_path in args.files:
             path = Path(file_path).expanduser()
             if not path.exists():
@@ -481,6 +538,14 @@ def _run_impl(args: argparse.Namespace) -> int:
             for entry in _iter_macs(data):
                 mac = entry["mac"]
                 if filter_addr and mac.upper() != filter_addr.upper():
+                    continue
+                # F7: honour the active ignore filter at the source — an ignored
+                # MAC is never seeded to the DB, connected, or enumerated here
+                # (scan/survey/track activate the same filter via dispatch). This
+                # skip precedes the DB seed below so an ignored MAC leaves no row,
+                # matching the "never persisted" ignore tier. See core/filters.py.
+                if _filters.is_ignored(mac):
+                    print_and_log(f"[*] Skipping ignored MAC (filter): {mac}", LOG__GENERAL)
                     continue
                 if use_db and (entry.get("name") or entry.get("device_type")):
                     try:
@@ -499,7 +564,11 @@ def _run_impl(args: argparse.Namespace) -> int:
                     use_db=use_db, connectionless=connectionless,
                     seeded_type=entry.get("device_type"),
                     adapter_name=adapter_name,
+                    hfp_enum=getattr(args, "hfp_enum", "off") or "off",
+                    hfp_authorized=bool(getattr(args, "authorized", False)),
+                    pair_teardown=bool(getattr(args, "pair_teardown", False)),
                 )
+                _scanned.append(mac)
                 # SR-G2: optional inline analysis so a single `aoi scan
                 # --analyze` produces reports without a separate analyze pass.
                 # Analyses whatever was persisted (incl. Classic SDP/pairing),
@@ -513,6 +582,8 @@ def _run_impl(args: argparse.Namespace) -> int:
                 time.sleep(args.delay)
 
         print_and_log("[+] AoI scan complete", LOG__GENERAL)
+        _emit(scanned=_scanned, count=len(_scanned), deep=deep,
+              analyzed_inline=analyze_inline)
 
     # ---------------------------------------------------------------
     # ANALYZE
@@ -559,6 +630,7 @@ def _run_impl(args: argparse.Namespace) -> int:
         storage = "database and file storage" if analyzer.use_db else "file storage only"
         print_and_log(f"[+] Analysis saved to {storage}", LOG__GENERAL)
         print_and_log("[*] Use 'bleep aoi report --address <mac>' to generate a detailed report", LOG__GENERAL)
+        _emit(mac=args.address, analysis=analysis)
 
     # ---------------------------------------------------------------
     # LIST
@@ -568,9 +640,11 @@ def _run_impl(args: argparse.Namespace) -> int:
             include_synthetic=getattr(args, "include_synthetic", False))
         if not devices:
             print_and_log("[*] No AoI devices found", LOG__GENERAL)
+            _emit(devices=[], count=0)
             return 0
 
         print_and_log(f"[*] Found {len(devices)} AoI devices:", LOG__GENERAL)
+        _list_out = []
         for i, address in enumerate(devices, 1):
             device_data = analyzer.load_device_data(address)
             # DB-hydrated records nest the name under ``device.name``; file
@@ -580,6 +654,9 @@ def _run_impl(args: argparse.Namespace) -> int:
                     or "Unknown")
             status = "Analyzed" if "analysis" in device_data else "Not analyzed"
             print_and_log(f"{i}. {address} - {name} ({status})", LOG__GENERAL)
+            _list_out.append({"address": address, "name": name,
+                              "status": status.lower().replace(" ", "_")})
+        _emit(devices=_list_out, count=len(_list_out))
 
     # ---------------------------------------------------------------
     # REPORT
@@ -619,6 +696,7 @@ def _run_impl(args: argparse.Namespace) -> int:
                 if args.output:
                     analyzer.save_report(report, filename=args.output)
                     print_and_log(f"[+] Aggregate report saved to {args.output}", LOG__GENERAL)
+                    _rpath = args.output
                 else:
                     report_path = analyzer.save_report(
                         report,
@@ -626,6 +704,9 @@ def _run_impl(args: argparse.Namespace) -> int:
                         f".{'json' if args.format == 'json' else 'md' if args.format == 'markdown' else 'txt'}",
                     )
                     print_and_log(f"[+] Aggregate report saved to {report_path}", LOG__GENERAL)
+                    _rpath = report_path
+                _emit(scope="all", count=len(all_addrs), format=args.format,
+                      path=str(_rpath), report=report)
             except Exception as e:
                 print_and_log(f"[-] Error generating aggregate report: {e}", LOG__GENERAL)
                 return 1
@@ -646,9 +727,13 @@ def _run_impl(args: argparse.Namespace) -> int:
                 if args.output:
                     analyzer.save_report(report, filename=args.output, device_address=args.address)
                     print_and_log(f"[+] Report saved to {args.output}", LOG__GENERAL)
+                    _rpath = args.output
                 else:
-                    report_path = analyzer.save_report(report, device_address=args.address)
+                    report_path = analyzer.save_report(report, device_address=args.address,
+                                                       fmt=args.format)
                     print_and_log(f"[+] Report saved to {report_path}", LOG__GENERAL)
+                    _rpath = report_path
+                _emit(mac=args.address, format=args.format, path=str(_rpath), report=report)
 
             except Exception as e:
                 print_and_log(f"[-] Error generating report: {e}", LOG__GENERAL)
@@ -677,6 +762,10 @@ def _run_impl(args: argparse.Namespace) -> int:
             with open(output_file, "w") as f:
                 json.dump(serializable, f, indent=2, cls=BytesEncoder)
             print_and_log(f"[+] Device data exported to {output_file}", LOG__GENERAL)
+            _ex = {"scope": "device", "mac": args.address, "path": output_file, "count": 1}
+            if getattr(args, "include_raw", False):
+                _ex["data"] = serializable
+            _emit(**_ex)
         else:
             print_and_log("[*] Exporting data for all devices", LOG__GENERAL)
             devices = analyzer.list_devices()
@@ -695,6 +784,10 @@ def _run_impl(args: argparse.Namespace) -> int:
             with open(output_file, "w") as f:
                 json.dump(serializable, f, indent=2, cls=BytesEncoder)
             print_and_log(f"[+] All device data exported to {output_file}", LOG__GENERAL)
+            _ex = {"scope": "all", "path": output_file, "count": len(export_data)}
+            if getattr(args, "include_raw", False):
+                _ex["data"] = serializable
+            _emit(**_ex)
 
     # ---------------------------------------------------------------
     # DB
@@ -714,10 +807,14 @@ def _run_impl(args: argparse.Namespace) -> int:
             db_devices = observations.get_aoi_analyzed_devices()
             if not db_devices:
                 print_and_log("[*] No AoI devices in database", LOG__GENERAL)
+                _emit(action="list", devices=[], count=0)
                 return 0
             print_and_log(f"[*] {len(db_devices)} AoI device(s) in database:", LOG__GENERAL)
             for i, d in enumerate(db_devices, 1):
                 print_and_log(f"{i}. {d['mac']} – {d.get('name', 'Unknown')}", LOG__GENERAL)
+            _emit(action="list",
+                  devices=[{"mac": d["mac"], "name": d.get("name")} for d in db_devices],
+                  count=len(db_devices))
             return 0
 
         if args.action == "import":

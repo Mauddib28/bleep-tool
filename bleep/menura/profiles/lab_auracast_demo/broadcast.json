@@ -1,0 +1,13 @@
+{
+  "name": "lab_auracast_demo",
+  "source": "synthetic (ROGUE_AURACAST_HONEYPOT_PLAN.md R0)",
+  "synthetic": true,
+  "captured": false,
+  "broadcast_name": "BLEEP-AURACAST",
+  "broadcast_id": "0xB1EE95",
+  "sid": 0,
+  "interval_ms": 100,
+  "base": "default",
+  "appearance": null,
+  "notes": "Synthetic lab Auracast broadcast-source honeypot persona. NOT a real broadcast. Lab / authorized-engagement use only; --authorized-gated when emitted. Do not rename to impersonate a real venue/product/person."
+}

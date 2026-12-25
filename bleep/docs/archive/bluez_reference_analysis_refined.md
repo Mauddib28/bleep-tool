@@ -22,7 +22,7 @@ After examining the official BlueZ reference scripts and documentation, I've ide
 
 ### 1. Working BlueZ Scripts Pattern
 
-**simple-agent** (`workDir/BlueZScripts/simple-agent`):
+**simple-agent** (`BlueZScripts/simple-agent`):
 ```python
 # Line 134: Set mainloop FIRST
 dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
@@ -47,7 +47,7 @@ manager.RequestDefaultAgent(path)
 mainloop.run()
 ```
 
-**test-profile** (`workDir/BlueZScripts/test-profile`):
+**test-profile** (`BlueZScripts/test-profile`):
 ```python
 # Line 53: Set mainloop FIRST
 dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
@@ -69,7 +69,7 @@ manager.RegisterProfile(options.path, options.uuid, opts)
 mainloop.run()
 ```
 
-**simple-obex-agent** (`workDir/BlueZScripts/simple-obex-agent`):
+**simple-obex-agent** (`BlueZScripts/simple-obex-agent`):
 ```python
 # Line 60: Set mainloop FIRST
 dbus.mainloop.glib.DBusGMainLoop(set_as_default=True)
@@ -338,13 +338,13 @@ The root cause is **mainloop object timing**: the mainloop object must exist **b
 ## References
 
 1. **BlueZ Reference Scripts**:
-   - `workDir/BlueZScripts/simple-agent` - Working agent implementation
-   - `workDir/BlueZScripts/test-profile` - Working profile implementation
-   - `workDir/BlueZScripts/simple-obex-agent` - Working OBEX agent
+   - `BlueZScripts/simple-agent` - Working agent implementation
+   - `BlueZScripts/test-profile` - Working profile implementation
+   - `BlueZScripts/simple-obex-agent` - Working OBEX agent
 
 2. **BlueZ Documentation**:
-   - `workDir/BlueZDocs/org.bluez.Agent.5` - Agent interface specification
-   - `workDir/BlueZDocs/org.bluez.AgentManager.5` - AgentManager interface specification
+   - `BlueZDocs/org.bluez.Agent.5` - Agent interface specification
+   - `BlueZDocs/org.bluez.AgentManager.5` - AgentManager interface specification
 
 3. **BLEEP Implementation**:
    - `bleep/dbuslayer/agent.py` - Agent implementation

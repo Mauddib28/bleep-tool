@@ -355,7 +355,9 @@ def _stage4_record(
         tr.recon = recon
 
         for rec_entry in recon.get("recordings", []):
-            path = rec_entry.get("path", "")
+            # run_audio_recon emits the file under "output_path"; tolerate "path"
+            # for any older/alternate producers.
+            path = rec_entry.get("output_path") or rec_entry.get("path", "")
             if path:
                 tr.recordings.append(RecordingResult(
                     path=path,

@@ -10,7 +10,7 @@ from __future__ import annotations
 import argparse
 from typing import Dict, List, Optional
 
-from bleep.core.log import print_and_log, LOG__GENERAL, LOG__DEBUG
+from bleep.core.log import print_and_log, LOG__GENERAL, LOG__DEBUG, logging__enumeration_timeline
 from bleep.core.errors import BLEEPError
 from bleep.bt_ref.uuid_translator import get_uuid_name
 
@@ -33,16 +33,14 @@ __all__ = [
 
 
 def _ch(entry) -> Optional[int]:
-    """Extract RFCOMM channel from a Classic mapping entry.
+    """Extract the RFCOMM channel from a Classic mapping entry (enriched ``dict`` or
+    legacy ``int``).
 
-    Handles both the enriched ``dict`` format (v2.7.15+) and the legacy
-    ``int`` format for graceful transition.
+    Delegates to the canonical extractor ``channel_resolve._entry_channel`` (T3) so the
+    int-vs-``build_svc_map``-dict handling lives in exactly ONE place in the tree.
     """
-    if isinstance(entry, int):
-        return entry
-    if isinstance(entry, dict):
-        return entry.get("channel")
-    return None
+    from bleep.ble_ops.classic.channel_resolve import _entry_channel
+    return _entry_channel(entry)
 
 
 def cmd_cscan(args: List[str], state: DebugState) -> None:
@@ -338,7 +336,7 @@ def cmd_csdp(args: List[str], state: DebugState) -> None:
             print(f"[-] No SDP records found for {mac}")
             return
 
-        print_and_log(f"[+] Found {len(records)} SDP record(s)", LOG__GENERAL)
+        logging__enumeration_timeline(f"[+] Found {len(records)} SDP record(s)")
 
         print("\nSDP Records:")
         print("=" * 80)

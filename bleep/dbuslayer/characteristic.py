@@ -235,6 +235,81 @@ class Characteristic:  # noqa: N801 – keep legacy-friendly name
                 print_and_log(f"[DEBUG] Notification callback error on write: {_e}", LOG__DEBUG)
 
     # ------------------------------------------------------------------
+    # Long write (GATT Write Long) — payloads larger than one ATT MTU
+    # ------------------------------------------------------------------
+    def max_write_len(self) -> int:
+        """Maximum single-ATT-write payload = negotiated MTU − 3 (ATT opcode+handle).
+
+        Falls back to the ATT default (23 − 3 = 20) when the MTU property is not
+        exposed (e.g. before the connection negotiates a larger MTU).
+        """
+        mtu = self.mtu or 23
+        return max(mtu - 3, 20)
+
+    def write_long_value(
+        self, value: bytes | bytearray | list[int], *, without_response: bool = False
+    ) -> int:
+        """Write *value* of **any length**, splitting into ATT-MTU-sized chunks when
+        it exceeds :meth:`max_write_len` (GATT *Write Long*). Returns bytes written.
+
+        A payload that fits in one write is sent via :meth:`write_value` unchanged.
+        For a larger payload:
+
+        * **with response** — each chunk is written with an increasing ``offset``
+          option, i.e. BlueZ prepared-write (*Write Long Characteristic Value*)
+          semantics, so a device that gates on a complete multi-chunk block (e.g. a
+          256-byte RSA/commissioning block) receives it contiguously and in order.
+        * **without response** — streamed over the ``AcquireWrite`` fd in MTU-sized
+          chunks; if the characteristic does not support ``AcquireWrite``, falls back
+          to repeated command writes (best-effort — WNR has no true long-write).
+        """
+        data = bytes(value)
+        limit = self.max_write_len()
+        if len(data) <= limit:
+            self.write_value(data, without_response=without_response)
+            return len(data)
+
+        if without_response:
+            return self._write_long_without_response(data, limit)
+
+        # With response: offset-based chunks → BlueZ prepare/execute (Write Long).
+        for off in range(0, len(data), limit):
+            chunk = data[off:off + limit]
+            self._char_iface.WriteValue(
+                dbus.ByteArray(chunk), {"offset": dbus.UInt16(off)}
+            )
+        print_and_log(
+            f"[DEBUG] Long-wrote {len(data)} bytes in "
+            f"{(len(data) + limit - 1) // limit} chunk(s) to {self.uuid}",
+            LOG__DEBUG,
+        )
+        return len(data)
+
+    def _write_long_without_response(self, data: bytes, limit: int) -> int:
+        """WNR long write: stream over the AcquireWrite fd; fall back to repeated
+        command writes if the fd is unavailable."""
+        try:
+            fd, acq_mtu = self.acquire_write()
+            step = min(limit, acq_mtu) if acq_mtu else limit
+            written = 0
+            for off in range(0, len(data), step):
+                written += os.write(fd, data[off:off + step])
+            print_and_log(
+                f"[DEBUG] Long-wrote (WNR/fd) {written} bytes to {self.uuid}",
+                LOG__DEBUG,
+            )
+            return written
+        except dbus.exceptions.DBusException as exc:
+            print_and_log(
+                f"[DEBUG] AcquireWrite unavailable for long WNR ({exc.get_dbus_name()}); "
+                f"falling back to chunked command writes on {self.uuid}",
+                LOG__DEBUG,
+            )
+            for off in range(0, len(data), limit):
+                self.write_value(data[off:off + limit], without_response=True)
+            return len(data)
+
+    # ------------------------------------------------------------------
     # fd-based Acquire (BZ-1)
     # ------------------------------------------------------------------
     def acquire_write(self, **options) -> Tuple[int, int]:
@@ -269,7 +344,7 @@ class Characteristic:  # noqa: N801 – keep legacy-friendly name
         )
         return raw_fd, mtu_int
 
-    def acquire_notify(self, **options) -> Tuple[int, int]:
+    def acquire_notify(self, *, call_timeout: Optional[float] = None, **options) -> Tuple[int, int]:
         """Acquire an fd for streaming notification reception.
 
         Returns ``(fd, mtu)`` where *fd* is a Unix file descriptor readable via
@@ -278,6 +353,15 @@ class Characteristic:  # noqa: N801 – keep legacy-friendly name
         Raises ``dbus.exceptions.DBusException`` if the characteristic does not
         support ``AcquireNotify``.  Callers should fall back to
         :meth:`start_notify` in that case.
+
+        *call_timeout* (seconds), when given, bounds the D-Bus **method reply**
+        wait: it is passed as dbus-python's proxy-call ``timeout=`` kwarg, NOT as
+        an entry in the ``AcquireNotify`` ``a{sv}`` options dict. This lets a
+        caller fast-fail on a non-conformant peer whose CCCD leaves ``AcquireNotify``
+        hanging until the ~25 s default D-Bus reply timeout (validated against a
+        BLE-CTF ESP32: the call then returns ``NoReply`` at exactly ``call_timeout``
+        instead of ~25 s — see docs/signal_capture.md "fd fast-fail"). ``None``
+        preserves the default reply timeout (unchanged behaviour).
         """
         if self._acquired_notify_fd is not None:
             return self._acquired_notify_fd, self._acquired_notify_mtu  # type: ignore[return-value]
@@ -286,7 +370,10 @@ class Characteristic:  # noqa: N801 – keep legacy-friendly name
         for k, v in options.items():
             dbus_opts[k] = v
 
-        fd, mtu = self._char_iface.AcquireNotify(dbus_opts)
+        if call_timeout is not None:
+            fd, mtu = self._char_iface.AcquireNotify(dbus_opts, timeout=float(call_timeout))
+        else:
+            fd, mtu = self._char_iface.AcquireNotify(dbus_opts)
         raw_fd = fd.take() if hasattr(fd, "take") else int(fd)
         mtu_int = int(mtu)
         self._acquired_notify_fd = raw_fd
@@ -407,7 +494,19 @@ class Characteristic:  # noqa: N801 – keep legacy-friendly name
         self._notify_signal = self._props_iface.connect_to_signal(
             "PropertiesChanged", _prop_changed
         )
-        self._char_iface.StartNotify()
+        try:
+            self._char_iface.StartNotify()
+        except Exception:
+            # M-3: StartNotify failed (char doesn't support notify, device dropped
+            # mid-subscribe, …). Remove the just-registered match and clear the state
+            # so it isn't leaked and a later retry doesn't early-return believing it
+            # is subscribed while BlueZ never enabled notifications.
+            try:
+                self._notify_signal.remove()
+            except Exception:  # pragma: no cover - best-effort teardown
+                pass
+            self._notify_signal = None
+            raise
         print_and_log(
             f"[DEBUG] Notifications enabled for characteristic {self.uuid}", LOG__DEBUG
         )
@@ -426,6 +525,13 @@ class Characteristic:  # noqa: N801 – keep legacy-friendly name
             except Exception:  # pragma: no cover - best-effort teardown
                 pass
             self._notify_signal = None
+        # M-2: close any AcquireWrite/AcquireNotify Unix fds — release() dropped the
+        # proxies but never closed these, leaking a raw fd per acquired char until
+        # fd exhaustion (EMFILE) over a long session. Idempotent / best-effort.
+        try:
+            self.release_acquired()
+        except Exception:  # pragma: no cover - best-effort teardown
+            pass
         for desc in self.descriptors:
             try:
                 desc.release()

@@ -216,6 +216,15 @@ def run(args: argparse.Namespace, output: "OutputContext | None" = None) -> int:
         output = OutputContext()
     set_output_mode(output.mode)
 
+    # When a controller is explicitly pinned, validate it up-front (one clear message)
+    # instead of emitting a per-round error every scan round. Default (None) is left to
+    # BlueZ as before — no new gating on the no-adapter path.
+    _adapter = getattr(args, "adapter", None)
+    if _adapter:
+        from bleep.core.preflight import require_adapter
+        if not require_adapter(_adapter):
+            return 1
+
     global _stop
     import bleep.modes.survey as _survey
 
@@ -252,7 +261,9 @@ def run(args: argparse.Namespace, output: "OutputContext | None" = None) -> int:
             remaining = duration - elapsed
             rt = min(round_time, max(1, int(remaining)))
             try:
-                census.merge_le_results(_run_le_round(rt, quiet=True), round_num=round_num)
+                census.merge_le_results(
+                    _run_le_round(rt, quiet=True, adapter_name=getattr(args, "adapter", None)),
+                    round_num=round_num)
             except BLEEPError as exc:
                 output.emit_progress(f"[beacon-identification] round {round_num} error: {exc}")
             elapsed = time.monotonic() - t_start

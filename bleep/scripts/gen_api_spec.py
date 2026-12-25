@@ -209,7 +209,7 @@ def main() -> int:
     ap.add_argument(
         "--write",
         action="store_true",
-        help="Rewrite the AUTOGEN blocks in docs/api_specification.md in place.",
+        help="Rewrite the AUTOGEN blocks in docs/api_specification.md in place",
     )
     args = ap.parse_args()
 

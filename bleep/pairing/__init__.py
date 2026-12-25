@@ -64,8 +64,9 @@ def find_device_path(mac: str, adapter: Optional[str] = None) -> Optional[str]:
             dev = ifaces.get(DEVICE_INTERFACE)
             if dev and str(dev.get("Address", "")).upper() == mac:
                 return str(path)
-    except dbus.exceptions.DBusException:
-        pass
+    except dbus.exceptions.DBusException as exc:
+        # T-DBUS-1: a bus-query failure is not "device absent" — log the cause.
+        print_and_log(f"[pairing] find_device_path({mac}): object scan failed ({exc})", LOG__DEBUG)
     return None
 
 
@@ -149,6 +150,39 @@ def report_pair_status(mac: str, status: dict) -> None:
 # Stale-bond removal
 # ---------------------------------------------------------------------
 
+def _confirm_bond_removed(
+    bus, device_path: str, *, timeout: float = 5.0, poll: float = 0.1
+) -> bool:
+    """Poll until *device_path* is gone or reports ``Paired=False``.
+
+    BlueZ may defer a ``RemoveDevice`` while the device is still connected, so a
+    fixed sleep can return before the bond is actually torn down — the next
+    ``Pair()`` then fails ``AlreadyExists``. This waits (bounded by *timeout*)
+    for the removal to take effect, returning as soon as it is confirmed.
+
+    Returns
+    -------
+    bool
+        True once the bond is confirmed gone; False if it is still present after
+        *timeout* seconds.
+    """
+    deadline = time.monotonic() + timeout
+    while True:
+        try:
+            props = dbus.Interface(
+                bus.get_object(BLUEZ_SERVICE_NAME, device_path),
+                DBUS_PROPERTIES,
+            )
+            if not bool(props.Get(DEVICE_INTERFACE, "Paired")):
+                return True
+        except dbus.exceptions.DBusException:
+            # Object no longer exported / unknown → the bond is gone.
+            return True
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(poll)
+
+
 def remove_stale_bond(
     mac: str,
     device_path: str,
@@ -205,8 +239,35 @@ def remove_stale_bond(
             bus.get_object(BLUEZ_SERVICE_NAME, adapter_path),
             "org.bluez.Adapter1",
         )
-        adapter_obj.RemoveDevice(device_path)
-        time.sleep(0.5)
+        try:
+            adapter_obj.RemoveDevice(device_path)
+        except dbus.exceptions.DBusException as exc:
+            # ``DoesNotExist`` means the bond is already gone — that is the goal,
+            # not a failure. Any other fault is a real removal problem the
+            # operator must see (transparency), not a silent DEBUG note.
+            if "doesnotexist" in (exc.get_dbus_name() or "").lower():
+                print_and_log(
+                    f"[*] Bond for {mac} already absent (nothing to remove)",
+                    LOG__DEBUG,
+                )
+            else:
+                print_and_log(
+                    f"[-] RemoveDevice for {mac} failed: "
+                    f"{exc.get_dbus_name()}: {exc.get_dbus_message() or ''}",
+                    LOG__GENERAL,
+                )
+
+        # Confirm the bond actually dropped before any re-pair. BlueZ can defer
+        # removal while the device is still connected, so poll the Paired state
+        # (bounded) instead of a fixed sleep that may return before teardown
+        # completes — the race that otherwise surfaces as ``AlreadyExists``.
+        if not _confirm_bond_removed(bus, device_path):
+            print_and_log(
+                f"[-] Bond for {mac} still present after removal attempt — a "
+                f"subsequent pair may report AlreadyExists (handled as "
+                f"already-bonded).",
+                LOG__GENERAL,
+            )
 
         if not rediscover:
             return None
@@ -220,7 +281,10 @@ def remove_stale_bond(
         return find_device_path(mac)
 
     except dbus.exceptions.DBusException as exc:
-        print_and_log(f"[*] Bond removal note: {exc}", LOG__DEBUG)
+        # Best-effort re-discovery/probe steps (Paired read, scan, resolve) — a
+        # failure here degrades to returning the original path; the bond-removal
+        # operation itself is reported above at GENERAL.
+        print_and_log(f"[*] remove_stale_bond probe note: {exc}", LOG__DEBUG)
     return device_path
 
 
@@ -313,7 +377,10 @@ def _activate_bluez_profiles(device, mac: str) -> bool:
     remains authoritative.
     """
     try:
-        if device.connect():
+        # WI-3: honour the operator's --connection-mode/--connect-retries on the actual
+        # classic-connect path (default 3). profile_fallback resolves from the same options.
+        from bleep.core import pairing_opts as _pairing_opts
+        if device.connect(retry=_pairing_opts.connect_retries(3)):
             print_and_log(
                 f"[+] Activated BlueZ profile handlers for {mac}",
                 LOG__GENERAL,
@@ -394,14 +461,15 @@ def classic_connect_sdp_rfcomm(
         system_dbus__bluez_device__classic as _ClassicDevice,
     )
     from bleep.ble_ops.classic.sdp import discover_services_sdp, build_svc_map
-    from bleep.ble_ops.classic.connect import classic_rfccomm_open
+    from bleep.ble_ops.classic.connect import classic_rfccomm_open, resolve_adapter_address
+    _src = resolve_adapter_address(adapter_name) if adapter_name else None  # M-1b: RFCOMM src-bind
 
     mac = mac.strip().upper()
     device = _ClassicDevice(mac, adapter_name=adapter_name) if adapter_name else _ClassicDevice(mac)
 
     svc_map: dict = {}
     try:
-        records = discover_services_sdp(mac)
+        records = discover_services_sdp(mac, adapter=adapter_name)  # M-1b
         svc_map = build_svc_map(records)
         rfcomm_count = sum(1 for v in svc_map.values() if v.get("channel") is not None)
         if svc_map:
@@ -428,7 +496,7 @@ def classic_connect_sdp_rfcomm(
         last_err: Optional[Exception] = None
         for ch in candidates:
             try:
-                sock = classic_rfccomm_open(mac, ch, timeout=keepalive_timeout)
+                sock = classic_rfccomm_open(mac, ch, timeout=keepalive_timeout, src=_src)
                 used_channel = ch
                 print_and_log(
                     f"[+] Keep-alive socket opened on RFCOMM channel {ch}",

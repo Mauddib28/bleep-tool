@@ -1,9 +1,9 @@
 # BLEEP v3.1 — API Specification
 
-**Version**: 0.1.2 (Phase 7 — API Surface Definition; 2026-09-13 v3.1.0 bump)
-**Date**: 2026-09-13
-**BLEEP Version**: 3.1.0
-**Schema Version**: 20
+**Version**: 0.1.3 (Phase 7 — API Surface Definition; 2026-10-14 refresh)
+**Date**: 2026-10-14
+**BLEEP Version**: 3.2.1
+**Schema Version**: 30
 
 ---
 
@@ -50,7 +50,7 @@ Top-level packages (one line each):
 - `mesh/` — Bluetooth Mesh provisioning
 - `modes/` — CLI mode entry points (interactive, survey, debug, classic, media, …)
 - `pairing/` — Pairing helpers and agent management
-- `protocols/` — Design-only package for raw L2CAP/OBEX (documentation only; no runtime code yet)
+- `protocols/` — Raw-protocol runtime package: SCO/(e)SCO (`sco.py`, `sco_mon.py`), L2CAP (`l2cap.py`), OBEX (`obex.py`), ASCS — Audio Stream Control (`ascs.py`), BNEP — network encapsulation (`bnep.py`), ISO data path (`iso.py`), periodic-advertising emit/sync (`periodic_emit.py`, `periodic_sync.py`), LE adv-report parsing (`le_adv_report.py`), PCAP + HCI monitor (`pcap.py`, `hci_monitor.py`)
 - `signals/` — Signal capture, routing, integration
 
 The authoritative package tree below (with per-package module-file counts) is
@@ -60,26 +60,37 @@ The authoritative package tree below (with per-package module-file counts) is
 ```
 bleep/
 ├── (3 top-level module files, incl. __init__.py, __main__.py)
-├── analysis/  (6 module files)
+├── analysis/  (11 module files)
 ├── ble_ops/  (2 module files)
-    ├── audio/  (10 module files)
-    ├── classic/  (14 module files)
+    ├── audio/  (12 module files)
+    ├── classic/  (28 module files)
     ├── common/  (6 module files)
-    └── le/  (11 module files)
-├── bt_ref/  (23 module files)
+    ├── le/  (18 module files)
+    └── le_audio/  (6 module files)
+├── bt_ref/  (26 module files)
 ├── callbacks/  (2 module files)
     └── examples/  (3 module files)
 ├── cli/  (5 module files)
-    └── parsers/  (16 module files)
-├── core/  (13 module files)
-    └── observations/  (12 module files)
+    └── parsers/  (23 module files)
+├── core/  (24 module files)
+    └── observations/  (15 module files)
 ├── dbus/  (3 module files)
-├── dbuslayer/  (46 module files)
+├── dbuslayer/  (51 module files)
 ├── gatt/  (1 module file)
+├── hardware/  (4 module files)
+├── menagerie/  (3 module files)
+    ├── fauna/  (2 module files)
+    ├── govee/  (3 module files)
+    ├── pixie_light/  (3 module files)
+    └── symphony_light/  (3 module files)
+├── menura/  (2 module files)
 ├── mesh/  (12 module files)
-├── modes/  (63 module files)
+├── modes/  (84 module files)
+├── myrmecocystus/  (3 module files)
+    └── surfaces/  (6 module files)
 ├── pairing/  (1 module file)
-├── protocols/  (1 module file)
+├── protocols/  (13 module files)
+├── service/  (2 module files)
 └── signals/  (5 module files)
 ```
 <!-- AUTOGEN:hierarchy END -->
@@ -92,7 +103,7 @@ bleep/
 
 | Symbol | Type | Description |
 |--------|------|-------------|
-| `__version__` | `str` | Semantic version (e.g. `"3.1.0"`) |
+| `__version__` | `str` | Semantic version (e.g. `"3.2.1"`) |
 | `__author__` | `str` | Package author |
 
 Internal helper `_ensure_bluez_signals()` is available but not part of the
@@ -461,7 +472,7 @@ string identifiers rather than integer codes:
 
 ### 3.12  Observation Database — `bleep.core.observations`
 
-**43 symbols** (per `__all__`).
+**55 symbols** (per `__all__`).
 
 #### Write Operations
 
@@ -487,6 +498,8 @@ string identifiers rather than integer codes:
 | `store_pairing_event` | `(mac, event_data) → None` | Pairing event record |
 | `store_media_enumeration` | `(mac, enum_data) → None` | Media enumeration data |
 | `store_audio_recon` | `(mac, recon_data) → None` | Audio recon results |
+| `store_hfp_observation` | `(report, adapter=None) → None` | HFP-AG probe fingerprint (BRSF/CIND/CHLD/codecs/identity/findings/raw transcript) → `hfp_observations` (schema v21). Accepts an `HfpAgReport` or dict; best-effort. |
+| `store_audio_capture` | `(mac, path, quality, codec=None, adapter=None) → None` | Post-capture audio quality (codec/format/levels/verdict/issues) → `audio_captures` (schema v23). |
 
 #### Read Operations
 
@@ -509,6 +522,8 @@ string identifiers rather than integer codes:
 | `get_pairing_events` | `(mac) → list[dict]` | Retrieve pairing events |
 | `get_media_enumerations` | `(mac) → list[dict]` | Retrieve media enumerations |
 | `get_audio_recon` | `(mac) → list[dict]` | Retrieve audio recon data |
+| `get_hfp_observations` | `(mac, limit=20) → list[dict]` | HFP-AG AT-surface fingerprints, newest-first (schema v21) |
+| `get_audio_captures` | `(mac, limit=20) → list[dict]` | Audio-capture quality rows, newest-first (schema v23) |
 | `get_observed_uuid_catalogue` | `(limit=None, uuid=None, max_sample_macs=…, include_seed=False) → list[dict]` | Observed-UUID catalogue ("seen in the wild"): distinct UUIDs aggregated across services/characteristics/descriptors/classic_services/sdp_records with name, count, sources, first/last-seen, and sample MACs (UUIDs canonicalized to 128-bit for grouping). `include_seed=True` unions the curated non-SIG seed (`bt_ref/observed_seed.py`) as count-0 reference rows tagged `source="curated_seed"`. Backs `db uuids` / `db uuids --seed`. |
 | `get_observed_uuid_names` | `(uuid) → list[str]` | Names observed for a single UUID (any stored form); used by the classifier's default WEAK observed-catalogue feed. |
 | `get_observed_uuid_evidence` | `(uuid) → dict` | Source-aware measurement report for one UUID: `{le_measured, classic_measured, le_names, classic_names}` from the LE (services/characteristics/descriptors) vs Classic (classic_services/sdp_records) tables. Backs the classifier's **opt-in** STRONG promotion path. |
@@ -518,7 +533,33 @@ string identifiers rather than integer codes:
 | Function | Signature | Description |
 |----------|-----------|-------------|
 | `maintain_database` | `(vacuum=True, analyze=True) → dict` | Run VACUUM, integrity check, stats |
+| `prune_devices_older_than` | `(cutoff_iso) → dict` | Delete devices with `last_seen < cutoff` (child rows cascade); time-based aging (A-9) |
 | `explain_query` | `(sql: str) → str` | EXPLAIN QUERY PLAN output |
+| `rebuild_identities` | `() → dict` | Collapse RPA rotation into persisted identities (`devices.identity_key` + `identities` table); backfills `addr_subtype` (schema v24) |
+| `retention_plan` | `(policy=None, now_iso=None) → dict` | **Dry-run** address-type-aware retention planner — reports per-class keep/prune, deletes nothing (schema v24) |
+| `apply_retention` | `(policy=None, now_iso=None) → dict` | **Destructive** counterpart to `retention_plan` — deletes the flagged devices (cascade). Gated behind `db retention --apply --yes` (schema v24) |
+
+#### Honeypot capture (schema v28)
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `ingest_honeypot_events` | `(path=None) → int` | Fold the event-log JSONL into `honeypot_events`, **idempotent** by sha1 `event_hash`; returns the new-row count. Best-effort. |
+| `query_honeypot_events` | `(peer=None, since=None, limit=None) → list[dict]` | Captured events newest-first, optionally filtered by attacker peer MAC / ISO `since`; `detail` decoded from JSON |
+| `honeypot_attacker_rollup` | `(since=None) → list[dict]` | Per-attacker aggregate ranked by activity: event_count, first/last seen, distinct protocols + kinds |
+| `honeypot_summary` | `(since=None, top=10) → dict` | Cross-cutting summary: totals, span, per-protocol / per-kind breakdowns, top attackers, most-hit targets (char UUID / AT command via `json_extract`) |
+
+#### Device PIN/passkey storage (schema v29)
+
+| Function | Signature | Description |
+|----------|-----------|-------------|
+| `upsert_device_pin_code` | `(mac, pin_code, pin_type="legacy", source=None) → None` | Record a candidate PIN/passkey (idempotent on `(mac, pin_type, pin_code)`; keeps counters). Masked in logs; best-effort. |
+| `get_device_pin_code` | `(mac, pin_type="legacy") → str\|None` | The single **best** candidate (success desc, failure asc, recency) |
+| `get_device_pin_candidates` | `(mac, pin_type="legacy") → list[dict]` | All candidates in rank order (iterative/brute path) |
+| `get_device_pin_codes` | `(mac) → list[dict]` | Every stored candidate (all types) — for `db pin-codes` |
+| `increment_pin_success` / `increment_pin_failure` | `(mac, pin_code) → None` | Raise / lower a candidate's rank after a pairing result |
+| `remove_device_pin_code` | `(mac, pin_code=None, pin_type=None) → int` | Delete a specific PIN / all of a type / all for the device (operator-driven) |
+
+Consumed by `DatabaseIOHandler` (`dbuslayer.agent_io`) and `pair --use-database-pin`/`--store-pin`.
 
 ---
 
@@ -830,22 +871,27 @@ This block is **auto-generated** — regenerate with
 | Top-level package | Module files | Exported names (Σ `__all__`) |
 |-------------------|-------------:|-----------------------------:|
 | (root) | 3 | 2 |
-| `bleep.analysis` | 6 | 55 |
-| `bleep.ble_ops` | 43 | 122 |
-| `bleep.bt_ref` | 23 | 16 |
+| `bleep.analysis` | 11 | 77 |
+| `bleep.ble_ops` | 72 | 261 |
+| `bleep.bt_ref` | 26 | 26 |
 | `bleep.callbacks` | 5 | 8 |
-| `bleep.cli` | 21 | 4 |
-| `bleep.core` | 25 | 143 |
+| `bleep.cli` | 28 | 4 |
+| `bleep.core` | 39 | 209 |
 | `bleep.dbus` | 3 | 4 |
-| `bleep.dbuslayer` | 46 | 153 |
+| `bleep.dbuslayer` | 51 | 187 |
 | `bleep.gatt` | 1 | 0 |
+| `bleep.hardware` | 4 | 33 |
+| `bleep.menagerie` | 14 | 41 |
+| `bleep.menura` | 2 | 32 |
 | `bleep.mesh` | 12 | 22 |
-| `bleep.modes` | 63 | 98 |
+| `bleep.modes` | 84 | 103 |
+| `bleep.myrmecocystus` | 9 | 17 |
 | `bleep.pairing` | 1 | 14 |
-| `bleep.protocols` | 1 | 0 |
+| `bleep.protocols` | 13 | 226 |
+| `bleep.service` | 2 | 5 |
 | `bleep.signals` | 5 | 38 |
 
-**Totals:** 258 `.py` module files; **679** names exported via a literal `__all__`. (Modules that build exports dynamically or omit `__all__` contribute 0 to the count but are included in the module-file tally.)
+**Totals:** 385 `.py` module files; **1309** names exported via a literal `__all__`. (Modules that build exports dynamically or omit `__all__` contribute 0 to the count but are included in the module-file tally.)
 <!-- AUTOGEN:census END -->
 
 ---

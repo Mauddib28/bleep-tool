@@ -1,0 +1,25 @@
+{
+  "name": "plt-v8200",
+  "source": "live classic-enum --sdp-source all --analyze --version-info 2026-10-09 (Plantronics PLT V8200 Series, F4:B6:88:0B:90:22, modalias v0055p0151d0228); see bleep/docs/menura/profiles/plt_v8200.enumeration_2026-10-09.md",
+  "role": "hf_accessory",
+  "role_note": "Hands-Free unit (HF) + Headset (HS) + A2DP Sink + AVRCP target/controller + PBAP Client. This is the ACCESSORY/peripheral side (the mirror of a phone's HFP-AG / A2DP-source / PBAP-server) — i.e. the live target to validate BLEEP's HFP-AG honeypot against, and the device to present-as for a 'fake headset'.",
+  "summary": {
+    "sdp_records": 9,
+    "rfcomm_records": 4,
+    "rfcomm_channels": [10, 11, 14, 16]
+  },
+  "services": [
+    {"name": "Hands-Free unit (HFP HF)", "uuid16": "0x111E", "transport": "rfcomm", "rfcomm_channel": 10, "profile_version": "0x0107", "captured": true, "note": "a second HF record on ch 12 was seen in an earlier capture; AG side is the phone/honeypot counterpart"},
+    {"name": "Headset (HSP HS)", "uuid16": "0x1108", "transport": "rfcomm", "rfcomm_channel": 11, "profile_version": "0x0102", "captured": true},
+    {"name": "A2DP Sink", "uuid16": "0x110B", "transport": "l2cap", "rfcomm_channel": null, "profile_version": "0x0103", "captured": true},
+    {"name": "AVRCP (A/V Remote Control)", "uuid16": "0x110E", "transport": "l2cap", "rfcomm_channel": null, "profile_version": "0x0106", "captured": true},
+    {"name": "AVRCP Target", "uuid16": "0x110C", "transport": "l2cap", "rfcomm_channel": null, "captured": true},
+    {"name": "Phonebook Access Client (PBAP PCE)", "uuid16": "0x112E", "transport": "l2cap", "rfcomm_channel": null, "profile_version": "0x0101", "captured": true},
+    {"name": "PnP / Device Identification", "uuid16": "0x1200", "transport": "sdp", "rfcomm_channel": null, "captured": true}
+  ],
+  "vendor_services": [
+    {"name": "PltHeadsetDataService", "uuid": "82972387-294e-4d62-97b5-2668aa35f618", "transport": "rfcomm", "rfcomm_channel": 14, "captured": true, "note": "Plantronics/Poly vendor control/data channel"},
+    {"name": "Plantronics vendor service (all-zero/DECA-FADE)", "uuid": "00000000-deca-fade-deca-deafdecacaff", "transport": "rfcomm", "rfcomm_channel": 16, "captured": true, "note": "vendor UUID using the DECA-FADE-DECA-DEAFDECACAFF base (a Plantronics marker)"}
+  ],
+  "notes": "Capture-driven from the 2026-10-09 enumeration; all entries captured:true. A2DP/AVRCP are L2CAP (no RFCOMM channel). The register-time consumer (honeypot SDP presentation / present-as-headset) is future functional work; there is no HFP-HF emulation engine yet, so no hfp.json facet (that facet models the AG/phone side)."
+}

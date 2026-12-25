@@ -24,54 +24,362 @@ __all__ = [
 ]
 
 
-def check_audio_file_has_content(audio_file_path: str, sox_path: Optional[str] = None) -> bool:
+def analyze_audio_content(audio_file_path: str, sox_path: Optional[str] = None) -> Dict[str, Any]:
+    """Analyse a WAV/audio file with ``sox … -n stat`` and classify its content.
+
+    Single source of truth for sox amplitude analysis across the audio subsystem
+    (used by :func:`check_audio_file_has_content`, audio-recon, and the telephony
+    capture modes) so the sox invocation + parsing is not re-implemented per caller.
+
+    Returns a dict::
+
+        {"available": bool,        # sox present and file readable
+         "max_amplitude": float|None, "min_amplitude": float|None,
+         "rms_amplitude": float|None,
+         "has_content": bool,      # non-zero peak (not pure silence)
+         "verdict": str}           # human classification (empty/low/sound)
+
+    The verdict weighs both RMS and peak amplitude so a quiet-but-live capture
+    (low RMS, clear peaks — e.g. an open mic in a quiet room) is reported as audio
+    present rather than "empty".
     """
-    Use sox to determine if an audio file contains non-zero amplitude (has audio).
-
-    Runs: sox <file> -n stat 2>&1, parses Maximum and Minimum amplitude;
-    if both are 0.0 then the file is considered to have no audio content.
-
-    Parameters
-    ----------
-    audio_file_path : str
-        Path to the audio file (e.g. WAV).
-    sox_path : Optional[str]
-        Path to sox binary. If None, uses shutil.which("sox").
-
-    Returns
-    -------
-    bool
-        True if the file appears to contain audio (non-zero amplitude), False otherwise.
-    """
+    out_default = {"available": False, "max_amplitude": None, "min_amplitude": None,
+                   "rms_amplitude": None, "has_content": False,
+                   "verdict": "unknown (sox not installed or file missing)"}
     path = sox_path or shutil.which("sox")
     if not path or not os.path.isfile(audio_file_path):
-        return False
+        return out_default
     try:
         result = subprocess.run(
             [path, audio_file_path, "-n", "stat"],
-            capture_output=True,
-            text=True,
-            timeout=10,
+            capture_output=True, text=True, errors="replace", timeout=10,
         )
-        out = (result.stdout or "") + (result.stderr or "")
-        max_amp: Optional[float] = None
-        min_amp: Optional[float] = None
-        for line in out.splitlines():
-            if "Maximum amplitude" in line and ":" in line:
-                try:
-                    max_amp = float(line.split(":")[-1].strip())
-                except ValueError:
-                    pass
-            if "Minimum amplitude" in line and ":" in line:
-                try:
-                    min_amp = float(line.split(":")[-1].strip())
-                except ValueError:
-                    pass
-        if max_amp is not None and min_amp is not None:
-            return bool(max_amp != 0.0 or min_amp != 0.0)
-        return False
     except (subprocess.TimeoutExpired, subprocess.SubprocessError, FileNotFoundError):
+        return out_default
+
+    out = (result.stdout or "") + (result.stderr or "")
+    max_amp = min_amp = rms_amp = None
+    for line in out.splitlines():
+        if ":" not in line:
+            continue
+        val = line.split(":")[-1].strip()
+        try:
+            fval = float(val)
+        except ValueError:
+            continue
+        if "Maximum amplitude" in line:
+            max_amp = fval
+        elif "Minimum amplitude" in line:
+            min_amp = fval
+        elif "RMS" in line and "amplitude" in line:
+            rms_amp = fval
+
+    has_content = bool((max_amp not in (None, 0.0)) or (min_amp not in (None, 0.0)))
+    peak = max(abs(max_amp or 0.0), abs(min_amp or 0.0))
+    if not has_content:
+        verdict = "EMPTY / silence-floor (no real audio)"
+    elif (rms_amp or 0.0) >= 0.01:
+        verdict = "SOUND present (active audio)"
+    elif peak >= 0.02:
+        verdict = "LOW — quiet audio/background present (live mic)"
+    else:
+        verdict = "VERY LOW — likely comfort/room noise only"
+    return {"available": True, "max_amplitude": max_amp, "min_amplitude": min_amp,
+            "rms_amplitude": rms_amp, "has_content": has_content, "verdict": verdict}
+
+
+def check_audio_file_has_content(audio_file_path: str, sox_path: Optional[str] = None) -> bool:
+    """Return True if the file contains non-zero amplitude (has audio).
+
+    Thin wrapper over :func:`analyze_audio_content` (kept for backward compatibility
+    with existing callers in audio-recon / audio-intercept).
+    """
+    return analyze_audio_content(audio_file_path, sox_path).get("has_content", False)
+
+
+def summarize_capture_quality(
+    audio_file_path: str, sox_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Structured quality report for a captured WAV — the checks run by hand after
+    an A2DP capture, packaged for reuse.
+
+    Combines the WAV header (format/duration) with ``sox stats`` metrics and
+    derives a plain verdict plus a list of detected issues. Degrades gracefully
+    (``available=False``) when sox or the file is missing.
+
+    Returns a dict::
+
+        {"available", "format": {channels, sample_rate, sample_width_bits,
+         duration_s}, "peak_dbfs", "rms_dbfs", "dc_offset", "flat_factor",
+         "peak_count", "bit_depth", "crest_factor", "issues": [...], "verdict"}
+    """
+    out: Dict[str, Any] = {
+        "available": False, "format": {}, "issues": [],
+        "verdict": "unknown (sox not installed or file missing)",
+    }
+    # WAV header (independent of sox).
+    try:
+        import wave
+        with wave.open(audio_file_path, "rb") as w:
+            rate = w.getframerate()
+            out["format"] = {
+                "channels": w.getnchannels(),
+                "sample_rate": rate,
+                "sample_width_bits": w.getsampwidth() * 8,
+                "frames": w.getnframes(),
+                "duration_s": round(w.getnframes() / rate, 3) if rate else None,
+            }
+    except Exception:  # noqa: BLE001 - header read is best-effort
+        pass
+
+    path = sox_path or shutil.which("sox")
+    if not path or not os.path.isfile(audio_file_path):
+        return out
+    try:
+        result = subprocess.run(
+            [path, audio_file_path, "-n", "stats"],
+            capture_output=True, text=True, errors="replace", timeout=15,
+        )
+    except (subprocess.TimeoutExpired, subprocess.SubprocessError, FileNotFoundError):
+        return out
+
+    text = (result.stdout or "") + (result.stderr or "")
+
+    def _num(tok: str) -> Optional[float]:
+        # sox abbreviates large counts with k/M/G suffixes (e.g. "44.1k").
+        mult = 1.0
+        if tok and tok[-1] in "kKmMgG":
+            mult = {"k": 1e3, "m": 1e6, "g": 1e9}[tok[-1].lower()]
+            tok = tok[:-1]
+        try:
+            return float(tok) * mult
+        except ValueError:
+            return None
+
+    def _first_float(label: str) -> Optional[float]:
+        for line in text.splitlines():
+            if line.strip().startswith(label):
+                for tok in line.split()[len(label.split()):]:
+                    v = _num(tok)
+                    if v is not None:
+                        return v
+        return None
+
+    peak_db = _first_float("Pk lev dB")
+    rms_db = _first_float("RMS lev dB")
+    dc = _first_float("DC offset")
+    flat = _first_float("Flat factor")
+    pk_count = _first_float("Pk count")
+    crest = _first_float("Crest factor")
+    bit_depth = None
+    for line in text.splitlines():
+        if line.strip().startswith("Bit-depth"):
+            bit_depth = line.split()[-1]
+            break
+
+    issues = []
+    # Clipping: peak at/near 0 dBFS with many peak samples.
+    if peak_db is not None and peak_db >= -0.1 and (pk_count or 0) > 16:
+        issues.append("clipping (peak at 0 dBFS)")
+    # Dropouts / stuck samples: sox flat factor > 0 flags long constant runs.
+    if flat is not None and flat > 0.0:
+        issues.append(f"flat/stuck runs (flat factor {flat})")
+    # Silence / no real content.
+    silent = rms_db is not None and rms_db <= -70
+    if silent:
+        issues.append("silence (no audible content)")
+    # Noticeable DC bias.
+    if dc is not None and abs(dc) > 0.02:
+        issues.append(f"DC offset {dc}")
+
+    frames = out["format"].get("frames")
+    no_metrics = peak_db is None and rms_db is None
+    if frames == 0 or (no_metrics and not frames):
+        # 0 frames, or a file sox/wave could extract no levels from (e.g. a
+        # header-only WAV from a capture that received no data) — not a clean file.
+        issues.append("empty/unreadable (no samples)")
+        verdict = "EMPTY — no audio captured"
+    elif silent:
+        verdict = "SILENT — file has frames but no audible signal"
+    elif issues:
+        verdict = "OK WITH ISSUES — " + "; ".join(issues)
+    else:
+        verdict = "GOOD — clean capture (no clipping/dropouts/DC)"
+
+    out.update({
+        "available": True,
+        "peak_dbfs": peak_db,
+        "rms_dbfs": rms_db,
+        "dc_offset": dc,
+        "flat_factor": flat,
+        "peak_count": int(pk_count) if pk_count is not None else None,
+        "crest_factor": crest,
+        "bit_depth": bit_depth,
+        "issues": issues,
+        "verdict": verdict,
+    })
+    return out
+
+
+def format_capture_quality(summary: Dict[str, Any]) -> str:
+    """Render a one-line human summary of :func:`summarize_capture_quality`."""
+    if not summary.get("available"):
+        fmt = summary.get("format") or {}
+        if fmt.get("duration_s") is not None:
+            return (f"[capture] {fmt.get('duration_s')}s "
+                    f"{fmt.get('sample_rate')}Hz/{fmt.get('sample_width_bits')}bit "
+                    f"(install sox for a quality verdict)")
+        return "[capture] quality check unavailable (sox not installed)"
+    fmt = summary.get("format") or {}
+    return (
+        f"[capture] {fmt.get('duration_s')}s "
+        f"{fmt.get('sample_rate')}Hz {fmt.get('channels')}ch "
+        f"{summary.get('bit_depth') or fmt.get('sample_width_bits')}bit | "
+        f"peak {summary.get('peak_dbfs')} dBFS, RMS {summary.get('rms_dbfs')} dBFS | "
+        f"{summary.get('verdict')}"
+    )
+
+
+# BlueALSA D-Bus service name (default; the daemon may be launched with a custom
+# name via --dbus, but org.bluealsa is the documented default).
+_BLUEALSA_DBUS_NAME = "org.bluealsa"
+
+
+def _parse_bluealsa_pcm_path(path: str) -> Optional[Dict[str, Any]]:
+    """Parse one BlueALSA PCM object path into a descriptor dict.
+
+    Shared by the ``bluealsactl``/``bluealsa-cli`` text parser and the D-Bus
+    enumerator so the two cannot drift. Returns ``None`` for a blank path.
+
+    A BlueALSA PCM path looks like
+    ``/org/bluealsa/hci0/dev_AA_BB_CC_DD_EE_FF/a2dpsnk/source`` — the last two
+    segments are the profile role token and the direction.
+    """
+    path = (path or "").strip()
+    if not path:
+        return None
+    mac_match = re.search(
+        r"dev_([0-9A-Fa-f]{2}_[0-9A-Fa-f]{2}_[0-9A-Fa-f]{2}_"
+        r"[0-9A-Fa-f]{2}_[0-9A-Fa-f]{2}_[0-9A-Fa-f]{2})",
+        path,
+    )
+    mac = mac_match.group(1).replace("_", ":").upper() if mac_match else None
+
+    # The adapter (controller) is the path segment immediately before ``dev_<mac>``,
+    # e.g. ``/org/bluealsa/hci0/dev_…`` → ``hci0``. Exposed so multi-adapter hosts can
+    # select which controller's PCM to capture when a device is bonded on several.
+    adapter_match = re.search(r"/(hci\d+)/dev_", path)
+    adapter = adapter_match.group(1) if adapter_match else None
+
+    parts = path.rstrip("/").split("/")
+    profile = parts[-2] if len(parts) >= 2 else "unknown"
+    direction = parts[-1] if parts else "unknown"
+
+    # Normalise the BlueALSA profile token to an ALSA-plugin transport. Legacy
+    # BlueALSA used ``…/sco/…`` and ``…/a2dp/…``; BlueALSA v4 uses role-specific
+    # tokens (``hspag``/``hsphs``/``hfpag``/``hfphf``/``hfpofono`` for SCO;
+    # ``a2dpsrc``/``a2dpsnk`` for A2DP). The ALSA ``bluealsa`` plugin only accepts
+    # PROFILE=sco|a2dp.
+    pl = profile.lower()
+    if pl in ("sco", "hspag", "hsphs", "hfpag", "hfphf", "hfpofono", "hfp", "hsp"):
+        transport = "sco"
+    elif pl in ("a2dp", "a2dpsrc", "a2dpsnk", "a2dpsource", "a2dpsink"):
+        transport = "a2dp"
+    else:
+        transport = pl
+
+    alsa_dev = f"bluealsa:DEV={mac.upper()},PROFILE={transport}" if mac else ""
+    return {
+        "pcm_path": path,
+        "mac_address": mac,
+        "adapter": adapter,      # controller (hciX) the PCM lives on, or None
+        "profile": profile,      # raw BlueALSA token (e.g. hspag, a2dpsrc)
+        "transport": transport,  # ALSA-plugin transport: sco | a2dp
+        "direction": direction,
+        "alsa_device": alsa_dev,
+    }
+
+
+def _bluealsa_dbus_name_owned() -> bool:
+    """Return True if the BlueALSA D-Bus service is present on the system bus."""
+    try:
+        import dbus  # lazy: keep import cost off the hot path
+        return bool(dbus.SystemBus().name_has_owner(_BLUEALSA_DBUS_NAME))
+    except Exception:  # noqa: BLE001 - any dbus/env error means "not reachable"
         return False
+
+
+def _list_bluealsa_pcms_dbus() -> List[Dict[str, Any]]:
+    """Enumerate BlueALSA PCMs over D-Bus when the CLI tool is unavailable.
+
+    Uses the BlueALSA Manager API (``org.bluealsa`` → ``org.bluealsa.Manager1.
+    GetPCMs``), falling back to the standard ObjectManager if that method is
+    absent. Each PCM object path is parsed with :func:`_parse_bluealsa_pcm_path`;
+    the per-PCM ``Mode`` property (``source``/``sink``), when present, is
+    authoritative for ``direction``. Returns ``[]`` on any error.
+    """
+    try:
+        import dbus
+        bus = dbus.SystemBus()
+        if not bus.name_has_owner(_BLUEALSA_DBUS_NAME):
+            return []
+        obj = bus.get_object(_BLUEALSA_DBUS_NAME, "/org/bluealsa")
+        raw = None
+        try:
+            mgr = dbus.Interface(obj, "org.bluealsa.Manager1")
+            raw = [(p, props) for p, props in mgr.GetPCMs()]
+        except Exception:
+            # Fall back to ObjectManager: collect objects exposing a PCM interface.
+            om = dbus.Interface(obj, "org.freedesktop.DBus.ObjectManager")
+            raw = []
+            for path, ifaces in om.GetManagedObjects().items():
+                pcm_if = next((v for k, v in ifaces.items()
+                               if k.startswith("org.bluealsa.PCM")), None)
+                if pcm_if is not None:
+                    raw.append((path, pcm_if))
+    except Exception:  # noqa: BLE001
+        return []
+
+    pcms: List[Dict[str, Any]] = []
+    for path, props in raw:
+        entry = _parse_bluealsa_pcm_path(str(path))
+        if not entry:
+            continue
+        mode = str(props.get("Mode", "")).lower() if props else ""
+        if "source" in mode:
+            entry["direction"] = "source"
+        elif "sink" in mode:
+            entry["direction"] = "sink"
+        pcms.append(entry)
+    return pcms
+
+
+def _bluealsa_enumeration_available(cli_path: Optional[str]) -> bool:
+    """True iff a working PCM-enumeration mechanism actually *answered*.
+
+    When this is True, an empty result from :meth:`AudioToolsHelper.list_bluealsa_pcms`
+    is **authoritative** — the device genuinely has no such PCM — so callers must NOT
+    synthesise a canonical ``bluealsa:DEV=…`` device string (doing so yields a *phantom*
+    PCM that ``aplay``/``arecord`` then fail to open, surfacing only "Inject failed").
+    When this is False (neither the ``bluealsactl``/``bluealsa-cli`` tool nor the
+    ``org.bluealsa`` D-Bus Manager can be queried), enumeration is merely *unavailable*,
+    so callers may fall back to the canonical string so inject/capture still works on a
+    bare host. Mirrors the CLI-then-D-Bus resolution order of ``list_bluealsa_pcms``.
+
+    Reference: BlueALSA ``bluealsactl``/``bluealsa-cli list-pcms`` returns rc 0 once it
+    has reached the daemon (even with zero PCMs); rc != 0 when it cannot
+    (``The name org.bluealsa was not provided …``). See bluez-alsa ``utils/cli``.
+    """
+    if cli_path:
+        try:
+            r = subprocess.run(
+                [cli_path, "list-pcms"], capture_output=True, text=True, timeout=5,
+            )
+            if r.returncode == 0:
+                return True
+        except (subprocess.TimeoutExpired, subprocess.SubprocessError, FileNotFoundError):
+            pass
+    return _bluealsa_dbus_name_owned()
 
 
 class AudioToolsHelper:
@@ -161,7 +469,88 @@ class AudioToolsHelper:
 
         self._backend = "none"
         return self._backend
-    
+
+    # Valid backend identifiers get_audio_backend() / set_backend() use.
+    _KNOWN_BACKENDS = ("pipewire", "pipewire_native", "pulseaudio", "bluealsa", "none")
+
+    def set_backend(self, name: str) -> None:
+        """Override the detected audio backend (e.g. force ``bluealsa`` when PipeWire's BT
+        monitor is dead). Subsequent :meth:`get_audio_backend` returns this value. Raises
+        ``ValueError`` for an unknown name so a typo can't silently disable audio."""
+        if name not in self._KNOWN_BACKENDS:
+            raise ValueError(f"unknown audio backend {name!r} (choices: {self._KNOWN_BACKENDS})")
+        self._backend = name
+
+    def available_backends(self) -> List[Dict[str, Any]]:
+        """Report ALL audio backends present on the host (not just the priority winner that
+        :meth:`get_audio_backend` picks), each with whether its tools are installed, whether the
+        daemon is running, and whether it is **BT-capable** (can actually route Bluetooth audio).
+
+        This exists because the priority winner can be unusable for Bluetooth: e.g. PipeWire is
+        running (so it "wins") but its ``bluez5``/WirePlumber monitor is dead, while a running
+        BlueALSA could carry BT audio — see the headless-audio root cause. Each entry:
+        ``{name, tools_present, running, bt_capable (bool|None), detail}``. Read-only, non-raising;
+        an unknown signal is reported as ``None`` rather than guessed.
+        """
+        out: List[Dict[str, Any]] = []
+
+        # --- PipeWire ---------------------------------------------------------
+        pw_present = bool(self._pw_cli_path or self._pw_dump_path)
+        pw_running = False
+        if self._pw_cli_path:
+            try:
+                pw_running = subprocess.run([self._pw_cli_path, "info"], capture_output=True,
+                                            text=True, timeout=2).returncode == 0
+            except (subprocess.SubprocessError, OSError):
+                pw_running = False
+        pw_bt = None
+        pw_detail = "pw-cli/pw-dump" if pw_present else "not installed"
+        if pw_running:
+            try:
+                nodes = self._get_pipewire_bluez_nodes()
+                pw_bt = len(nodes) > 0
+                pw_detail = (f"{len(nodes)} bluez node(s)" if pw_bt
+                             else "running but NO bluez nodes (BT monitor likely inactive)")
+            except Exception:  # noqa: BLE001
+                pw_bt = None
+                pw_detail = "running; BT state unknown"
+        out.append({"name": "pipewire", "tools_present": pw_present, "running": pw_running,
+                    "bt_capable": pw_bt, "detail": pw_detail})
+
+        # --- PulseAudio (native, not the PipeWire PA-compat shim) ------------
+        pa_present = bool(self._pactl_path)
+        pa_running = False
+        pa_native = False
+        pa_bt = None
+        pa_detail = "pactl" if pa_present else "not installed"
+        if self._pactl_path:
+            try:
+                info = subprocess.run([self._pactl_path, "info"], capture_output=True,
+                                      text=True, timeout=2)
+                pa_running = info.returncode == 0
+                pa_native = pa_running and "pipewire" not in info.stdout.lower()
+                if pa_native:
+                    mods = subprocess.run([self._pactl_path, "list", "modules", "short"],
+                                          capture_output=True, text=True, timeout=2)
+                    pa_bt = "module-bluez5" in mods.stdout
+                    pa_detail = "module-bluez5 loaded" if pa_bt else "running; no module-bluez5"
+                elif pa_running:
+                    pa_detail = "pactl backed by PipeWire (see pipewire row)"
+            except (subprocess.SubprocessError, OSError):
+                pass
+        out.append({"name": "pulseaudio", "tools_present": pa_present,
+                    "running": pa_native, "bt_capable": pa_bt, "detail": pa_detail})
+
+        # --- BlueALSA ---------------------------------------------------------
+        ba_present = bool(self._bluealsa_cli_path or self._bluealsa_aplay_path)
+        ba_running = self.is_bluealsa_running()
+        out.append({"name": "bluealsa", "tools_present": ba_present, "running": ba_running,
+                    # BlueALSA is purpose-built for BT: if its daemon is up it carries BT audio.
+                    "bt_capable": ba_running if ba_running else None,
+                    "detail": "org.bluealsa active" if ba_running
+                              else ("installed, not running" if ba_present else "not installed")})
+        return out
+
     def list_audio_sinks(self) -> List[Dict[str, Any]]:
         """
         List available audio sinks.
@@ -792,17 +1181,25 @@ class AudioToolsHelper:
     # ------------------------------------------------------------------
 
     def is_bluealsa_running(self) -> bool:
-        """Return True if the BlueALSA daemon is reachable (``bluealsa-cli list-pcms`` succeeds)."""
-        if not self._bluealsa_cli_path:
-            return False
-        try:
-            result = subprocess.run(
-                [self._bluealsa_cli_path, "list-pcms"],
-                capture_output=True, text=True, timeout=3,
-            )
-            return result.returncode == 0
-        except (subprocess.TimeoutExpired, subprocess.SubprocessError, FileNotFoundError):
-            return False
+        """Return True if the BlueALSA daemon is reachable.
+
+        Tries the ``bluealsactl``/``bluealsa-cli`` binary first, then falls back
+        to the BlueALSA **D-Bus** service (``org.bluealsa`` on the system bus).
+        The D-Bus fallback matters on hosts where BlueALSA runs as a daemon
+        (systemd ``bluealsa.service``) but the CLI tool is not installed — the
+        previous CLI-only check wrongly reported "not running" there.
+        """
+        if self._bluealsa_cli_path:
+            try:
+                result = subprocess.run(
+                    [self._bluealsa_cli_path, "list-pcms"],
+                    capture_output=True, text=True, timeout=3,
+                )
+                if result.returncode == 0:
+                    return True
+            except (subprocess.TimeoutExpired, subprocess.SubprocessError, FileNotFoundError):
+                pass
+        return _bluealsa_dbus_name_owned()
 
     def list_bluealsa_pcms(self) -> List[Dict[str, Any]]:
         """
@@ -813,6 +1210,10 @@ class AudioToolsHelper:
             /org/bluealsa/hci0/dev_AA_BB_CC_DD_EE_FF/a2dp/sink
             /org/bluealsa/hci0/dev_AA_BB_CC_DD_EE_FF/sco/source
 
+        When the ``bluealsactl``/``bluealsa-cli`` binary is unavailable this falls
+        back to the BlueALSA **D-Bus** API (``org.bluealsa`` Manager ``GetPCMs``),
+        so enumeration works on hosts running the daemon without the CLI tool.
+
         Returns
         -------
         List[Dict[str, Any]]
@@ -821,77 +1222,281 @@ class AudioToolsHelper:
             and ``alsa_device`` (ALSA device string for aplay/arecord).
         """
         if not self._bluealsa_cli_path:
-            return []
+            return _list_bluealsa_pcms_dbus()
         try:
             result = subprocess.run(
                 [self._bluealsa_cli_path, "list-pcms"],
                 capture_output=True, text=True, timeout=5,
             )
             if result.returncode != 0:
-                return []
+                return _list_bluealsa_pcms_dbus()
         except (subprocess.TimeoutExpired, subprocess.SubprocessError, FileNotFoundError):
-            return []
+            return _list_bluealsa_pcms_dbus()
 
         pcms: List[Dict[str, Any]] = []
         for line in result.stdout.splitlines():
             line = line.strip()
             if not line:
                 continue
-            # Extract MAC from dev_XX_XX_XX_XX_XX_XX pattern
-            mac_match = re.search(
-                r"dev_([0-9A-Fa-f]{2}_[0-9A-Fa-f]{2}_[0-9A-Fa-f]{2}_"
-                r"[0-9A-Fa-f]{2}_[0-9A-Fa-f]{2}_[0-9A-Fa-f]{2})",
-                line,
-            )
-            mac = mac_match.group(1).replace("_", ":").upper() if mac_match else None
-
-            parts = line.rstrip("/").split("/")
-            profile = parts[-2] if len(parts) >= 2 else "unknown"
-            direction = parts[-1] if parts else "unknown"
-
-            alsa_dev = ""
-            if mac:
-                mac_upper = mac.upper()
-                alsa_dev = f"bluealsa:DEV={mac_upper},PROFILE={profile}"
-
-            pcms.append({
-                "pcm_path": line,
-                "mac_address": mac,
-                "profile": profile,
-                "direction": direction,
-                "alsa_device": alsa_dev,
-            })
+            entry = _parse_bluealsa_pcm_path(line)
+            if entry:
+                pcms.append(entry)
         return pcms
+
+    def bluealsa_enumeration_available(self) -> bool:
+        """Whether BlueALSA PCM enumeration is queryable on this host.
+
+        Lets :mod:`audio_system` finders distinguish "enumerated, genuinely empty"
+        (this returns True; :meth:`list_bluealsa_pcms` returns ``[]``) from "could not
+        enumerate" (this returns False) — so they never fabricate a phantom SCO/A2DP
+        PCM when the daemon is up and the device simply has no such transport. See
+        :func:`_bluealsa_enumeration_available`.
+        """
+        return _bluealsa_enumeration_available(self._bluealsa_cli_path)
+
+    def _convert_to_sco_format(self, src: str, dst: str, rate: int, channels: int = 1) -> bool:
+        """Resample/downmix *src* to *dst* as S16_LE / *channels* / *rate* Hz (the SCO PCM format).
+
+        Prefers ``sox``; falls back to the GStreamer Python bindings (``gst-launch`` CLI is often
+        absent even when GStreamer is installed). Never raises. Returns True on a non-trivial output.
+        """
+        if self._sox_path:
+            try:
+                r = subprocess.run(
+                    [self._sox_path, src, "-r", str(rate), "-c", str(channels),
+                     "-b", "16", "-e", "signed-integer", dst],
+                    capture_output=True, text=True, timeout=60)
+                if r.returncode == 0 and os.path.isfile(dst) and os.path.getsize(dst) > 44:
+                    return True
+            except (subprocess.SubprocessError, OSError):
+                pass
+        # GStreamer Python-bindings fallback (no gst-launch CLI needed).
+        try:
+            import gi
+            gi.require_version("Gst", "1.0")
+            gi.require_version("GLib", "2.0")
+            from gi.repository import Gst, GLib
+            Gst.init(None)
+            pipe = Gst.parse_launch(
+                f'filesrc location="{src}" ! decodebin ! audioconvert ! audioresample ! '
+                f'audio/x-raw,format=S16LE,rate={rate},channels={channels} ! wavenc ! '
+                f'filesink location="{dst}"')
+            loop = GLib.MainLoop()
+            bus = pipe.get_bus()
+            bus.add_signal_watch()
+            errored = []
+
+            def _on_msg(_b, m):
+                if m.type == Gst.MessageType.ERROR:
+                    errored.append(1)
+                    loop.quit()
+                elif m.type == Gst.MessageType.EOS:
+                    loop.quit()
+            bus.connect("message", _on_msg)
+            pipe.set_state(Gst.State.PLAYING)
+            GLib.timeout_add_seconds(60, lambda: (loop.quit(), False)[1])
+            loop.run()
+            pipe.set_state(Gst.State.NULL)
+            return (not errored) and os.path.isfile(dst) and os.path.getsize(dst) > 44
+        except Exception:  # noqa: BLE001 — conversion is best-effort
+            return False
 
     def play_to_bluealsa_pcm(
         self, pcm_device: str, file_path: str, duration_sec: int = 8,
     ) -> bool:
-        """Play an audio file to a BlueALSA PCM device via ``aplay -D``."""
+        """Play an audio file to a BlueALSA PCM device via ``aplay -D``.
+
+        A **SCO (HFP/HSP)** PCM is fixed-format — 8 kHz CVSD / 16 kHz mSBC, mono, S16_LE — and the
+        raw ``bluealsa:…,PROFILE=sco`` plugin does **not** resample (and ``plug:'bluealsa:…'`` does not
+        parse), so an arbitrary WAV (e.g. 44.1 kHz stereo) makes ``aplay`` reject the open. For a SCO
+        device we therefore **convert the input to the negotiated rate/mono first** (symmetric with
+        :meth:`record_from_bluealsa_pcm`'s ``-f S16_LE -c 1 -r <rate>``). A2DP PCMs play as-is.
+        """
+        from bleep.core.log import print_and_log, LOG__USER, LOG__DEBUG
         if not self._aplay_path or not os.path.isfile(file_path):
             return False
+
+        play_path = file_path
+        tmp: Optional[str] = None
+        if "profile=sco" in pcm_device.lower():
+            sco_rate = self.bluealsa_sco_rate(pcm_device) or 8000
+            import tempfile
+            fd, tmp = tempfile.mkstemp(prefix="bleep_sco_", suffix=".wav")
+            os.close(fd)
+            if self._convert_to_sco_format(file_path, tmp, sco_rate, 1):
+                print_and_log(
+                    f"[bluealsa] converted input → {sco_rate} Hz mono S16_LE for SCO inject", LOG__DEBUG)
+                play_path = tmp
+            else:
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+                tmp = None
+                print_and_log(
+                    f"[!] Could not convert {file_path} to SCO format (install sox, or provide a "
+                    f"{sco_rate} Hz mono 16-bit WAV); playing as-is — aplay may reject a mismatch.",
+                    LOG__USER)
         try:
             result = subprocess.run(
-                [self._aplay_path, "-D", pcm_device, file_path],
+                [self._aplay_path, "-D", pcm_device, play_path],
                 capture_output=True, text=True,
                 timeout=duration_sec + 10,
             )
+            if result.returncode != 0 and result.stderr:
+                # Surface the reason (e.g. "No such device", "Device or resource busy")
+                # so a failed HFP inject is actionable, not a bare "Inject failed".
+                print_and_log(f"[-] aplay failed: {result.stderr.strip()}", LOG__USER)
             return result.returncode == 0
         except (subprocess.TimeoutExpired, subprocess.SubprocessError, FileNotFoundError):
             return False
+        finally:
+            if tmp and os.path.isfile(tmp):
+                try:
+                    os.remove(tmp)
+                except OSError:
+                    pass
+
+    def _bluealsa_pcm_info(self, pcm_device: str, transport: str = "sco",
+                           direction: Optional[str] = None) -> Dict[str, Any]:
+        """Read a BlueALSA PCM's negotiated **rate** (Hz) and **selected codec** from
+        ``bluealsa-cli info`` in one call. Returns ``{"rate": int|None, "codec": str|None}``
+        (all-None on any failure). Matches the PCM by *transport* (``sco``/``a2dp``), the MAC
+        parsed from *pcm_device*, and — when given — *direction* (``source``/``sink``), which an
+        A2DP device needs since it can expose both. Shared by :meth:`bluealsa_sco_rate`,
+        :meth:`bluealsa_sco_codec` and :meth:`bluealsa_a2dp_codec`; never raises.
+        """
+        out: Dict[str, Any] = {"rate": None, "codec": None}
+        if not self._bluealsa_cli_path:
+            return out
+        m = re.search(r"dev=([0-9A-Fa-f:]{17})", pcm_device, re.IGNORECASE)
+        if not m:
+            return out
+        norm = m.group(1).replace(":", "_").upper()
+        want_t = transport.lower()
+        want_d = direction.lower() if direction else None
+        pcm_path = None
+        for pcm in self.list_bluealsa_pcms():
+            if (pcm.get("transport") or pcm.get("profile") or "").lower() != want_t:
+                continue
+            if want_d and (pcm.get("direction") or "").lower() != want_d:
+                continue
+            if (pcm.get("mac_address") or "").replace(":", "_").upper() == norm:
+                pcm_path = pcm.get("pcm_path")
+                break
+        if not pcm_path:
+            return out
+        try:
+            res = subprocess.run(
+                [self._bluealsa_cli_path, "info", pcm_path],
+                capture_output=True, text=True, timeout=5,
+            )
+            if res.returncode != 0:
+                return out
+            rm = re.search(r"Sampling:\s*(\d+)\s*Hz", res.stdout)
+            if rm:
+                out["rate"] = int(rm.group(1))
+            # "Selected codec: CVSD"/"mSBC"/"LC3-SWB" (SCO) or "SBC"/"AAC"/"aptX"/"aptX-HD" (A2DP).
+            cm = re.search(r"Selected codec:\s*(\S+)", res.stdout)
+            if cm:
+                out["codec"] = cm.group(1)
+        except (subprocess.TimeoutExpired, subprocess.SubprocessError, FileNotFoundError, ValueError):
+            return out
+        return out
+
+    def _bluealsa_sco_info(self, pcm_device: str) -> Dict[str, Any]:
+        """Read a BlueALSA **SCO** PCM's negotiated rate + codec. Thin wrapper over
+        :meth:`_bluealsa_pcm_info` (``transport="sco"``); kept for its two existing callers.
+        Never raises."""
+        return self._bluealsa_pcm_info(pcm_device, transport="sco")
+
+    def bluealsa_sco_rate(self, pcm_device: str) -> Optional[int]:
+        """Return the negotiated sampling rate (Hz) of a BlueALSA SCO PCM, or None.
+
+        CVSD is 8000 Hz; mSBC (wideband/WBS) is 16000 Hz; LC3-SWB (HFP 1.9 super-wideband)
+        is 32000 Hz. The rate is codec-dependent and only known at run time, so it is read
+        from ``bluealsa-cli info`` for the device's SCO PCM path (``Sampling: 16000 Hz``).
+        Used to capture wideband/super-wideband at its true rate instead of forcing 8 kHz.
+        Never raises.
+        """
+        return self._bluealsa_sco_info(pcm_device).get("rate")
+
+    def bluealsa_sco_codec(self, pcm_device: str) -> Optional[str]:
+        """Return the negotiated SCO codec name of a BlueALSA SCO PCM, or None.
+
+        Read from ``bluealsa-cli info`` (``Selected codec:``). Narrowband is ``CVSD``,
+        wideband ``mSBC``; modern phones (HFP 1.9) + BlueALSA 4.3.1 negotiate ``LC3-SWB``
+        super-wideband (32 kHz). Surfaced in the HFP capture output so the operator sees
+        which codec a call leg actually used. Never raises.
+        """
+        return self._bluealsa_sco_info(pcm_device).get("codec")
+
+    def bluealsa_a2dp_codec(self, pcm_device: str, direction: str = "source") -> Optional[str]:
+        """Return the negotiated **A2DP** codec name of a BlueALSA A2DP PCM, or None (WA-3).
+
+        Read from ``bluealsa-cli info`` (``Selected codec:``) — e.g. ``SBC``/``AAC``/``aptX``/
+        ``aptX-HD``. Surfaced in the A2DP capture/playback output so the operator sees which codec
+        the peer actually negotiated, mirroring :meth:`bluealsa_sco_codec` for HFP. *direction*
+        selects the ``source`` (capture) vs ``sink`` (playback) PCM when a device exposes both.
+        Never raises.
+        """
+        return self._bluealsa_pcm_info(pcm_device, transport="a2dp", direction=direction).get("codec")
 
     def record_from_bluealsa_pcm(
         self, pcm_device: str, output_path: str, duration_sec: int = 8,
+        *, rate: Optional[int] = None,
     ) -> bool:
-        """Record from a BlueALSA PCM device via ``arecord -D``."""
+        """Record from a BlueALSA PCM device via ``arecord -D``.
+
+        SCO (HFP/HSP) PCMs are narrow/wideband voice (8 kHz CVSD / 16 kHz mSBC),
+        **mono** — recording them as ``cd`` (44.1 kHz stereo) makes the BlueALSA
+        plugin reject the open or yields silence. For a ``PROFILE=sco`` device we
+        request mono 16-bit at the negotiated rate; A2DP keeps ``cd``.
+
+        *rate*, when given, pins the SCO capture rate (Hz). When omitted the rate is
+        auto-detected from ``bluealsa-cli info`` (8000 for CVSD, 16000 for mSBC), so
+        wideband mSBC is captured correctly; it falls back to 8000 if detection fails.
+        """
         if not self._arecord_path:
             return False
+        is_sco = "profile=sco" in pcm_device.lower()
+        if is_sco:
+            # Rate matters: an explicit mismatched rate makes the BlueALSA plugin
+            # yield a flat/silent stream. Detect the negotiated codec's rate (mSBC
+            # → 16 kHz) rather than forcing narrowband 8 kHz.
+            sco_rate = rate or self.bluealsa_sco_rate(pcm_device) or 8000
+            fmt_args = ["-f", "S16_LE", "-c", "1", "-r", str(sco_rate)]
+            from bleep.core.log import print_and_log as _pal, LOG__DEBUG as _dbg
+            _pal(f"[bluealsa] SCO capture rate={sco_rate} Hz "
+                 f"({'wideband/mSBC' if sco_rate >= 16000 else 'narrowband/CVSD'})", _dbg)
+        else:
+            fmt_args = ["-f", "cd"]
         try:
             result = subprocess.run(
                 [self._arecord_path, "-D", pcm_device,
-                 "-d", str(duration_sec), "-f", "cd", output_path],
+                 "-d", str(duration_sec), *fmt_args, output_path],
                 capture_output=True, text=True,
                 timeout=duration_sec + 10,
             )
+            if result.returncode != 0:
+                from bleep.core.log import print_and_log, LOG__DEBUG, LOG__USER
+                stderr = result.stderr.strip()
+                print_and_log(f"[bluealsa] arecord failed ({result.returncode}): "
+                              f"{stderr[:200]}", LOG__DEBUG)
+                # BlueALSA PCMs are single-consumer: if another client (typically
+                # bluealsa-aplay, which plays the stream to the host speakers) holds
+                # the source, arecord is refused with EBUSY. Surface that plainly
+                # with the fix instead of a bare "recording failed".
+                if "resource busy" in stderr.lower() or "device busy" in stderr.lower():
+                    print_and_log(
+                        "[-] BlueALSA PCM is busy — another consumer holds it "
+                        "(usually 'bluealsa-aplay', which plays the stream to this "
+                        "host). Stop it to free the PCM for capture: "
+                        "'sudo systemctl stop bluealsa-aplay' (or kill the process), "
+                        "then retry; or use 'audio-record --direct' with BlueALSA's "
+                        "A2DP endpoint released.",
+                        LOG__USER,
+                    )
             return result.returncode == 0
         except (subprocess.TimeoutExpired, subprocess.SubprocessError, FileNotFoundError):
             return False
@@ -1571,10 +2176,30 @@ _audio_helper = AudioToolsHelper()
 def get_audio_backend() -> str:
     """
     Get the detected audio backend.
-    
+
     Returns
     -------
     str
         Backend name: 'pipewire', 'pulseaudio', or 'none'
     """
     return _audio_helper.get_audio_backend()
+
+
+def backends_report() -> Dict[str, Any]:
+    """Host audio-backend report: the priority-selected ``active`` backend plus the full
+    ``available`` list (each with tools_present/running/bt_capable/detail).
+
+    Uses a FRESH helper so a prior :meth:`AudioToolsHelper.set_backend` override elsewhere does
+    not taint the report — it reflects the host's true state. Read-only, non-raising.
+    """
+    helper = AudioToolsHelper()
+    try:
+        available = helper.available_backends()
+    except Exception:  # noqa: BLE001 — a report must never raise
+        available = []
+    try:
+        active = helper.get_audio_backend()
+    except Exception:  # noqa: BLE001
+        active = "none"
+    bt_ready = [b["name"] for b in available if b.get("bt_capable")]
+    return {"active": active, "available": available, "bt_capable_backends": bt_ready}

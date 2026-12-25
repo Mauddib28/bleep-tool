@@ -2,6 +2,9 @@
 
 BLEEP maintains a local SQLite database (`~/.bleep/observations.db`) that automatically stores information gathered during scans and interactions.
 
+> Examples below use the `bleep <command>` entry point. If BLEEP is not pip-installed, the
+> equivalent `python -m bleep <command>` form also works.
+
 ## What is stored?
 
 | Table | Contents |
@@ -21,6 +24,14 @@ BLEEP maintains a local SQLite database (`~/.bleep/observations.db`) that automa
 | `security_maps` | Per-enumeration landmine/permission maps and annotations (Schema v12) |
 | `media_enumerations` | Full media-subsystem enumeration snapshots (players/transports/endpoints/browse tree) (Schema v12) |
 | `audio_recon` | Host-level audio recon snapshots (cards, PCMs, recordings) — not device-scoped (Schema v12) |
+| `hfp_observations` | HFP/HSP AT-command surface fingerprint per probe — `+BRSF` features, SLC layout (`+CIND`/`+CHLD`/codecs), identity (`+CGMI/CGMM/CGMR/CGSN`), network/SIM state, findings, raw transcript (Schema v21) |
+| `audio_captures` | Post-capture audio quality per recording — resolved codec, format, peak/RMS dBFS, bit-depth, verdict, issues (Schema v23) |
+| `identities` | Stable device identities that collapse RPA/rotating-address churn — one row per physical device; member `devices` rows carry the same `identity_key` (Schema v24) |
+| `honeypot_events` | Inbound honeypot interactions (GATT read/write/subscribe, RFCOMM/AT, HFP, OBEX-push, L2CAP), ingested idempotently from the event-log JSONL — standalone (no `devices` FK; the attacker is not necessarily an enumerated device). Queried via `db honeypot [--summary]` and the `bleep myrmecocystus` subsystem (Schema v28) |
+| `device_pin_codes` | Stored legacy PINs / SSP passkeys per device for automatic reuse on a later pairing — several *candidates* per device ranked by net success (one *active* PIN per spec, but brute attempts / changed PINs coexist). `source` tags how a PIN was learned (`user_entered`/`stored_from_pairing`/`brute`); PINs are masked in logs/CLI by default. Managed via `db pin-code(s)`, consumed opt-in by `pair --use-database-pin` (Schema v29) |
+| `le_audio_recon` | Append-only LE-Audio Tier-A recon snapshots per device — PACS/ASCS/BASS presence, BIG-encryption flag, and the full recon `report` JSON. APIs `ingest_le_audio_recon()`/`get_le_audio_recon()` (Schema v30) |
+| `signal_events` | Append-only signal/event envelope log (SIG-6) — captures D-Bus property-change signals and other events that have no `char_history` home. `mac` is nullable (adapter-level events are not device-scoped) (Schema v31) |
+| `device_field_history` | Append-only, FK-less per-column history of changes to a device's **identity** columns (`device_class`, `bt_spec_version`, `bt_manufacturer`, advertised `uuids`, firmware/model/DIS, …) — structured `old_value`/`new_value` + a `source` provenance tag (`scan`/`gatt-enum`/`classic-enum`/`reset`/…). Surfaces device drift the current `devices` row hides. Read via `get_device_field_history()` / `db field-history` (Schema v35, C2) |
 
 ## Automatic logging
 
@@ -67,18 +78,18 @@ records.  Reading them as an event timeline will mislead — keep these in mind:
 ## CLI access
 
 ```
-python -m bleep.cli db list --fields mac,name,last_seen
-python -m bleep.cli db list --since 2026-08-06 --until 2026-08-09   # date window
-python -m bleep.cli db show AA:BB:CC:DD:EE:FF
-python -m bleep.cli db report --since 2026-08-06 --until 2026-08-09  # batch report
-python -m bleep.cli db report --since 2026-08-06 --until 2026-08-09 --all-in-window --recon  # + recon analytics
-python -m bleep.cli db timeline AA:BB:CC:DD:EE:FF     # char_history view
-python -m bleep.cli db export AA:BB:... --out dump.json
-python -m bleep.cli db export AA:BB:... --out dump.json --max-history 0  # full history
-python -m bleep.cli db uuids                          # observed-UUID catalogue
-python -m bleep.cli db uuids --uuid 0xFE95            # one UUID, all sightings
-python -m bleep.cli db uuids --uuid <UUID> --promote "Vendor Service"  # promote to custom names
-python -m bleep.cli db maintain                       # VACUUM + ANALYZE + row-count/size stats
+bleep db list --fields mac,name,last_seen
+bleep db list --since 2026-08-06 --until 2026-08-09   # date window
+bleep db show AA:BB:CC:DD:EE:FF
+bleep db report --since 2026-08-06 --until 2026-08-09  # batch report
+bleep db report --since 2026-08-06 --until 2026-08-09 --all-in-window --recon  # + recon analytics
+bleep db timeline AA:BB:CC:DD:EE:FF     # char_history view
+bleep db export AA:BB:... --out dump.json
+bleep db export AA:BB:... --out dump.json --max-history 0  # full history
+bleep db uuids                          # observed-UUID catalogue
+bleep db uuids --uuid 0xFE95            # one UUID, all sightings
+bleep db uuids --uuid <UUID> --promote "Vendor Service"  # promote to custom names
+bleep db maintain                       # VACUUM + ANALYZE + row-count/size stats
 ```
 
 ## File location
@@ -111,8 +122,19 @@ The database schema is versioned to allow for smooth migrations:
 | v18 | **`sdp_records.source` provenance** — Added a `source` TEXT column (`"dbus"`/`"browse"`/`"xml"`/`"records"`/merged `"a+b"`); excluded from change-detection. |
 | v19 | **Multi-antenna provenance** — `devices`: added `seen_by` (JSON), `enumerated_by` (TEXT); `adv_reports`: added `adapter` (TEXT). |
 | v20 | **Enumerator recency** — `devices`: added `enumerated_at` (DATETIME, last successful GATT); used with survey `--enum-cooldown`. |
+| v21 | **HFP/AT surface persistence** — New `hfp_observations` table (+ indexes): the HFP-AG probe fingerprint (`+BRSF`, SLC `+CIND`/`+CHLD`/codecs, identity, network, findings, raw transcript). `probe_ag()` persists on every probe. APIs: `store_hfp_observation()`, `get_hfp_observations()`. |
+| v22 | **Resolved media codec** — `media_transports`: added `codec_name` (TEXT). `snapshot_media_transport()` resolves vendor codecs (0xFF) from the negotiated configuration to aptX / aptX HD / LDAC / LHDC via `identify_vendor_codec()`. |
+| v23 | **Audio capture quality** — New `audio_captures` table (+ indexes): per-recording quality (resolved codec, format, peak/RMS dBFS, bit-depth, verdict, issues). `audio-record` persists via `store_audio_capture()`. APIs: `store_audio_capture()`, `get_audio_captures()`. |
+| v24 | **Address-type-aware retention + RPA identity linkage** — `devices`: added `addr_subtype` (public/static-random/rpa/nrpa/unknown, classified from the address bits via `analysis.identity.classify_ble_address`) and `identity_key`. New `identities` table collapses rotating-address churn (one physical device = one identity). `rebuild_identities()` persists the collapse (+ idempotent addr_subtype backfill); `retention_plan()` is a **dry-run** address-type-aware pruning planner (never deletes). CLI: `db identities`, `db retention [--retention-ephemeral H] [--retention-rpa H]` (dry-run); `db retention --apply --yes` deletes the flagged devices (irreversible, child rows cascade), and `--apply --yes --backup` writes a consistent pre-delete snapshot via the SQLite online-backup API to `<db>.pre-retention-<UTC>.bak` first — if that backup fails the delete is aborted. `--backup` is off by default (manual-`cp` posture); space reclaim (VACUUM) remains the separate `db maintain --vacuum`. |
 
-The database schema is currently at **version 20** (v20 added `devices.enumerated_at` for last-successful GATT recency; v19 added `devices.seen_by` / `devices.enumerated_by` and `adv_reports.adapter` for multi-antenna provenance; survey writes `enumerated_by`/`enumerated_at` only after a successful GATT enumeration. v18 added the `sdp_records.source` provenance column — excluded from change-detection; v17 made `aoi_analysis_history` append-only while `aoi_analysis` remains latest-only; v16 made `sdp_records` append-only/versioned — dropped `UNIQUE(mac, service_record_handle)`, snapshots appended only on content change).  Migrations occur transparently when the schema version changes. For detailed migration history, see the schema version table in [observation_db_schema.md](observation_db_schema.md).
+| v25 | **BR/EDR discoverability (IAC)** — `devices`: added `discoverable_mode` (`general`/`limited`/`unknown`). `classic-scan` records GIAC responders as `general`; `classic-scan --limited` runs a raw-HCI LIAC inquiry (`0x9E8B00`) and records limited-discoverable devices (e.g. in pairing mode) as `limited`. Surfaced in `db show`. |
+| v26 | **Extended-advertising provenance** — `adv_reports`: added PHY / periodic-advertising-interval columns from the HCI LE Extended Advertising Report (BT5 controllers only). |
+| v27 | **Brute write-acceptance map** — `security_maps`: added `write_results` (which characteristics accepted a probe write). |
+| v28 | **Honeypot events (G5b)** — new `honeypot_events` table (+ `peer_mac`/`ts` indexes): inbound honeypot interactions ingested idempotently (sha1 `event_hash`) from the event-log JSONL. Standalone (no `devices` FK). Functions: `ingest_honeypot_events()`, `query_honeypot_events()`, `honeypot_attacker_rollup()`, `honeypot_summary()`. CLI: `db honeypot [--summary]`; subsystem: `bleep myrmecocystus`. |
+| v29 | **Automatic PIN storage (F4/FW3)** — new `device_pin_codes` table (FK to `devices`, cascade; + `mac`/`last_used` indexes): legacy PINs + SSP passkeys per device, several candidates ranked by net success; `pin_enc` forward-compat column (`"none"` = cleartext in v1). Functions: `upsert_device_pin_code()`, `get_device_pin_code()`/`get_device_pin_candidates()`, `get_device_pin_codes()`, `increment_pin_success()/_failure()`, `remove_device_pin_code()`. CLI: `db pin-code(s)`; consumed by `pair --use-database-pin`/`--store-pin` and the brute path. |
+| v32 | **Durable identity fingerprint + device-role hint (W-ID3/W-ID6)** — `devices`: added `adv_uuid_hash` / `gatt_uuid_hash` (stable 12-hex digests of the *distinctive* advertised- and GATT-service-UUID sets — order- and 16/128-bit-form-invariant, and computed from the UUID **set** so a privacy handset's rotating opaque adv payload never feeds them; a later encounter can re-bind by hash) and `product_hint` (device-role guess, e.g. `fast_pair_handset`; **additive to `device_type`**, never changes the transport class). Computed by `ble_ops.le.fingerprint.identity_fingerprint()` / role by `analysis.product_hint.infer_product_hint()`; auto-persisted (columns-only UPDATE — never bumps `last_seen`) when a GATT enumeration writes services (`upsert_services`) and on `db fingerprint <mac> --persist`. Surfaced in `db show` (`Role hint` line) and `db fingerprint`. Indexed on both hashes. |
+
+The database schema is currently at **version 35** (v35 added the `device_field_history` table — append-only, FK-less per-column history of changes to a device's identity columns `{mac, field, old_value, new_value, ts, source}`, replacing C1's `signal_events` ride-along (backfilled); `devices.uuids` also became a **monotonic union** (A.3) — cumulative advertised set, never shrinks, cleared via `db fingerprint --reset-uuids`; read via `get_device_field_history()` / `db field-history`; v34 added `security_maps.service_rollup`, a self-contained per-service encryption-gate rollup; v33 added `devices.preferred_bearer` for the opt-in BLEEP-side per-device bearer preference — honoured on an *auto* `gatt-enum`/`connect`, identity-aware, distinct from BlueZ's `Device1.PreferredBearer`; v32 added `devices.adv_uuid_hash`/`gatt_uuid_hash`/`product_hint` for the durable rotation-invariant UUID-set fingerprint + device-role hint; v31 added `signal_events` for the SIG-6 signal/event envelope log — property-change signals with no `char_history` home, `mac` nullable for adapter-level events; v30 added `le_audio_recon` for LE-Audio Tier-A PACS/ASCS/BASS recon snapshots; v29 added `device_pin_codes` for automatic PIN/passkey reuse; v28 added `honeypot_events` for inbound honeypot-capture persistence; v27 added `security_maps.write_results`; v26 added `adv_reports` PHY/periodic-interval; v25 added `devices.discoverable_mode` for BR/EDR GIAC/LIAC discoverability; v24 added `addr_subtype`/`identity_key` + `identities`; v21–v23 added `hfp_observations`, `media_transports.codec_name`, `audio_captures`).  Earlier: **version 23** (v21 added `hfp_observations` for the HFP/AT-command surface fingerprint; v22 added `media_transports.codec_name` with vendor-codec resolution; v23 added `audio_captures` for per-recording quality).  Earlier: **version 20** (v20 added `devices.enumerated_at` for last-successful GATT recency; v19 added `devices.seen_by` / `devices.enumerated_by` and `adv_reports.adapter` for multi-antenna provenance; survey writes `enumerated_by`/`enumerated_at` only after a successful GATT enumeration. v18 added the `sdp_records.source` provenance column — excluded from change-detection; v17 made `aoi_analysis_history` append-only while `aoi_analysis` remains latest-only; v16 made `sdp_records` append-only/versioned — dropped `UNIQUE(mac, service_record_handle)`, snapshots appended only on content change).  Migrations occur transparently when the schema version changes. For detailed migration history, see the schema version table in [observation_db_schema.md](observation_db_schema.md).
 
 ### Data Integrity (FK Defense Chain)
 
@@ -121,6 +143,10 @@ The database persistence layer includes a self-healing foreign-key defense chain
 - `_ensure_device_exists(cur, mac)` — Performs `INSERT OR IGNORE` to guarantee the parent `devices` row exists before any child-table insert.  Integrated into 8 child-table methods.
 - `_ensure_service_exists(cur, mac, service_uuid)` — Performs `INSERT OR IGNORE` to guarantee the parent `services` row exists before any `characteristics` insert.
 - `upsert_characteristics()` accepts optional `mac` and `service_uuid` kwargs; when supplied, both helpers are called internally, making characteristic inserts self-healing against missing parent rows.
+
+### Startup corruption guard (P3)
+
+On first use, `_init_db()` probes the DB file before opening it for real. If the file is corrupt/unreadable — e.g. `database disk image is malformed` or `file is not a database` after a power loss mid-write — it is **quarantined** (renamed to `<db>.corrupt-<UTC>`, never deleted, so an offline `.recover` is still possible) and a fresh DB is created, so a recon session proceeds instead of hard-crashing at startup. Corruption is matched by message (SQLite's `OperationalError` for a transient *lock* is a `DatabaseError` subclass, so a lock is deliberately **not** treated as corruption and is left to the normal init path).
 
 ## AOI Integration
 
@@ -134,20 +160,20 @@ The database now integrates with the Assets-of-Interest (AoI) module, allowing f
 
 ```bash
 # Import AoI data from files to database
-python -m bleep.cli aoi db import [--address MAC]
+bleep aoi db import [--address MAC]
 
 # Export AoI data from database to files
-python -m bleep.cli aoi db export [--address MAC]
+bleep aoi db export [--address MAC]
 
 # Synchronize database and files (bidirectional). Always syncs ALL devices —
 # --address is ignored for sync (unlike import/export, which honor it).
-python -m bleep.cli aoi db sync
+bleep aoi db sync
 
 # Use database for storage when scanning
-python -m bleep.cli aoi scan targets.json --db-only
+bleep aoi scan targets.json --db-only
 
 # Disable database for a specific operation
-python -m bleep.cli aoi analyze --address 00:11:22:33:44:55 --no-db
+bleep aoi analyze --address 00:11:22:33:44:55 --no-db
 ```
 
 ### Programmatic Access
@@ -445,7 +471,7 @@ except Exception as e:
 
 ## Device Type Classification
 
-BLEEP uses an **evidence-based, stateless classification system** (Schema v6). Classification decisions are based **only** on current device properties and active queries, never on historical database data. This prevents false positives from MAC address collisions. The database schema is currently at **version 20** (see [Schema Versioning](#schema-versioning) section above).
+BLEEP uses an **evidence-based, stateless classification system** (Schema v6). Classification decisions are based **only** on current device properties and active queries, never on historical database data. This prevents false positives from MAC address collisions. The database schema is currently at **version 33** (see [Schema Versioning](#schema-versioning) section above).
 
 | Device Type | Description | Detection Criteria |
 |-------------|-------------|-------------------|
@@ -486,35 +512,35 @@ The `db list` command supports filtering devices by status:
 
 ```bash
 # List only Classic Bluetooth devices (including dual-mode devices)
-python -m bleep.cli db list --status classic
+bleep db list --status classic
 
 # List only BLE devices (including dual-mode devices)
-python -m bleep.cli db list --status ble
+bleep db list --status ble
 
 # Show specific fields including first_seen and last_seen timestamps
-python -m bleep.cli db list --fields mac,name,first_seen,last_seen
+bleep db list --fields mac,name,first_seen,last_seen
 
 # List only dual-mode devices (supporting both Classic and BLE)
-python -m bleep.cli db list --status dual
+bleep db list --status dual
 
 # List only devices with unknown classification
-python -m bleep.cli db list --status unknown
+bleep db list --status unknown
 
 # List only devices with media capabilities
-python -m bleep.cli db list --status media
+bleep db list --status media
 
 # List recently seen devices (last 24 hours)
-python -m bleep.cli db list --status recent
+bleep db list --status recent
 
 # Combine multiple filters with commas
-python -m bleep.cli db list --status recent,ble
+bleep db list --status recent,ble
 
 # Filter by device name (case-insensitive substring). Useful for enumerating every
 # RPA identity of one named device (e.g. a rotating-address host) without merging.
-python -m bleep.cli db list --name DESKTOP-1APRSIB
+bleep db list --name DESKTOP-EXAMPLE
 
 # Paginate; when a page is exactly full, a truncation notice hints at --limit/--offset
-python -m bleep.cli db list --limit 50 --offset 50
+bleep db list --limit 50 --offset 50
 ```
 
 > **Note:** `-d/--device` filtering is client-side only and applies to `scan`, not `db list`.
@@ -527,14 +553,14 @@ the fixed `--status recent` 24-hour filter):
 
 ```bash
 # Devices collected 6–9 Aug 2026 (inclusive of the whole 9th).
-python -m bleep.cli db list --since 2026-08-06 --until 2026-08-09
+bleep db list --since 2026-08-06 --until 2026-08-09
 
 # Choose which timestamp the window applies to:
 #   last (default, indexed) | first | any (observation span overlaps the window)
-python -m bleep.cli db list --since 2026-08-06 --until 2026-08-09 --seen-basis any
+bleep db list --since 2026-08-06 --until 2026-08-09 --seen-basis any
 
 # Dates are interpreted in --tz (default UTC, matching stored naive-UTC timestamps).
-python -m bleep.cli db list --since 2026-08-06 --until 2026-08-09 --tz America/New_York
+bleep db list --since 2026-08-06 --until 2026-08-09 --tz America/New_York
 ```
 
 **Window semantics.** Timestamps are stored as naive-UTC ISO strings (see
@@ -553,9 +579,9 @@ selection as a survey/AoI-ingestable JSON list of `{address,name,device_type,
 first_seen,last_seen}` objects — the `address` key is what `aoi` consumes:
 
 ```bash
-python -m bleep.cli db list --since 2026-08-06 --until 2026-08-09 --status ble \
+bleep db list --since 2026-08-06 --until 2026-08-09 --status ble \
     --export-targets targets.json
-python -m bleep.cli aoi scan targets.json --analyze
+bleep aoi scan targets.json --analyze
 ```
 
 **Batch report (`db report`).** Generate one aggregate security report over the
@@ -568,10 +594,10 @@ given; narrow with `--status`/`--name` instead of dumping everything.
 
 ```bash
 # Markdown report saved under ~/.bleep/aoi/reports/ (or --out PATH).
-python -m bleep.cli db report --since 2026-08-06 --until 2026-08-09 --status ble
+bleep db report --since 2026-08-06 --until 2026-08-09 --status ble
 
 # JSON report to stdout for downstream tooling.
-python -m bleep.cli db report --since 2026-08-06 --until 2026-08-09 --format json --json
+bleep db report --since 2026-08-06 --until 2026-08-09 --format json --json
 ```
 
 **Heuristic identity / RPA collapse (`--group-identity`, `--identity-contrast`).**
@@ -589,10 +615,10 @@ delta is itself the analytical signal.
 
 ```bash
 # Collapsed identity view for a window (list).
-python -m bleep.cli db list --since 2026-08-06 --until 2026-08-09 --group-identity
+bleep db list --since 2026-08-06 --until 2026-08-09 --group-identity
 
 # Report showing BOTH raw and collapsed counts for compare/contrast.
-python -m bleep.cli db report --since 2026-08-06 --until 2026-08-09 --identity-contrast
+bleep db report --since 2026-08-06 --until 2026-08-09 --identity-contrast
 ```
 
 ### Name audit (`--name-audit`, DB-8)
@@ -624,14 +650,14 @@ advertisement reports, full characteristic history, AoI analysis, type evidence)
 
 ```bash
 # Human table + full per-device dumps for real-named devices in the window.
-python -m bleep.cli db list --since 2026-08-06 --until 2026-08-10 --seen-basis any --name-audit
+bleep db list --since 2026-08-06 --until 2026-08-10 --seen-basis any --name-audit
 
 # Machine-readable audit (counts, anomalies, real[].summary + real[].devices full records).
-python -m bleep.cli --json db list --since 2026-08-06 --until 2026-08-10 --seen-basis any \
+bleep --json db list --since 2026-08-06 --until 2026-08-10 --seen-basis any \
     --name-audit --name-detail-limit 0 > name_audit.json
 
 # Append a "## Name Audit" section (buckets + anomalies + real-name summaries) to a report.
-python -m bleep.cli db report --since 2026-08-06 --until 2026-08-10 --seen-basis any \
+bleep db report --since 2026-08-06 --until 2026-08-10 --seen-basis any \
     --status classic --all-in-window --name-audit --out report.md
 ```
 
@@ -694,11 +720,11 @@ prefixes) are intentionally left unresolved rather than misattributed.
 
 ```bash
 # Append "## Reconnaissance Analytics" (SDP inventory + OUI decode + hex patterns).
-python -m bleep.cli db report --since 2026-08-06 --until 2026-08-10 --seen-basis any \
+bleep db report --since 2026-08-06 --until 2026-08-10 --seen-basis any \
     --status classic --all-in-window --recon --out recon_report.md
 
 # Machine-readable recon block (with characteristic-hex analysis).
-python -m bleep.cli --json db report --since 2026-08-06 --until 2026-08-10 --seen-basis any \
+bleep --json db report --since 2026-08-06 --until 2026-08-10 --seen-basis any \
     --all-in-window --recon-detail > recon.json
 ```
 
@@ -711,13 +737,13 @@ The `db timeline` command supports filtering by service and characteristic UUIDs
 
 ```bash
 # Filter by service UUID
-python -m bleep.cli db timeline AA:BB:CC:DD:EE:FF --service 1800
+bleep db timeline AA:BB:CC:DD:EE:FF --service 1800
 
 # Filter by characteristic UUID
-python -m bleep.cli db timeline AA:BB:CC:DD:EE:FF --char 2a00
+bleep db timeline AA:BB:CC:DD:EE:FF --char 2a00
 
 # Limit the number of entries
-python -m bleep.cli db timeline AA:BB:CC:DD:EE:FF --limit 10
+bleep db timeline AA:BB:CC:DD:EE:FF --limit 10
 ```
 
 #### SDP record change view (`db timeline --sdp`)
@@ -726,20 +752,33 @@ Classic SDP record snapshots are stored append-only (schema v16 — a new row is
 appended only when an attribute value changes), so `db timeline --sdp` renders the
 history of a device's SDP records rather than characteristic reads. It prints an
 `[initial]` snapshot per record, then for each later snapshot only the fields that
-changed (attribute values **and** service-record-handle rotation), oldest-first.
+changed (attribute values **and** service-record-handle rotation), oldest-first. Every
+line is tagged with the snapshot's `source` provenance (`src=browse|records|dbus|xml`).
 Add `--uuid` to scope one service class.
 
+Omit the MAC to get an **overview** of every device that has at least one SDP change
+(a logical `(uuid, channel)` service with more than one snapshot), most-changed first.
+With `--format json`, a per-device MAC query returns a **structured diff** (one entry per
+service with its `initial` fields and a list of `{field: {from, to}}` changes) rather than
+the raw snapshot list.
+
 ```bash
+# Overview: which devices have changing SDP records?
+bleep db timeline --sdp
+
 # All SDP record changes for a device
-python -m bleep.cli db timeline AA:BB:CC:DD:EE:FF --sdp
+bleep db timeline AA:BB:CC:DD:EE:FF --sdp
 
 # One service class only (any form: 1101, 0x1101, or full 128-bit)
-python -m bleep.cli db timeline AA:BB:CC:DD:EE:FF --sdp --uuid 1101
+bleep db timeline AA:BB:CC:DD:EE:FF --sdp --uuid 1101
+
+# Structured per-service diff for tooling
+bleep db timeline AA:BB:CC:DD:EE:FF --sdp --format json
 ```
 
-Backed by `get_observed_uuid`-adjacent `get_sdp_timeline(mac, uuid=None, limit=None)`
-in `bleep.core.observations`, which reads the `sdp_records` history ordered by
-`(uuid, channel, ts, id)`.
+Backed by `get_sdp_timeline(mac, uuid=None, limit=None)` (one device's history, ordered by
+`(uuid, channel, ts, id)`) and `get_sdp_timeline_devices(limit=None)` (the no-MAC overview)
+in `bleep.core.observations`, both reading the append-only `sdp_records` table.
 
 ### Observed-UUID catalogue (`db uuids`)
 
@@ -751,16 +790,16 @@ source tables, first/last-seen timestamps, and up to five sample device MACs.
 
 ```bash
 # Full catalogue, most-observed first (JSON with --json / --quiet)
-python -m bleep.cli db uuids
+bleep db uuids
 
 # Everything known about one UUID (any form: 0xFE95, FE95, or full 128-bit)
-python -m bleep.cli db uuids --uuid 0xFE95
+bleep db uuids --uuid 0xFE95
 
 # Promote a vendor/proprietary UUID into the authoritative custom names
-python -m bleep.cli db uuids --uuid 0000FE95-0000-1000-8000-00805F9B34FB --promote "Xiaomi Mi"
+bleep db uuids --uuid 0000FE95-0000-1000-8000-00805F9B34FB --promote "Xiaomi Mi"
 
 # Union the curated non-SIG seed (Nordic UART, Google Fast Pair, …)
-python -m bleep.cli db uuids --seed
+bleep db uuids --seed
 ```
 
 Promotions persist to `~/.bleep/custom_uuids.json` (override with

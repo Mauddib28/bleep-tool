@@ -150,12 +150,11 @@ class Descriptor:  # noqa: N801
                     _sleep(delay)
                 else:
                     break
-            except Exception as exc:  # noqa: BLE001
-                from bleep.core.error_handling import decode_dbus_error
-                if isinstance(exc, dbus.exceptions.DBusException):
-                    err_code = decode_dbus_error(exc)  # type: ignore[arg-type]
-                else:
-                    err_code = _C.RESULT_ERR
+            except Exception:  # noqa: BLE001
+                # T-ENUM-3: a non-DBus read failure must still surface an error code, not a silent
+                # (None, None) that a caller cannot tell apart from a clean empty read. (DBusException
+                # is already handled by the except above, so this path is the genuinely-non-DBus case.)
+                last_err = _C.RESULT_ERR
                 break
             attempt += 1
             if attempt < retries:

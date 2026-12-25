@@ -14,8 +14,7 @@ Current capabilities:
 import os
 import re
 import time
-import sys
-from typing import Dict, List, Tuple, Optional, Any, Union
+from typing import Dict, Tuple, Any, Union
 import hashlib
 
 from bleep.core.log import print_and_log, LOG__GENERAL, LOG__DEBUG
@@ -32,7 +31,6 @@ from bleep.ble_ops.le.ctf import (
 )
 from bleep.ble_ops.le.ctf_discovery import (
     discover_flags,
-    auto_solve_flags,
     generate_flag_visualization
 )
 
@@ -729,8 +727,10 @@ def read_handle(device: Any, handle: int | str) -> str:
     # ------------------------------------------------------------------
     try:
         return read_flag(device, char_name)
-    except Exception:
-        pass  # Fallback paths below
+    except Exception as exc:
+        print_and_log(
+            f"[blectf] read_flag({char_name}) failed; trying fallback read paths: {exc}",
+            LOG__DEBUG)  # Fallback paths below
 
     # ------------------------------------------------------------------
     # 3. Direct handle methods on the device -----------------------------
@@ -740,9 +740,11 @@ def read_handle(device: Any, handle: int | str) -> str:
             return device.read_handle(handle_int)  # type: ignore[arg-type]
         if hasattr(device, "read_by_handle"):
             return device.read_by_handle(handle_int)  # type: ignore[arg-type]
-    except Exception:
+    except Exception as exc:
         # Intentionally fall through to path search
-        pass
+        print_and_log(
+            f"[blectf] read_by_handle(0x{handle_int:x}) failed; falling through to path search: {exc}",
+            LOG__DEBUG)
 
     # ------------------------------------------------------------------
     # 4. Manual path search fallback -------------------------------------
@@ -752,8 +754,9 @@ def read_handle(device: Any, handle: int | str) -> str:
             for char in getattr(service, "characteristics", []):
                 if char.handle == handle_int:
                     return char.read_value()
-    except Exception:
-        pass
+    except Exception as exc:
+        print_and_log(
+            f"[blectf] path-search read for handle 0x{handle_int:x} failed: {exc}", LOG__DEBUG)
 
     # ------------------------------------------------------------------
     # If we reach here, nothing worked
@@ -842,7 +845,7 @@ BLE CTF Mode - Commands:
   auto-solve          Automatically discover and solve all flags
   visualize           Generate a visual representation of flag status
   list                List all available flags
-  quit                Exit the program
+  quit | exit         Exit the program
 """)
 
 def _list_flags():
@@ -852,6 +855,101 @@ def _list_flags():
         desc = CHALLENGE_PATTERNS.get(flag_name, {}).get('description', 'No description')
         print(f"  {flag_name:<10} ({char_name:<10}) - {desc}")
     print()
+
+
+# --- Clean output helpers (presentation only — solver logic lives in ctf_discovery) ----------
+# Per-characteristic status → (mark, human label). The device exposes only an aggregate score,
+# so "no score change" is deliberately labelled "already solved" rather than a failure: the
+# authoritative completion figure is the Score banner, not any single slot.
+_SOLVE_MARKS = {
+    "solved":              ("✓", "newly solved"),
+    "submitted_no_delta":  ("○", "already solved"),
+    "no_flag":             ("○", "no change (already solved / needs external input)"),
+    "deferred":            ("·", "deferred → advanced solver"),
+}
+
+
+def _solve_mark(status):
+    return _SOLVE_MARKS.get(status, ("✗", status or "error"))
+
+
+def _advanced_line(label, res):
+    """One clean line for an advanced-solver result dict (no raw-dict dumps)."""
+    if res.get("solved"):
+        tail = f" (flag {res['flag']})" if res.get("flag") else ""
+        return f"  [{label:<10}] ✓ newly solved via {res.get('method', '?')}{tail}"
+    detail = str(res.get("detail", "")).strip()
+    if res.get("operator_command"):
+        return (f"  [{label:<10}] ⚠ needs privilege — run:  {res['operator_command']}")
+    # "Already solved" = a flag was read + submitted but the score did not move. The native
+    # MTU/BD_ADDR paths report that as before==after with NO 'detail' string (the gatttool /
+    # notify paths say "score unchanged"), so check both forms — otherwise an already-solved
+    # native solver is mislabelled '✗ not solved'.
+    before, after = res.get("before"), res.get("after")
+    already = (isinstance(before, int) and isinstance(after, int) and after <= before) \
+        or ("unchanged" in detail.lower() or "already" in detail.lower())
+    if already:
+        return f"  [{label:<10}] ○ already solved (score unchanged)"
+    return f"  [{label:<10}] ✗ not solved" + (f" — {detail}" if detail else "")
+
+
+def _read_score_via_gatttool(mac):
+    """Read FF01 (score) via gatttool — safe once the advanced phase has released BlueZ's ACL."""
+    import re as _re
+    from bleep.ble_ops.le.ctf_discovery import _read_handle_via_gatttool
+    raw = _read_handle_via_gatttool(mac, 0x002A)   # FF01 Score value handle
+    if raw:
+        m = _re.search(r"(\d+)\s*/\s*20", raw)
+        if m:
+            return int(m.group(1))
+    return None
+
+
+def _completion_banner(score, *, before=None, title="BLE-CTF"):
+    """Print the single, authoritative completion summary for a solve mode."""
+    bar = "─" * 60
+    print_and_log(bar, LOG__GENERAL)
+    if score is None:
+        print_and_log(f" {title}  —  Score: unavailable (could not read FF01)", LOG__GENERAL)
+    else:
+        delta = f"  (+{score - before} this run)" if (before is not None and score > before) else ""
+        status = "✅  ALL 20 FLAGS SOLVED" if score >= 20 else f"⏳  {20 - score} flag(s) remaining"
+        print_and_log(f" {title}  —  Score: {score}/20{delta}    {status}", LOG__GENERAL)
+    print_and_log(bar, LOG__GENERAL)
+
+
+def _run_live_solver(device):
+    """Run the discovery-driven, score-verified CTF solver and print clean per-char results.
+
+    Shared by the CLI ``ctf --solve`` path and the interactive ``auto-solve`` / ``solve-all``
+    verbs so all three use the live engine (:func:`solve_ctf_live`). Returns the results dict
+    (callers read the final score separately for the completion banner).
+    """
+    from bleep.ble_ops.le.ctf_discovery import solve_ctf_live, _score_int, solve_literal_flags
+
+    print_and_log("[*] GATT solve (discovery-driven, score-verified)...", LOG__GENERAL)
+    results = solve_ctf_live(device)
+    # Flag-1 ("Gimme"): a LITERAL from the challenge description (no characteristic to read), so
+    # the read-driven engine never submits it. Submit known literals here while connected
+    # (score-verified; inert if wrong/already-solved). Gated on score<20 so it is skipped at max.
+    if (_score_int(device) or 0) < 20:
+        for flag, ok in solve_literal_flags(device).items():
+            results[f"Flag-1 (literal {flag})"] = {
+                "status": "solved" if ok else "no_flag", "flag": flag}
+
+    tally = {"solved": 0, "submitted_no_delta": 0, "no_flag": 0, "deferred": 0, "error": 0}
+    for name, r in results.items():
+        status = r.get("status", "error")
+        tally[status] = tally.get(status, 0) + 1
+        mark, label = _solve_mark(status)
+        extra = f"  ({r['hint']})" if r.get("hint") else ""
+        print_and_log(f"  [{mark}] {name}: {label}{extra}", LOG__GENERAL)
+    print_and_log(
+        f"  → GATT phase: {tally['solved']} newly solved, "
+        f"{tally['submitted_no_delta'] + tally['no_flag']} already solved / no change, "
+        f"{tally['deferred']} deferred to advanced solvers", LOG__GENERAL)
+    return results
+
 
 def main():
     """Main entry point for BLE CTF mode."""
@@ -1027,7 +1125,7 @@ def main():
                     continue
                     
                 try:
-                    solve_all(device)
+                    _run_live_solver(device)
                 except Exception as e:
                     print_and_log(f"[-] Failed to solve challenges: {e}", LOG__GENERAL)
             
@@ -1048,8 +1146,7 @@ def main():
                     continue
                     
                 try:
-                    print_and_log("[*] Automatically solving all flags...", LOG__GENERAL)
-                    auto_solve_flags(device)
+                    _run_live_solver(device)
                 except Exception as e:
                     print_and_log(f"[-] Auto-solve failed: {e}", LOG__GENERAL)
             
@@ -1085,9 +1182,12 @@ def main():
             print_and_log(f"[-] Error: {e}", LOG__GENERAL)
 
 def run(args, output=None) -> int:
-    import sys
     from bleep.ble_ops.le.ctf import ble_ctf__scan_and_enumeration
-    from bleep.ble_ops.le.ctf_discovery import discover_flags, auto_solve_flags, generate_flag_visualization
+    from bleep.ble_ops.le.ctf_discovery import (
+        discover_flags, generate_flag_visualization,
+        solve_mtu_flag, solve_bdaddr_flag, solve_notify_flag, solve_properties_flag, probe_ctf,
+        solve_with_retry,
+    )
 
     device_mac = args.device
 
@@ -1095,29 +1195,90 @@ def run(args, output=None) -> int:
         return main() or 0
 
     try:
-        print(f"[*] Connecting to BLE CTF device ({device_mac})...")
+        from bleep.ble_ops.le.ctf_discovery import _score_int
+        print_and_log(f"[*] Connecting to BLE CTF device ({device_mac})...", LOG__GENERAL)
         device, _ = ble_ctf__scan_and_enumeration()
-        print(f"[+] Connected to {device_mac}")
+        print_and_log(f"[+] Connected to {device_mac}", LOG__GENERAL)
+
+        solving = bool(args.solve or getattr(args, "advanced", False))
+        before_score = _score_int(device) if solving else None
 
         if args.discover:
-            print("[*] Discovering and analyzing flags...")
+            print_and_log("[*] Discover (read + analyze each flag characteristic)...", LOG__GENERAL)
             discover_flags(device)
+            if not solving:
+                _completion_banner(_score_int(device), title="BLE-CTF discover")
 
         if args.solve:
-            print("[*] Automatically solving flags...")
-            auto_solve_flags(device)
+            # Discovery-driven, score-verified engine (shared with the interactive verbs).
+            _run_live_solver(device)
+
+        if getattr(args, "probe", False):
+            # Enumerate + probe the remaining flags (reads incl. the GAP handle via gatttool,
+            # submits any flag token found, score-verified).
+            print_and_log("[*] Probe (enumerate + submit any readable token)...", LOG__GENERAL)
+            res = probe_ctf(device, mac=device_mac)
+            sc = res.get("_score", {})
+            _completion_banner(sc.get("after"), before=sc.get("before"), title="BLE-CTF probe")
+
+        if solving:
+            # Advanced solvers — the classes the read-driven engine defers: FF13 MTU, FF15/FF16
+            # raw-ATT notify, FF12 BD_ADDR. They own their own connection (and BD_ADDR needs
+            # privileges), so release BlueZ's managed ACL first and degrade gracefully.
+            print_and_log("[*] Advanced solvers (MTU / notify-trigger / split-properties / BD_ADDR)...",
+                          LOG__GENERAL)
+            try:
+                device.disconnect()
+            except Exception:  # noqa: BLE001
+                import subprocess
+                subprocess.run(["bluetoothctl", "disconnect", device_mac],
+                               capture_output=True, timeout=10)
+            import time as _t
+            _t.sleep(2)
+            # Bounded pass-level reconnect-retry (each solver self-connects over raw-ATT, so a
+            # re-invocation is a fresh reconnect — recovers device/link intermittency where a pass
+            # yields no flag token). --solve-passes 1 restores the single-pass behaviour exactly.
+            _passes = max(1, int(getattr(args, "solve_passes", 3)))
+            mtu_res = solve_with_retry(
+                lambda: solve_mtu_flag(device_mac, method=getattr(args, "mtu_method", "auto")),
+                max_passes=_passes, label="MTU")
+            print_and_log(_advanced_line("MTU", mtu_res), LOG__GENERAL)
+            # FF15 notify capture MUST run before BD_ADDR: `btmgmt public-addr` powers the
+            # controller DOWN to attempt the set (and can't succeed on RTL8761BU — 0x0c), which
+            # would leave the adapter DOWN and break this gatttool capture. Run it right after MTU.
+            nt_res = solve_with_retry(
+                lambda: solve_notify_flag(device_mac, method=getattr(args, "notify_method", "auto")),
+                max_passes=_passes, label="NOTIFY")
+            print_and_log(_advanced_line("NOTIFY", nt_res), LOG__GENERAL)
+            # FF16 split flag: read half + triggered-notification half, raw-ATT reassembly.
+            pr_res = solve_with_retry(
+                lambda: solve_properties_flag(device_mac, method=getattr(args, "notify_method", "auto")),
+                max_passes=_passes, label="PROPERTIES")
+            print_and_log(_advanced_line("PROPERTIES", pr_res), LOG__GENERAL)
+            bd_res = solve_bdaddr_flag(device_mac, adapter=getattr(args, "adapter", None) or "hci0",
+                                       method=getattr(args, "bdaddr_method", "auto"))
+            print_and_log(_advanced_line("BD_ADDR", bd_res), LOG__GENERAL)
+
+            # Single authoritative completion summary. BlueZ's ACL is released, so read the final
+            # score over gatttool; fall back to the last advanced 'after' if gatttool is absent.
+            final_score = _read_score_via_gatttool(device_mac)
+            if final_score is None:
+                final_score = max((r.get("after") for r in (mtu_res, bd_res)
+                                   if isinstance(r.get("after"), int)), default=before_score)
+            _completion_banner(final_score, before=before_score)
 
         if args.visualize:
-            print("[*] Generating flag visualization...")
+            print_and_log("[*] Generating flag visualization...", LOG__GENERAL)
             visualization = generate_flag_visualization(device)
-            print(visualization)
+            print_and_log(visualization, LOG__GENERAL)
 
-        if not (args.discover or args.solve or args.visualize):
+        if not (args.discover or args.solve or args.visualize
+                or getattr(args, "advanced", False) or getattr(args, "probe", False)):
             return main() or 0
 
         return 0
     except Exception as e:
-        print(f"[!] BLE CTF error: {e}", file=sys.stderr)
+        print_and_log(f"[!] BLE CTF error: {e}", LOG__GENERAL)
         return 1
 
 

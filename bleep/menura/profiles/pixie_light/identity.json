@@ -1,0 +1,16 @@
+{
+  "bt_name": "IOTBTD9F",
+  "class_of_device": null,
+  "modalias": null,
+  "address_type": "public",
+  "adv": {
+    "service_uuids": ["00005A00-0000-1000-8000-00805F9B34FB"],
+    "service_data": {"00005A00-0000-1000-8000-00805F9B34FB": "65070865f0e32d9f020905010000"},
+    "captured": true,
+    "source": "live BLEEP scan 2026-10-02 (adapter hci0), reference device IOTBTD9F / 08:65:F0:E3:2D:9F — see bleep/menagerie/pixie_light/ORIGIN.md §1.",
+    "note": "Byte-exact captured adv payload. service_data[0x5A00] embeds the device MAC big-endian (bytes 2..7 = 08 65 F0 E3 2D 9F) and leads with magic 0x65. manufacturer_data (company 0x5A00, also magic 0x65) is INTENTIONALLY OMITTED: the ORIGIN capture records it with compacted zero-runs (65 23 25 03 50 F0 00…00 96 00…00 01 … 01 00), so it is not byte-complete — emitting a reconstructed blob would be fabrication. LocalName is sourced from bt_name."
+  },
+  "source": "live BLEEP scan + deep GATT enumeration 2026-10-02 (adapter hci0); reference device IOTBTD9F, MAC 08:65:F0:E3:2D:9F (public). See bleep/menagerie/pixie_light/ORIGIN.md and bleep/docs/menura/profiles/pixie_light.menura_facets.md.",
+  "captured": true,
+  "note": "PixieLight IOTBTD BLE LED-controller family. Captured adv name is 'IOTBTD' + the last MAC octet ('9F'); adv carries SIG company 0x5A00, service UUID 0x5A00, and service_data magic byte 0x65. class_of_device/modalias are BR/EDR fields not exposed by a BLE-only device — left null rather than fabricated."
+}

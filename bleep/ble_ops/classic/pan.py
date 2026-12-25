@@ -28,12 +28,15 @@ from bleep.dbuslayer.network import (
     NetworkMonitor,
     normalize_pan_role,
     pan_role_uuid,
+    describe_netdev,
 )
 from bleep.core.errors import (
     BLEEPError,
     NotSupportedError,
     ProfileUnavailableError,
     InvalidArgumentError,
+    AlreadyConnectedError,
+    OperationInProgressError,
 )
 
 from bleep.bt_ref.constants import (
@@ -196,6 +199,31 @@ def _connect_via_profile(
 # Client operations (Network1)
 # ---------------------------------------------------------------------------
 
+def _already_connected_iface(client: NetworkClient, role: str) -> Optional[str]:
+    """Return the live ``bnepX`` interface if *client* already reports a connected
+    PAN session for *role*, else ``None`` (idempotency helper).
+
+    A device exposes a single ``Network1`` session, so a connected interface whose
+    reported ``UUID`` matches the requested role is that same session and a second
+    ``Network1.Connect`` is redundant. BlueZ answers such a repeat connect with
+    ``org.bluez.Error.Failed: Operation already in progress`` (mapped to a bare
+    :class:`BLEEPError`), observed 2026-10-25 on a stale cross-session link (D-net-6).
+    A session connected under a *different* role is left for BlueZ to arbitrate.
+    ``status()`` is advisory — any failure returns ``None`` so the caller falls back
+    to a normal connect.
+    """
+    try:
+        snap = client.status()
+    except Exception:  # noqa: BLE001 – status is advisory
+        return None
+    if not (snap.get("connected") and snap.get("interface")):
+        return None
+    cur = str(snap.get("uuid") or "").upper()
+    if cur and cur != pan_role_uuid(role).upper():
+        return None
+    return str(snap["interface"]) if cur else None
+
+
 def connect(
     mac_address: str,
     role: str = "nap",
@@ -233,21 +261,52 @@ def connect(
         )
 
     client = NetworkClient(mac_address, adapter=adapter)
-    try:
-        iface = client.connect(role)
-    except NotSupportedError:
-        if not profile_fallback:
-            raise
-        iface = _connect_via_profile(
-            mac_address, role, adapter=adapter, client=client
+
+    # Idempotency (D-net-6): if this peer already has a connected session for the
+    # requested role, return that interface instead of letting a repeat connect
+    # raise "Operation already in progress".
+    iface = _already_connected_iface(client, role)
+    if iface is not None:
+        print_and_log(
+            f"[PAN] {mac_address} already connected as {role} – interface {iface}",
+            LOG__GENERAL,
         )
-    print_and_log(f"[PAN] Connected – interface {iface}", LOG__GENERAL)
+    else:
+        try:
+            iface = client.connect(role)
+        except NotSupportedError:
+            if not profile_fallback:
+                raise
+            iface = _connect_via_profile(
+                mac_address, role, adapter=adapter, client=client
+            )
+        except BLEEPError as exc:
+            # A connect that lost the race (a session came up between the status
+            # check and the call) surfaces as already-connected / in-progress; resolve
+            # it to the live interface. Anything else propagates unchanged.
+            text = str(exc).lower()
+            transient = (
+                isinstance(exc, (AlreadyConnectedError, OperationInProgressError))
+                or "already in progress" in text
+                or "already connected" in text
+            )
+            resolved = _already_connected_iface(client, role) if transient else None
+            if resolved is None:
+                raise
+            iface = resolved
+            print_and_log(
+                f"[PAN] Connect reported '{exc}'; already connected – interface {iface}",
+                LOG__GENERAL,
+            )
+        print_and_log(f"[PAN] Connected – interface {iface}", LOG__GENERAL)
 
     if _obs:
         try:
             _obs.upsert_pan_access(mac_address, role, "connect", iface)
-        except Exception:
-            pass
+        except Exception as exc:
+            print_and_log(
+                f"[pan] {mac_address}: PAN-access observation write failed "
+                f"(connection not recorded in DB): {exc}", LOG__DEBUG)
 
     return iface
 
@@ -276,10 +335,18 @@ def status(
     *,
     adapter: str = ADAPTER_NAME,
 ) -> Dict[str, Any]:
-    """Return the current Network1 property snapshot for a device."""
+    """Return the current Network1 property snapshot for a device.
+
+    Enriched (E4) with a read-only ``netdev`` snapshot of the ``bnepX`` kernel
+    interface when Network1 reports one, so callers see the operational state
+    (up/down, bridge enslavement, MTU) that the D-Bus properties alone omit.
+    ``netdev`` is ``None`` when there is no interface.
+    """
     mac_address = mac_address.strip().upper()
     client = NetworkClient(mac_address, adapter=adapter)
-    return client.status()
+    snap = client.status()
+    snap["netdev"] = describe_netdev(snap.get("interface"))
+    return snap
 
 
 def monitor(
@@ -318,6 +385,70 @@ def monitor(
 # Server operations (NetworkServer1)
 # ---------------------------------------------------------------------------
 
+def _is_already_exists(exc: BaseException) -> bool:
+    """True if *exc* is BlueZ's ``NetworkServer1`` ``AlreadyExists`` for a role/bridge.
+
+    BlueZ's ``profiles/network/server.c`` ``register_server`` raises
+    ``org.bluez.Error.AlreadyExists`` when the role's per-adapter server slot is
+    already recorded as served (``if (ns->record_id)`` → ``btd_error_already_exists``,
+    server.c:550-551). :func:`bleep.core.errors.map_dbus_error` has no dedicated
+    subclass for it, so it arrives as a bare :class:`BLEEPError` whose message carries
+    the D-Bus name — hence the text match on both the dotted name and the human phrasing.
+    """
+    text = str(exc).lower()
+    return "alreadyexists" in text or "already exists" in text
+
+
+def _register_clearing_stale(server: NetworkServer, role: str, bridge: str) -> None:
+    """Register *role* → *bridge*, clearing an existing registration of that role first.
+
+    BlueZ keys a PAN registration by **(adapter, role UUID)** — one ``network_server``
+    slot per role, shared across every D-Bus client, not per-owner
+    (``find_server_by_uuid``). ``register_server`` sets that slot and adds a disconnect
+    watch on the *calling* sender, so a **dead** registrant's slot is auto-dropped and a
+    crashed prior BLEEP process strands nothing (server.c:534-568). A registration that
+    is still held — by an earlier in-process :class:`NetworkServer` that leaked (every
+    one shares dbus-python's single cached system-bus connection), or by a separate live
+    process on the same adapter+role — keeps ``record_id`` set, so a fresh ``Register``
+    fails with ``AlreadyExists`` (D-net-7).
+
+    On that error we issue a best-effort ``Unregister(role)`` and retry once.
+    ``unregister_server`` does **not** check the caller's ownership (server.c:571-596),
+    so it clears the per-role slot regardless of who registered it — live-confirmed
+    2026-10-26: a second process cleared a first process's NAP and took over. The retry
+    therefore almost always succeeds; the actionable-hint fallback below fires only if
+    the clear itself is refused or another registrant wins a re-registration race.
+    """
+    try:
+        server.register(role, bridge)
+        return
+    except BLEEPError as exc:
+        if not _is_already_exists(exc):
+            raise
+        print_and_log(
+            f"[PAN] Register(role={role}, bridge={bridge}) returned AlreadyExists; "
+            f"clearing the existing registration of this role and retrying once",
+            LOG__GENERAL,
+        )
+        try:
+            server.unregister(role)
+        except Exception as clr:  # noqa: BLE001 – stale-clear is best-effort
+            print_and_log(
+                f"[PAN] stale-clear Unregister(role={role}) no-op: {clr}", LOG__DEBUG
+            )
+    try:
+        server.register(role, bridge)
+    except BLEEPError as exc:
+        if _is_already_exists(exc):
+            raise BLEEPError(
+                f"PAN role {role} still AlreadyExists after a stale-clear retry "
+                f"(bridge={bridge}) — the clear was refused or another registrant won a "
+                f"re-registration race. Stop the other holder (pkill -f server-reg / "
+                f"pkill -f myrmecocystus), restart bluetooth, or serve a different role."
+            ) from exc
+        raise
+
+
 def register_server(
     role: str = "nap",
     bridge: str = "pan0",
@@ -328,7 +459,7 @@ def register_server(
     role = normalize_pan_role(role)
     print_and_log(f"[PAN] Registering server role={role} bridge={bridge}", LOG__GENERAL)
     server = NetworkServer(adapter=adapter)
-    server.register(role, bridge)
+    _register_clearing_stale(server, role, bridge)
     print_and_log(f"[PAN] Server registered (role={role}, bridge={bridge})", LOG__GENERAL)
 
 
@@ -400,7 +531,7 @@ def register_servers(
     server = NetworkServer(adapter=adapter)
     try:
         for role in norm:
-            server.register(role, bridge)
+            _register_clearing_stale(server, role, bridge)
             print_and_log(
                 f"[PAN] Server registered (role={role}, bridge={bridge})",
                 LOG__GENERAL,
@@ -617,10 +748,15 @@ def find_network_devices(
         }
         if has_iface:
             net = ifaces.get(NETWORK_INTERFACE, {})
+            iface_name = str(net["Interface"]) if net.get("Interface") else None
             entry["network_status"] = {
                 "connected": bool(net.get("Connected", False)),
-                "interface": str(net["Interface"]) if net.get("Interface") else None,
+                "interface": iface_name,
                 "uuid": str(net["UUID"]) if net.get("UUID") else None,
             }
+            # E4: read-only kernel-netdev snapshot of the bnepX iface, as a sibling
+            # of network_status (keeps the network_status shape stable). None when
+            # no interface is currently attached.
+            entry["netdev"] = describe_netdev(iface_name)
         devices.append(entry)
     return devices

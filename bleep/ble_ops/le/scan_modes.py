@@ -23,12 +23,11 @@ from typing import Dict, List, Tuple
 import dbus
 
 from bleep.core import errors
-from bleep.core.log import print_and_log, LOG__GENERAL, LOG__DEBUG
+from bleep.core.log import print_and_log, LOG__GENERAL, LOG__DEBUG, logging__enumeration_timeline
 from bleep.dbuslayer.device_le import (
     system_dbus__bluez_device__low_energy as LEDevice,
 )
 from bleep.dbuslayer.adapter import system_dbus__bluez_adapter as Adapter
-from bleep.dbuslayer.characteristic import Characteristic
 from bleep.ble_ops.le.connect import (
     connect_and_enumerate__bluetooth__low_energy as _connect_enum,
 )
@@ -130,7 +129,7 @@ def _pokey_deep_read(device) -> None:
     maximum information from the GATT database at the cost of time.
     """
     error_count = 0
-    print_and_log("[*] Performing deep enumeration of characteristics...", LOG__GENERAL)
+    logging__enumeration_timeline("[*] Performing deep enumeration of characteristics...")
 
     for service in device._services:
         for char in service.characteristics:
@@ -387,8 +386,16 @@ def bruteforce_scan_and_connect(
     start_handle: int = 0x0001,
     end_handle: int = 0xFFFF,
     adapter_name: str | None = None,
+    *,
+    read_sweep: bool = False,
 ) -> Tuple[LEDevice, Dict[int, str], Dict[str, List[str]], Dict[str, List[str]]]:
-    """Exhaustive characteristic testing trying all possible handle values.
+    """Loudest LE mode: full (pokey) enumeration + optional read-availability sweep.
+
+    The faithful attribute landscape — every characteristic (incl. write-only /
+    notify / indicate), its properties, and its descriptors (incl. CCCD) — is
+    captured by the pokey enumeration (``dbuslayer/device_le.py``). This function
+    therefore no longer fabricates characteristics at synthetic handle paths: the
+    former per-handle loop was dead code and invented null-UUID entries (F5).
 
     Parameters
     ----------
@@ -396,10 +403,14 @@ def bruteforce_scan_and_connect(
         Bluetooth MAC address ("AA:BB:CC:DD:EE:FF").  Case-insensitive.
     landmine_mapping / security_mapping : dict | None
         Legacy parameters kept for compatibility.
-    start_handle : int
-        First handle value to probe (default ``0x0001``).
-    end_handle : int
-        Last handle value to probe (default ``0xFFFF``).
+    start_handle / end_handle : int
+        Requested handle window (reported with the read sweep). Reading handles
+        BlueZ never enumerates — the unadvertised landscape — requires raw-ATT
+        GATT discovery, tracked as B-Ext.
+    read_sweep : bool
+        When True, bulk-read every *readable* enumerated characteristic
+        (``brute_read_all``) as a value-availability report, attached as
+        ``device.read_sweep_results`` and kept out of the GATT mapping/DB.
 
     Returns
     -------
@@ -408,7 +419,8 @@ def bruteforce_scan_and_connect(
     """
     print_and_log(f"[*] bruteforce_scan_and_connect::target = {target_bt_addr}", LOG__DEBUG)
     print_and_log(
-        "[*] Using bruteforce mode - attempting all possible handles regardless of permissions",
+        "[*] Using bruteforce mode - full enumeration"
+        + (" + read-availability sweep" if read_sweep else ""),
         LOG__GENERAL,
     )
 
@@ -417,108 +429,31 @@ def bruteforce_scan_and_connect(
         adapter_name=adapter_name,
     )
 
-    print_and_log(
-        f"[*] Starting bruteforce handle scan from 0x{start_handle:04x} to 0x{end_handle:04x}",
-        LOG__GENERAL,
-    )
-
-    bruteforce_discovered: Dict[int, str] = {}
-    bruteforce_errors: Dict[int, str] = {}
-    known_handles = set(mapping.keys())
-
-    if end_handle > 0x00FF and end_handle == 0xFFFF:
-        end_handle = 0x00FF
-        print_and_log("[*] Limiting handle range to 0x00FF for reasonable scan time", LOG__GENERAL)
-
-    total_handles = end_handle - start_handle + 1
-    check_increment = max(1, total_handles // 100)
-
-    for handle in range(start_handle, end_handle + 1):
-        if handle % check_increment == 0:
-            progress = ((handle - start_handle) / total_handles) * 100
+    # F5: the former per-handle synthetic-Characteristic sweep fabricated
+    # null-UUID characteristics at made-up object paths and was dead code (it
+    # passed a service where a bus is required, so every construction threw and
+    # was swallowed). The faithful attribute set — incl. write-only / notify /
+    # indicate chars and descriptors (CCCD) — is already captured by the pokey
+    # enumeration above, so nothing is fabricated here. Reading handles BlueZ
+    # never enumerates (the unadvertised landscape) requires raw-ATT GATT
+    # discovery and is tracked as B-Ext.
+    if read_sweep:
+        # Opt-in read-availability recon: bulk-read every *readable* enumerated
+        # characteristic. A value-availability report, NOT a claim about the full
+        # attribute set (non-readable chars are faithfully typed by their
+        # properties above). Reuses brute_read_all; kept separate from the GATT
+        # mapping and never persisted as characteristics.
+        try:
+            from bleep.ble_ops.le.brute import brute_read_all
+            sweep = brute_read_all(device)
+            device.read_sweep_results = sweep
             print_and_log(
-                f"[*] Bruteforce progress: {progress:.1f}% (handle 0x{handle:04x})",
+                f"[+] Read-availability sweep: {len(sweep)} readable characteristic(s) "
+                f"(window 0x{start_handle:04x}-0x{end_handle:04x}; advertised bearer).",
                 LOG__GENERAL,
             )
-
-        if handle in known_handles:
-            continue
-
-        try:
-            for service in device._services:
-                try:
-                    temp_char = Characteristic(
-                        service,
-                        f"{service.path}/char{handle:04x}",
-                        "00000000-0000-0000-0000-000000000000",
-                    )
-                    temp_char.handle = handle
-
-                    value = temp_char.read_value(timeout=5)
-
-                    print_and_log(
-                        f"[+] Bruteforce discovered readable handle 0x{handle:04x}: {value.hex()}",
-                        LOG__GENERAL,
-                    )
-                    bruteforce_discovered[handle] = f"unknown-{handle:04x}"
-
-                    try:
-                        for test_value, flags in [
-                            (bytes([0x00]), {}),
-                            (bytes([0x01]), {}),
-                            (bytes([handle & 0xFF]), {}),
-                            (bytes([0x00]), {"type": "command"}),
-                            (bytes([0x01]), {"type": "request"}),
-                        ]:
-                            temp_char.write_value(test_value, flags)
-                            print_and_log(
-                                f"[+] Successfully wrote {test_value.hex()} to handle 0x{handle:04x}",
-                                LOG__DEBUG,
-                            )
-                    except Exception as exc:
-                        if isinstance(exc, dbus.exceptions.DBusException):
-                            print_and_log(
-                                f"[-] Handle 0x{handle:04x} not writable: "
-                                f"{exc.get_dbus_name()}: {exc.get_dbus_message() or ''}",
-                                LOG__DEBUG,
-                            )
-                        else:
-                            print_and_log(
-                                f"[-] Handle 0x{handle:04x} not writable: {exc}",
-                                LOG__DEBUG,
-                            )
-
-                    break
-                except Exception:
-                    continue
-        except Exception as exc:
-            error_type = type(exc).__name__
-            error_msg = (
-                exc.get_dbus_message() or str(exc)
-                if isinstance(exc, dbus.exceptions.DBusException)
-                else str(exc)
-            )
-            bruteforce_errors[handle] = f"{error_type}: {error_msg}"
-
-            if not (
-                isinstance(exc, errors.PermissionDeniedError)
-                or "NotPermitted" in error_msg
-                or "NotAuthorized" in error_msg
-            ):
-                print_and_log(
-                    f"[-] Handle 0x{handle:04x} error: {error_msg}", LOG__DEBUG,
-                )
-
-    mapping.update(bruteforce_discovered)
-
-    for handle, uuid in bruteforce_discovered.items():
-        mine_map[uuid] = ["read"]
-        perm_map[uuid] = ["read"]
-
-    print_and_log(
-        f"[+] Bruteforce scan complete. Discovered {len(bruteforce_discovered)} additional handles",
-        LOG__GENERAL,
-    )
+        except Exception as exc:  # noqa: BLE001 — recon must never break enumeration
+            print_and_log(f"[-] Read-availability sweep failed (continuing): {exc}", LOG__DEBUG)
 
     _classify_device(device, "bruteforce")
     return device, mapping, mine_map, perm_map

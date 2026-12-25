@@ -66,41 +66,96 @@ class system_dbus__bluez_device__classic:
     # ---------------------------------------------------------------------
     # Pairing & Trust Management
     # ---------------------------------------------------------------------
-    def pair(self, timeout: int = 30) -> bool:
+    @staticmethod
+    def _is_transient_pair_error(mapped, raw_msg: str) -> bool:
+        """FW4: classify a pairing failure as *transient* (worth retrying with backoff).
+
+        Delegates to the shared :func:`bleep.dbuslayer.pair_retry.is_transient_pair_error` (WI-5),
+        which both the sync primitive and the async agent path share. Kept as a re-export so
+        existing callers of ``_is_transient_pair_error`` are unchanged."""
+        from bleep.dbuslayer.pair_retry import is_transient_pair_error
+        return is_transient_pair_error(mapped, raw_msg)
+
+    def pair(self, timeout: int = 30, retry: "int | None" = None, backoff_cap: float = 4.0) -> bool:
         """Pair with the device.
-        
+
         Parameters
         ----------
         timeout : int, optional
             Seconds to wait for pairing to complete, by default 30
-            
+        retry : int, optional
+            Maximum pairing attempts. ``None`` (default) resolves to the active operator
+            selection (WI-1, ``--pair-retries``/``--quick-pair``; default 3). FW4: a **transient**
+            failure
+            (operation-in-progress / busy / page-timeout / connection-abort) is retried with
+            exponential back-off (0.5, 1.0, 2.0 … seconds, capped at ``backoff_cap``); a
+            **permanent** failure (authentication rejected, already paired, not supported)
+            fails fast on the first attempt.
+        backoff_cap : float, optional
+            Upper bound on the back-off delay in seconds, by default 4.0.
+
         Returns
         -------
         bool
             True if pairing was successful
-            
+
         Raises
         ------
         BLEEPError
-            If pairing fails
+            If pairing fails (the last failure is propagated once retries are exhausted)
         """
+        if retry is None:                              # WI-1: operator-selected default (or 3)
+            from bleep.core import pairing_opts
+            retry = pairing_opts.pair_retries()
         print_and_log(f"[*] Attempting to pair with {self.mac_address}", LOG__USER)
-        try:
-            self._device_iface.Pair(timeout=dbus.UInt32(timeout))
-            print_and_log(f"[+] Successfully paired with {self.mac_address}", LOG__GENERAL)
-            return True
-        except dbus.exceptions.DBusException as e:
-            error_name = e.get_dbus_name() or "unknown"
-            error_msg = e.get_dbus_message() or ""
-            error_str = f"{error_name}: {error_msg}" if error_msg else error_name
-            print_and_log(
-                f"[-] Pairing failed: method=Pair, device_path={self._device_path}, "
-                f"adapter={self.adapter_name}, error={error_str}",
-                LOG__GENERAL,
-            )
-            # Ensure mapped exception preserves D-Bus message text
-            mapped_error = map_dbus_error(e)
-            raise mapped_error
+        attempt = 0
+        while True:
+            attempt += 1
+            try:
+                self._device_iface.Pair(timeout=dbus.UInt32(timeout))
+                print_and_log(f"[+] Successfully paired with {self.mac_address}", LOG__GENERAL)
+                return True
+            except dbus.exceptions.DBusException as e:
+                error_name = e.get_dbus_name() or "unknown"
+                error_msg = e.get_dbus_message() or ""
+                error_str = f"{error_name}: {error_msg}" if error_msg else error_name
+                mapped_error = map_dbus_error(e)
+                if attempt < retry and self._is_transient_pair_error(mapped_error, error_msg):
+                    delay = min(0.5 * (2 ** (attempt - 1)), backoff_cap)  # FW4 exp back-off
+                    print_and_log(
+                        f"[*] Transient pairing failure ({error_str}); retrying "
+                        f"(attempt {attempt + 1}/{retry}) after {delay:.1f}s back-off",
+                        LOG__DEBUG,
+                    )
+                    time.sleep(delay)
+                    continue
+                # AlreadyExists + the device really is paired == success, not a
+                # failure. Two ways to reach this: (a) a *retried* Pair() after the
+                # earlier attempt's bond finished in the background; (b) a stale
+                # bond that could not be removed before a --reset re-pair, so the
+                # *first* Pair() reports AlreadyExists over a still-valid bond
+                # (remove_stale_bond logs that removal failure at GENERAL, so this
+                # is graceful, not silent). Confirm with is_paired() either way.
+                if "already exists" in error_msg.lower():
+                    try:
+                        if self.is_paired():
+                            print_and_log(
+                                f"[+] {self.mac_address} already bonded (AlreadyExists over a "
+                                f"valid bond) — treating as paired",
+                                LOG__GENERAL)
+                            return True
+                    except Exception as exc:  # noqa: BLE001 — fall through to the normal failure
+                        print_and_log(
+                            f"[device_classic] {self.mac_address}: AlreadyExists bonded-check "
+                            f"failed; falling through to normal pairing-failure path: {exc}",
+                            LOG__DEBUG)
+                print_and_log(
+                    f"[-] Pairing failed: method=Pair, device_path={self._device_path}, "
+                    f"adapter={self.adapter_name}, error={error_str}",
+                    LOG__GENERAL,
+                )
+                # Ensure mapped exception preserves D-Bus message text
+                raise mapped_error
             
     def set_trusted(self, trusted: bool = True) -> bool:
         """Set the device as trusted or untrusted.
@@ -156,18 +211,12 @@ class system_dbus__bluez_device__classic:
         except dbus.exceptions.DBusException as e:
             raise map_dbus_error(e)
 
-    def is_connected(self) -> bool:
-        """Check whether the device is currently connected."""
-        try:
-            return bool(self._props_iface.Get(DEVICE_INTERFACE, "Connected"))
-        except dbus.exceptions.DBusException as e:
-            raise map_dbus_error(e)
-
     # ---------------------------------------------------------------------
     # Connection Management
     # ---------------------------------------------------------------------
     def connect(self, retry: int = 3, wait_timeout: float = 10.0,
-                force_disconnect: bool = False) -> bool:
+                force_disconnect: bool = False,
+                profile_fallback: "bool | None" = None) -> bool:
         """Connect to the device.
         
         Parameters
@@ -205,6 +254,9 @@ class system_dbus__bluez_device__classic:
                 LOG__DEBUG
             )
         
+        if profile_fallback is None:                   # WI-2: operator-selected (default True)
+            from bleep.core import pairing_opts
+            profile_fallback = pairing_opts.profile_fallback_enabled()
         print_and_log(f"[*] Attempting connection to {self.mac_address}", LOG__USER)
         self._connect_retry_attempt = 0
         self._attach_property_signal()
@@ -235,7 +287,7 @@ class system_dbus__bluez_device__classic:
                     time.sleep(0.1)
                     waited += 0.1
                     
-                print_and_log(f"[-] Connection timed out", LOG__DEBUG)
+                print_and_log("[-] Connection timed out", LOG__DEBUG)
                 
             except dbus.exceptions.DBusException as e:
                 error_name = e.get_dbus_name() or "unknown"
@@ -247,11 +299,51 @@ class system_dbus__bluez_device__classic:
                     LOG__DEBUG,
                 )
                 if self._connect_retry_attempt >= retry:
+                    # F1: before giving up, fall back to per-profile ConnectProfile() —
+                    # some devices refuse the blanket Connect() but accept an individual
+                    # profile, which brings the ACL up. WI-2: skippable via --no-profile-fallback.
+                    if profile_fallback and self._try_profile_fallback(wait_timeout):
+                        return True
                     error = map_dbus_error(e)
                     raise ConnectionError(self.mac_address, str(error))
-                    
+
+        # Connect() returned without raising but the ACL never came up within the
+        # window — F1: same per-profile fallback before reporting failure (WI-2 gated).
+        return self._try_profile_fallback(wait_timeout) if profile_fallback else False
+
+    def _try_profile_fallback(self, wait_timeout: float = 10.0) -> bool:
+        """F1: after ``Device1.Connect()`` fails, try ``ConnectProfile()`` for each
+        advertised profile UUID and report success if any brings the ACL up.
+
+        Some peers reject the blanket ``Connect()`` (which asks BlueZ to connect *all*
+        profiles) but accept an individual profile. Best-effort: a per-profile error is
+        logged and the next UUID is tried; returns True as soon as the device is connected,
+        else False (the caller then reports the original failure)."""
+        uuids = self.get_supported_profiles()
+        if not uuids:
+            return False
+        print_and_log(
+            f"[*] Connect() failed; trying per-profile fallback for {self.mac_address} "
+            f"({len(uuids)} profile(s))", LOG__DEBUG)
+        for uuid in uuids:
+            try:
+                self.connect_profile(uuid)
+            except Exception as exc:  # noqa: BLE001 — try the next profile
+                print_and_log(f"[-] profile {uuid} fallback failed: {exc}", LOG__DEBUG)
+                continue
+            try:
+                if self.is_connected():
+                    print_and_log(
+                        f"[+] Connected to {self.mac_address} via profile {uuid} "
+                        f"(F1 fallback)", LOG__GENERAL)
+                    self._update_profiles()
+                    return True
+            except Exception as exc:  # noqa: BLE001 — connection-state read is best-effort
+                print_and_log(
+                    f"[device_classic] {self.mac_address}: post-connect connection-state read "
+                    f"failed (connected profiles may be under-reported): {exc}", LOG__DEBUG)
         return False
-        
+
     def disconnect(self) -> bool:
         """Disconnect from the device.
         
@@ -281,7 +373,7 @@ class system_dbus__bluez_device__classic:
                     time.sleep(0.1)
                     waited += 0.1
                     
-                print_and_log(f"[-] Disconnection timed out", LOG__DEBUG)
+                print_and_log("[-] Disconnection timed out", LOG__DEBUG)
                 return False
             else:
                 print_and_log(f"[*] Device {self.mac_address} already disconnected", LOG__DEBUG)
@@ -459,8 +551,10 @@ class system_dbus__bluez_device__classic:
             vendor = self._props_iface.Get(DEVICE_INTERFACE, "Vendor")
             if vendor is not None:
                 return int(vendor)
-        except (dbus.exceptions.DBusException, KeyError, ValueError):
-            pass
+        except (dbus.exceptions.DBusException, KeyError, ValueError) as exc:
+            print_and_log(
+                f"[device_classic] {self.mac_address}: Vendor property read failed; "
+                f"falling back to Modalias parse: {exc}", LOG__DEBUG)
         
         # Fallback: parse from Modalias (format: "bluetooth:v000Ap0000d0000")
         modalias = self.get_modalias()
@@ -489,8 +583,10 @@ class system_dbus__bluez_device__classic:
             product = self._props_iface.Get(DEVICE_INTERFACE, "Product")
             if product is not None:
                 return int(product)
-        except (dbus.exceptions.DBusException, KeyError, ValueError):
-            pass
+        except (dbus.exceptions.DBusException, KeyError, ValueError) as exc:
+            print_and_log(
+                f"[device_classic] {self.mac_address}: Product property read failed; "
+                f"falling back to Modalias parse: {exc}", LOG__DEBUG)
         
         # Fallback: parse from Modalias (format: "bluetooth:v000Ap0000d0000")
         modalias = self.get_modalias()
@@ -519,8 +615,10 @@ class system_dbus__bluez_device__classic:
             version = self._props_iface.Get(DEVICE_INTERFACE, "Version")
             if version is not None:
                 return int(version)
-        except (dbus.exceptions.DBusException, KeyError, ValueError):
-            pass
+        except (dbus.exceptions.DBusException, KeyError, ValueError) as exc:
+            print_and_log(
+                f"[device_classic] {self.mac_address}: Version property read failed; "
+                f"falling back to Modalias parse: {exc}", LOG__DEBUG)
         
         # Fallback: parse from Modalias (format: "bluetooth:v000Ap0000d0000")
         modalias = self.get_modalias()
@@ -562,20 +660,26 @@ class system_dbus__bluez_device__classic:
             # Try Vendor property
             try:
                 info["raw_properties"]["Vendor"] = self._props_iface.Get(DEVICE_INTERFACE, "Vendor")
-            except (dbus.exceptions.DBusException, KeyError):
-                pass
+            except (dbus.exceptions.DBusException, KeyError) as exc:
+                print_and_log(
+                    f"[device_classic] {self.mac_address}: raw Vendor property read failed "
+                    f"(omitted from raw_properties): {exc}", LOG__DEBUG)
             
             # Try Product property
             try:
                 info["raw_properties"]["Product"] = self._props_iface.Get(DEVICE_INTERFACE, "Product")
-            except (dbus.exceptions.DBusException, KeyError):
-                pass
+            except (dbus.exceptions.DBusException, KeyError) as exc:
+                print_and_log(
+                    f"[device_classic] {self.mac_address}: raw Product property read failed "
+                    f"(omitted from raw_properties): {exc}", LOG__DEBUG)
             
             # Try Version property
             try:
                 info["raw_properties"]["Version"] = self._props_iface.Get(DEVICE_INTERFACE, "Version")
-            except (dbus.exceptions.DBusException, KeyError):
-                pass
+            except (dbus.exceptions.DBusException, KeyError) as exc:
+                print_and_log(
+                    f"[device_classic] {self.mac_address}: raw Version property read failed "
+                    f"(omitted from raw_properties): {exc}", LOG__DEBUG)
         except Exception as _e:
             print_and_log(f"[DEBUG] Raw property collection error: {_e}", LOG__DEBUG)
         
@@ -643,8 +747,10 @@ class system_dbus__bluez_device__classic:
                         audio_connected = self._props_iface.Get(DEVICE_INTERFACE, "Connected")
                         if audio_connected:
                             self._connected_profiles.append(A2DP_SINK_UUID)
-                    except (dbus.exceptions.DBusException, KeyError):
-                        pass
+                    except (dbus.exceptions.DBusException, KeyError) as exc:
+                        print_and_log(
+                            f"[device_classic] {self.mac_address}: A2DP Connected-state read "
+                            f"failed (sink profile may be omitted): {exc}", LOG__DEBUG)
                         
                 # HFP Hands-Free profile
                 if HFP_HANDS_FREE_UUID in self._supported_profiles:
@@ -653,8 +759,10 @@ class system_dbus__bluez_device__classic:
                         hfp_connected = self._props_iface.Get(DEVICE_INTERFACE, "Connected")
                         if hfp_connected:
                             self._connected_profiles.append(HFP_HANDS_FREE_UUID)
-                    except (dbus.exceptions.DBusException, KeyError):
-                        pass
+                    except (dbus.exceptions.DBusException, KeyError) as exc:
+                        print_and_log(
+                            f"[device_classic] {self.mac_address}: HFP Connected-state read "
+                            f"failed (hands-free profile may be omitted): {exc}", LOG__DEBUG)
                         
         except (dbus.exceptions.DBusException, KeyError) as e:
             if isinstance(e, dbus.exceptions.DBusException):
@@ -767,7 +875,7 @@ class system_dbus__bluez_device__classic:
                 time.sleep(0.5)
                 waited += 0.5
                 
-            print_and_log(f"[-] Profile connection timed out", LOG__DEBUG)
+            print_and_log("[-] Profile connection timed out", LOG__DEBUG)
             return False
             
         except dbus.exceptions.DBusException as e:
@@ -810,7 +918,7 @@ class system_dbus__bluez_device__classic:
                 time.sleep(0.5)
                 waited += 0.5
                 
-            print_and_log(f"[-] Profile disconnection timed out", LOG__DEBUG)
+            print_and_log("[-] Profile disconnection timed out", LOG__DEBUG)
             return False
             
         except dbus.exceptions.DBusException as e:
@@ -872,28 +980,34 @@ class system_dbus__bluez_device__classic:
         except (dbus.exceptions.DBusException, KeyError):
             info["legacy_pairing"] = None
 
-        # BZ-14a: AdminPolicyStatus1.IsAffectedByPolicy (experimental)
-        try:
-            info["is_affected_by_policy"] = bool(
-                self._props_iface.Get(ADMIN_POLICY_STATUS_INTERFACE, "IsAffectedByPolicy")
-            )
-        except (dbus.exceptions.DBusException, KeyError):
-            info["is_affected_by_policy"] = None
+        # BZ-14a: AdminPolicyStatus1.IsAffectedByPolicy (experimental) — T1-8: gate on the
+        # capability (cached introspect) before the read; try/except stays as the backstop.
+        from bleep.core import compat as _compat
+        info["is_affected_by_policy"] = None
+        if _compat.supports("admin_policy", adapter=self.adapter_name):
+            try:
+                info["is_affected_by_policy"] = bool(
+                    self._props_iface.Get(ADMIN_POLICY_STATUS_INTERFACE, "IsAffectedByPolicy")
+                )
+            except (dbus.exceptions.DBusException, KeyError):
+                info["is_affected_by_policy"] = None
 
-        # BZ-16a: Bearer.BREDR1 per-transport properties (experimental)
-        bearer_bredr: dict[str, Any] = {}
-        try:
-            bearer_bredr["paired"] = bool(
-                self._props_iface.Get(BEARER_BREDR_INTERFACE, "Paired")
-            )
-            bearer_bredr["bonded"] = bool(
-                self._props_iface.Get(BEARER_BREDR_INTERFACE, "Bonded")
-            )
-            bearer_bredr["connected"] = bool(
-                self._props_iface.Get(BEARER_BREDR_INTERFACE, "Connected")
-            )
-        except (dbus.exceptions.DBusException, KeyError):
-            bearer_bredr = None
+        # BZ-16a: Bearer.BREDR1 per-transport properties (experimental) — T1-8: gated on `bearer`.
+        bearer_bredr = None
+        if _compat.supports("bearer"):
+            bearer_bredr = {}
+            try:
+                bearer_bredr["paired"] = bool(
+                    self._props_iface.Get(BEARER_BREDR_INTERFACE, "Paired")
+                )
+                bearer_bredr["bonded"] = bool(
+                    self._props_iface.Get(BEARER_BREDR_INTERFACE, "Bonded")
+                )
+                bearer_bredr["connected"] = bool(
+                    self._props_iface.Get(BEARER_BREDR_INTERFACE, "Connected")
+                )
+            except (dbus.exceptions.DBusException, KeyError):
+                bearer_bredr = None
         info["bearer_bredr"] = bearer_bredr
 
         # Network (PAN) capability — additive key; never raises.

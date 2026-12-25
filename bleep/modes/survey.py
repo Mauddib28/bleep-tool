@@ -12,6 +12,7 @@ drains devices on a second adapter during the survey.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime
 import json
 import os
@@ -80,6 +81,35 @@ def _stop_health_monitor():
         stop_monitoring()
     except Exception:
         pass
+
+
+@contextlib.contextmanager
+def _survey_runtime_scope():
+    """Install survey's SIGINT/SIGTERM handler + BlueZ health monitor for the
+    duration of a run, restoring the previous handlers and stopping the monitor
+    on **every** exit (normal return, early return, or exception).
+
+    Mirrors the established BLEEP framework for long-running modes
+    (``modes/track.py``, ``modes/beacon_identification.py``, ``modes/flock_id.py``
+    all use try/finally; ``modes/debug_state.foreground_loop_handoff`` is the
+    context-manager precedent). survey previously hand-rolled this restore inline
+    at each return site and leaked handlers + a health-monitor thread on three
+    early ``return 2`` paths (F4). ``_sighandler`` only sets ``_stop`` — it drives
+    no D-Bus work — so it is safe on the loop thread (docs/mainloop_architecture.md).
+    Yields whether the health monitor actually started.
+    """
+    prev_sigint = signal.getsignal(signal.SIGINT)
+    prev_sigterm = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGINT, _sighandler)
+    signal.signal(signal.SIGTERM, _sighandler)
+    monitoring = _start_health_monitor()
+    try:
+        yield monitoring
+    finally:
+        signal.signal(signal.SIGINT, prev_sigint)
+        signal.signal(signal.SIGTERM, prev_sigterm)
+        if monitoring:
+            _stop_health_monitor()
 
 
 def _interruptible_sleep(seconds: float) -> None:
@@ -169,6 +199,8 @@ class DeviceSighting:
     # S0b+ — per-round advertisement snapshots (non-cumulative) + last signature
     payload_history: List[Dict[str, Any]] = field(default_factory=list)
     last_signature: Optional[str] = None
+    # HFP/HSP AT enrichment summary (populated by --hfp-enum; surfaced in format_objects)
+    hfp: Optional[Dict[str, Any]] = None
     _last_round_mfr: Dict[int, bytes] = field(default_factory=dict, repr=False)
     _last_round_svc: Dict[str, bytes] = field(default_factory=dict, repr=False)
 
@@ -560,7 +592,8 @@ class SurveyCensus:
 
     @staticmethod
     def format_simple(filtered: List[DeviceSighting]) -> List[str]:
-        return [s.mac for s in filtered]
+        from bleep.core import demo as _demo   # A-15: presentation-only mask (DB keeps real MAC)
+        return [_demo.mask(s.mac) for s in filtered]
 
     @staticmethod
     def _hex_encode_bytes(data: Dict) -> Dict[str, str]:
@@ -573,10 +606,11 @@ class SurveyCensus:
         *,
         full_payloads: bool = False,
     ) -> List[Dict[str, Any]]:
+        from bleep.core import demo as _demo   # A-15: presentation-only mask (DB keeps real MAC)
         out = []
         for s in filtered:
             obj: Dict[str, Any] = {
-                "address": s.mac,
+                "address": _demo.mask(s.mac),
                 "name": s.name,
                 "device_type": s.device_type,
                 "sightings": s.sighting_count,
@@ -614,6 +648,19 @@ class SurveyCensus:
                 obj["advmon_seen"] = True
             if s.advertising_flags:
                 obj["advertising_flags"] = s.advertising_flags.hex()
+            if s.hfp:
+                obj["hfp"] = s.hfp          # HFP/HSP AT enrichment summary (--hfp-enum)
+            # Flock Safety BLE identification (pure, post-collection). Attached
+            # only on a signature hit; omitted otherwise so existing survey
+            # consumers are unchanged. Covers the objects + grouped formats
+            # (simple is MAC-only). Provenance: bleep/analysis/flock_id_ORIGIN.md.
+            try:
+                from bleep.analysis.flock_id import identify as _flock_identify
+                _flock = _flock_identify(s)
+                if _flock:
+                    obj["flock"] = _flock
+            except Exception:  # noqa: BLE001 - identification must never break survey output
+                pass
             out.append(obj)
         return out
 
@@ -806,14 +853,22 @@ def _run_le_round(
     quiet: bool = True,
     *,
     variant: str = "passive",
+    adapter_name: Optional[str] = None,
 ) -> Dict[str, Dict]:
-    """Execute a single LE scan round (passive or naggy)."""
+    """Execute a single LE scan round (passive or naggy).
+
+    *adapter_name* selects the BlueZ controller (``hciN``); ``None`` keeps the default.
+    Previously the LE round ignored the adapter entirely, so ``survey``/``beacon-
+    identification``/``flock-id`` could not target a non-default controller for LE.
+    """
     if variant == "naggy":
         from bleep.ble_ops.le.scan import naggy_scan
-        result = naggy_scan(device=None, timeout=timeout, transport="le")
+        result = naggy_scan(device=None, timeout=timeout, transport="le",
+                            adapter_name=adapter_name)
     else:
         from bleep.ble_ops.le.scan import passive_scan
-        result = passive_scan(device=None, timeout=timeout, transport="le", quiet=quiet)
+        result = passive_scan(device=None, timeout=timeout, transport="le", quiet=quiet,
+                              adapter_name=adapter_name)
     return result if isinstance(result, dict) else {}
 
 
@@ -936,6 +991,18 @@ def _format_survey_output(census: "SurveyCensus", args: argparse.Namespace):
         min_sightings=args.min_sightings,
         exclude_cached=args.exclude_cached,
     )
+    # A-11: apply the active device filter (allow/block/ignore/proximity) so an
+    # ignored/filtered device is dropped from the census output as well as the DB.
+    from bleep.core import filters as _filters
+    _device_filter = _filters.get_active()
+    if not _device_filter.is_noop:
+        filtered = [
+            s for s in filtered
+            if _device_filter.allowed(
+                s.mac, uuids=s.uuids, manufacturer_data=s.manufacturer_data,
+                service_data=getattr(s, "service_data", None),
+            )
+        ]
     full_payloads = bool(getattr(args, "full_payloads", False))
     if args.out_format == "simple":
         formatted = census.format_simple(filtered)
@@ -986,6 +1053,69 @@ def _then_aoi_argv(
     return aoi_cmd
 
 
+# Session-level set of MACs already HFP-enriched, so `--sdp-enum once` holds ACROSS track cycles
+# (each track cycle runs a fresh survey.run with a new census, so this must not live on the census).
+_HFP_ENRICHED_SESSION: set = set()
+
+
+def _survey_hfp_enrich(census: "SurveyCensus", args: argparse.Namespace,
+                       adapter: Optional[str]) -> None:
+    """Post-discovery HFP/HSP AT enrichment for classic/dual sightings (opt-in, footprint-bounded).
+
+    Honours the ``--sdp-enum`` policy and the ``--hfp-enum`` intensity ladder (see
+    ``docs/at_enumeration.md``). Fully guarded — a failure here never affects the census/output.
+    - ``sdp-enum`` ∈ off | cached (only devices already in the DB) | once (query new devices once
+      per session) | always (every cycle); capped at ``--sdp-budget`` *new* queries per cycle.
+    - ``hfp-enum`` ∈ off | passive (SDP-only, no connect — default) | naggy | pokey | brute.
+    """
+    sdp_enum = (getattr(args, "sdp_enum", "once") or "once").lower()
+    hfp_enum = (getattr(args, "hfp_enum", "passive") or "passive").lower()
+    if hfp_enum == "off" or sdp_enum == "off":
+        return
+    budget = int(getattr(args, "sdp_budget", 8) or 8)
+    authorized = bool(getattr(args, "authorized", False))
+    try:
+        from bleep.ble_ops.classic.hfp_client import probe_ag
+        from bleep.core import observations as _obs
+    except Exception:  # noqa: BLE001
+        return
+    done = _HFP_ENRICHED_SESSION   # module-level so `once` holds ACROSS track cycles
+    used = 0
+    for s in list(getattr(census, "_sightings", {}).values()):
+        if getattr(s, "device_type", "unknown") not in ("classic", "dual"):
+            continue
+        mac = s.mac
+        if sdp_enum == "once" and mac in done:
+            continue
+        # cached: only enrich devices already known in the DB (no first-contact query).
+        is_known = False
+        try:
+            det = _obs.get_device_detail(mac)
+            is_known = bool(det and det.get("device"))
+        except Exception:  # noqa: BLE001
+            is_known = False
+        if sdp_enum == "cached" and not is_known:
+            continue
+        if sdp_enum in ("once", "always") and not is_known and used >= budget:
+            continue   # cap NEW-device queries per cycle
+        try:
+            rep = probe_ag(mac, variant=hfp_enum, authorized=authorized, adapter=adapter)
+            done.add(mac)
+            if not is_known:
+                used += 1
+            # F-2: surface a compact summary on the sighting (full record persisted to the DB).
+            if rep is not None and (rep.reachable or rep.slc or rep.channel is not None):
+                s.hfp = {
+                    "variant": rep.variant, "profile": rep.profile, "channel": rep.channel,
+                    "reachable": rep.reachable,
+                    "sdp_features": rep.slc.get("sdp_features") if isinstance(rep.slc, dict) else None,
+                    "ag_features": rep.slc.get("ag_features") if isinstance(rep.slc, dict) else None,
+                    "findings": rep.findings,
+                }
+        except Exception:  # noqa: BLE001 — enrichment must never break the cycle
+            continue
+
+
 def run(args: argparse.Namespace, output: OutputContext | None = None) -> int:
     """Execute survey with parsed args and optional OutputContext.
 
@@ -1022,427 +1152,421 @@ def run(args: argparse.Namespace, output: OutputContext | None = None) -> int:
     global _stop, _bluez_warning
     _stop = False
     _bluez_warning = None
-    prev_sigint = signal.getsignal(signal.SIGINT)
-    prev_sigterm = signal.getsignal(signal.SIGTERM)
-    signal.signal(signal.SIGINT, _sighandler)
-    signal.signal(signal.SIGTERM, _sighandler)
 
     persist_db = not args.no_db
-    monitoring = _start_health_monitor()
 
-    census = SurveyCensus()
+    with _survey_runtime_scope() as monitoring:
+        census = SurveyCensus()
 
-    if args.resume_db:
-        seeded = census.seed_from_db()
-        output.emit_progress(f"[survey] Resumed {seeded} device(s) from database")
+        if args.resume_db:
+            seeded = census.seed_from_db()
+            output.emit_progress(f"[survey] Resumed {seeded} device(s) from database")
 
-    from bleep.modes.survey_multi import parse_collectors, run_multi_collector
-    from bleep.modes.survey_enum import parse_enumerator
-    from bleep.core.preflight import require_adapter
+        from bleep.modes.survey_multi import parse_collectors, run_multi_collector
+        from bleep.modes.survey_enum import parse_enumerator
+        from bleep.core.preflight import require_adapter
 
-    duration = args.duration
-    round_time = args.round_time
-    transport = args.transport
-    collectors = parse_collectors(getattr(args, "collector", None))
-    try:
-        enumerator = parse_enumerator(getattr(args, "enumerator", None))
-    except ValueError as exc:
-        signal.signal(signal.SIGINT, prev_sigint)
-        signal.signal(signal.SIGTERM, prev_sigterm)
-        if monitoring:
-            _stop_health_monitor()
-        output.emit_progress(f"[survey] {exc}")
-        return 1
-
-    if enumerator and not collectors:
-        collectors = [(args.adapter, transport)]
-    listen_monitor = bool(getattr(args, "listen_monitor", False))
-    raw_listen_pats = getattr(args, "listen_patterns", None) or []
-    raw_listen_mfr = getattr(args, "listen_manufacturers", None) or []
-    raw_listen_str = getattr(args, "listen_mfr_strings", None) or []
-    if (raw_listen_pats or raw_listen_mfr or raw_listen_str) and not listen_monitor:
-        signal.signal(signal.SIGINT, prev_sigint)
-        signal.signal(signal.SIGTERM, prev_sigterm)
-        if monitoring:
-            _stop_health_monitor()
-        output.emit_progress(
-            "[survey] --listen-pattern / --listen-manufacturer / "
-            "--listen-mfr-string require --listen-monitor"
-        )
-        return 1
-    if raw_listen_pats or raw_listen_mfr or raw_listen_str:
-        from bleep.dbuslayer.adv_patterns import PatternError, parse_listen_extras
-
+        duration = args.duration
+        round_time = args.round_time
+        transport = args.transport
+        collectors = parse_collectors(getattr(args, "collector", None))
         try:
-            parse_listen_extras(
-                patterns=raw_listen_pats,
-                manufacturers=raw_listen_mfr,
-                mfr_strings=raw_listen_str,
-            )
-        except PatternError as exc:
-            signal.signal(signal.SIGINT, prev_sigint)
-            signal.signal(signal.SIGTERM, prev_sigterm)
-            if monitoring:
-                _stop_health_monitor()
-            output.emit_progress(f"[survey] listen extras: {exc}")
+            enumerator = parse_enumerator(getattr(args, "enumerator", None))
+        except ValueError as exc:
+            output.emit_progress(f"[survey] {exc}")
             return 1
-    if listen_monitor:
-        listen_targets = collectors if collectors else [(args.adapter, transport)]
-        if all(t == "bredr" for _name, t in listen_targets):
-            signal.signal(signal.SIGINT, prev_sigint)
-            signal.signal(signal.SIGTERM, prev_sigterm)
-            if monitoring:
-                _stop_health_monitor()
+
+        if enumerator and not collectors:
+            collectors = [(args.adapter, transport)]
+        # --presence (and --presence-alert) imply --listen-monitor (presence rides the AdvMonitor overlay).
+        listen_monitor = bool(getattr(args, "listen_monitor", False)
+                              or getattr(args, "presence", False)
+                              or getattr(args, "presence_alert", False))
+        raw_listen_pats = getattr(args, "listen_patterns", None) or []
+        raw_listen_mfr = getattr(args, "listen_manufacturers", None) or []
+        raw_listen_str = getattr(args, "listen_mfr_strings", None) or []
+        if (raw_listen_pats or raw_listen_mfr or raw_listen_str) and not listen_monitor:
             output.emit_progress(
-                "[survey] --listen-monitor is LE-only; use --transport le|both "
-                "or a --collector with le|both"
+                "[survey] --listen-pattern / --listen-manufacturer / "
+                "--listen-mfr-string require --listen-monitor"
             )
             return 1
-    if listen_monitor and not collectors:
-        collectors = [(args.adapter, transport)]
-    if enumerator:
-        enum_name, _enum_mode = enumerator
-        collector_names = {name for name, _t in collectors}
-        if enum_name in collector_names:
-            signal.signal(signal.SIGINT, prev_sigint)
-            signal.signal(signal.SIGTERM, prev_sigterm)
-            if monitoring:
-                _stop_health_monitor()
-            output.emit_progress(
-                f"[survey] enumerator {enum_name} must be distinct from collectors "
-                f"({', '.join(sorted(collector_names))})"
-            )
-            return 1
-        if not require_adapter(enum_name):
-            signal.signal(signal.SIGINT, prev_sigint)
-            signal.signal(signal.SIGTERM, prev_sigterm)
-            if monitoring:
-                _stop_health_monitor()
-            return 1
-        for name, _t in collectors:
-            if not require_adapter(name):
-                signal.signal(signal.SIGINT, prev_sigint)
-                signal.signal(signal.SIGTERM, prev_sigterm)
-                if monitoring:
-                    _stop_health_monitor()
+        if raw_listen_pats or raw_listen_mfr or raw_listen_str:
+            from bleep.dbuslayer.adv_patterns import PatternError, parse_listen_extras
+
+            try:
+                parse_listen_extras(
+                    patterns=raw_listen_pats,
+                    manufacturers=raw_listen_mfr,
+                    mfr_strings=raw_listen_str,
+                )
+            except PatternError as exc:
+                output.emit_progress(f"[survey] listen extras: {exc}")
                 return 1
+        if listen_monitor:
+            listen_targets = collectors if collectors else [(args.adapter, transport)]
+            if all(t == "bredr" for _name, t in listen_targets):
+                output.emit_progress(
+                    "[survey] --listen-monitor is LE-only; use --transport le|both "
+                    "or a --collector with le|both"
+                )
+                return 1
+        if listen_monitor and not collectors:
+            collectors = [(args.adapter, transport)]
+        if enumerator:
+            enum_name, _enum_mode = enumerator
+            collector_names = {name for name, _t in collectors}
+            if enum_name in collector_names:
+                output.emit_progress(
+                    f"[survey] enumerator {enum_name} must be distinct from collectors "
+                    f"({', '.join(sorted(collector_names))})"
+                )
+                return 1
+            if not require_adapter(enum_name):
+                return 1
+            for name, _t in collectors:
+                if not require_adapter(name):
+                    return 1
 
-    adaptive = args.adaptive
-    adaptive_min = args.adaptive_min
-    adaptive_max = args.adaptive_max
-    dynamic_rt = round_time
+        adaptive = args.adaptive
+        adaptive_min = args.adaptive_min
+        adaptive_max = args.adaptive_max
+        dynamic_rt = round_time
 
-    if collectors:
-        mode_label = (
-            f"duration={duration}s, round_time={round_time}s, "
-            f"antennas={len(collectors)}"
-        )
-    else:
-        mode_label = (
-            f"duration={duration}s, round_time={round_time}s, transport={transport}"
-        )
-        if adaptive:
-            mode_label += f", adaptive=[{adaptive_min}s\u2013{adaptive_max}s]"
-    # --no-mainloop: refuse the combinations it would silently break, then warn
-    # about the rest.  Must run before run_multi_collector, which acquires the
-    # loop.  See docs/todo_tracker.md B.19-B.23 (accepted policies).
-    stall_rounds = getattr(args, "stall_rounds", None)
-    if stall_rounds is not None and stall_rounds < 0:
-        print_and_log(
-            "[-] --stall-rounds must be >= 0 (0 = never re-arm)", LOG__USER
-        )
-        return 2
-
-    # Bound live enumeration device objects (default 10, see device_pool).
-    from bleep.dbuslayer.device_pool import apply_capacity
-
-    pool_ok, pool_msg = apply_capacity(getattr(args, "max_enum_devices", None))
-    if pool_msg:
-        print_and_log(pool_msg, LOG__USER)
-    if not pool_ok:
-        return 2
-
-    if getattr(args, "no_mainloop", False):
-        from bleep.dbuslayer.loop_service import (
-            suppress_mainloop,
-            warn_mainloop_suppressed,
-        )
-
-        conflicts = []
-        if getattr(args, "listen_monitor", False):
-            conflicts.append(
-                "--listen-monitor (AdvMonitor would register but never receive "
-                "Activate/DeviceFound/Release)"
+        if collectors:
+            mode_label = (
+                f"duration={duration}s, round_time={round_time}s, "
+                f"antennas={len(collectors)}"
             )
-        if getattr(args, "variant", None) == "pair" or getattr(
-            args, "enumerator_mode", None
-        ) == "pair":
-            conflicts.append(
-                "pair mode (the pairing agent could not answer RequestPasskey/"
-                "RequestConfirmation)"
+        else:
+            mode_label = (
+                f"duration={duration}s, round_time={round_time}s, transport={transport}"
             )
-        if conflicts:
+            if adaptive:
+                mode_label += f", adaptive=[{adaptive_min}s\u2013{adaptive_max}s]"
+        # --no-mainloop: refuse the combinations it would silently break, then warn
+        # about the rest.  Must run before run_multi_collector, which acquires the
+        # loop.  See docs/todo_tracker.md B.19-B.23 (accepted policies).
+        stall_rounds = getattr(args, "stall_rounds", None)
+        if stall_rounds is not None and stall_rounds < 0:
             print_and_log(
-                "[-] --no-mainloop cannot be combined with:", LOG__USER
-            )
-            for conflict in conflicts:
-                print_and_log(f"[-]   - {conflict}", LOG__USER)
-            print_and_log(
-                "[-] Drop --no-mainloop, or drop the conflicting option.",
-                LOG__USER,
+                "[-] --stall-rounds must be >= 0 (0 = never re-arm)", LOG__USER
             )
             return 2
 
-        suppress_mainloop(True)
-        warn_mainloop_suppressed()
+        # Bound live enumeration device objects (default 10, see device_pool).
+        from bleep.dbuslayer.device_pool import apply_capacity
 
-    output.emit_progress(f"[survey] Starting: {mode_label}")
+        pool_ok, pool_msg = apply_capacity(getattr(args, "max_enum_devices", None))
+        if pool_msg:
+            print_and_log(pool_msg, LOG__USER)
+        if not pool_ok:
+            return 2
 
-    round_num = 0
-    elapsed = 0.0
-    prev_count = census.device_count
-    t_start = time.monotonic()
-
-    # Multi-antenna path (D2): concurrent per-adapter collection on the shared
-    # main-loop.  Fills the same census, then falls through to the shared
-    # persist/format/write tail below (the single-adapter loop is skipped).
-    if collectors:
-        round_num, elapsed = run_multi_collector(
-            census, collectors, args, output, persist_db, enumerator=enumerator
-        )
-
-    # SR-G1: periodic census checkpointing (0 = disabled).
-    checkpoint_interval = getattr(args, "checkpoint_interval", 0) or 0
-    last_checkpoint = t_start
-
-    # Adapter-drop resilience: a round that cannot scan because the controller
-    # went not-ready must neither crash the run nor busy-loop.  Track skipped
-    # rounds for the final summary and bound in-run recovery attempts so a hard
-    # rfkill/hardware fault cannot loop forever.
-    auto_recover = getattr(args, "auto_recover", False)
-    skipped_rounds = 0
-    recovery_attempts = 0
-    _MAX_RECOVERY_ATTEMPTS = 3
-
-    while elapsed < duration and not _stop and not collectors:
-        round_num += 1
-
-        if _bluez_warning:
-            output.emit_progress(f"[survey] WARNING: {_bluez_warning}")
-            _bluez_warning = None
-
-        productive = False
-        round_error: Optional[BLEEPError] = None
-        scan_quiet = True
-
-        if transport in ("le", "both"):
-            remaining = duration - elapsed
-            rt = min(dynamic_rt, max(1, int(remaining)))
-            try:
-                census.merge_le_results(
-                    _run_le_round(
-                        rt,
-                        quiet=scan_quiet,
-                        variant=getattr(args, "variant", "passive") or "passive",
-                    ),
-                    round_num=round_num,
-                )
-                productive = True
-            except BLEEPError as exc:
-                round_error = exc
-            elapsed = time.monotonic() - t_start
-            if _stop:
-                break
-
-        if transport in ("bredr", "both") and elapsed < duration and not _stop:
-            remaining = duration - elapsed
-            rt = min(dynamic_rt, max(1, int(remaining)))
-            try:
-                census.merge_classic_results(
-                    _run_classic_round(
-                        rt, adapter_name=args.adapter, persist_db=persist_db,
-                    ),
-                    round_num=round_num,
-                )
-                productive = True
-            except BLEEPError as exc:
-                round_error = exc
-            elapsed = time.monotonic() - t_start
-
-        # A non-productive round means every attempted transport raised (the
-        # adapter is not ready).  Surface it, optionally attempt recovery, then
-        # pace the loop so we neither spin (100% CPU) nor spam warnings.
-        if not productive and not _stop:
-            skipped_rounds += 1
-            detail = f" ({round_error})" if round_error is not None else ""
-            output.emit_progress(
-                f"[survey] WARNING: adapter not ready — skipped round "
-                f"{round_num}{detail}"
+        if getattr(args, "no_mainloop", False):
+            from bleep.dbuslayer.loop_service import (
+                suppress_mainloop,
+                warn_mainloop_suppressed,
             )
 
-            if auto_recover and recovery_attempts < _MAX_RECOVERY_ATTEMPTS:
-                recovery_attempts += 1
-                output.emit_progress(
-                    f"[survey] Attempting adapter recovery "
-                    f"({recovery_attempts}/{_MAX_RECOVERY_ATTEMPTS})\u2026"
+            conflicts = []
+            # Use the *derived* listen_monitor (line ~1160): --presence / --presence-alert
+            # imply the AdvMonitor overlay too, so the raw --listen-monitor flag under-reports
+            # the conflict and let --no-mainloop --presence slip through to register an overlay
+            # the suppressed loop can never service.
+            if listen_monitor:
+                conflicts.append(
+                    "--listen-monitor / --presence / --presence-alert (the AdvMonitor "
+                    "overlay would register but never receive Activate/DeviceFound/Release)"
                 )
-                if _attempt_adapter_recovery(args.adapter):
-                    output.emit_progress("[survey] Adapter recovered — resuming")
-                    recovery_attempts = 0
-                    elapsed = time.monotonic() - t_start
-                    continue
+            # The real pair pathway is --enumerator hciN:pair (parsed into enumerator[1]);
+            # args.enumerator_mode is never set and --variant has no 'pair' choice, so the
+            # former guard here was dead. enumerator:pair calls session.pair_device(), which
+            # needs the loop's pairing agent — refuse it under --no-mainloop.
+            if getattr(args, "variant", None) == "pair" or (
+                enumerator and enumerator[1] == "pair"
+            ):
+                conflicts.append(
+                    "pair mode (the pairing agent could not answer RequestPasskey/"
+                    "RequestConfirmation)"
+                )
+            if conflicts:
+                print_and_log(
+                    "[-] --no-mainloop cannot be combined with:", LOG__USER
+                )
+                for conflict in conflicts:
+                    print_and_log(f"[-]   - {conflict}", LOG__USER)
+                print_and_log(
+                    "[-] Drop --no-mainloop, or drop the conflicting option.",
+                    LOG__USER,
+                )
+                return 2
 
-            remaining = duration - elapsed
-            if remaining > 0:
-                _interruptible_sleep(max(1, min(dynamic_rt, int(remaining))))
-                elapsed = time.monotonic() - t_start
-        elif productive:
-            recovery_attempts = 0
+            suppress_mainloop(True)
+            warn_mainloop_suppressed()
 
-        if adaptive:
-            new_devices = census.device_count - prev_count
-            prev_count = census.device_count
-            if new_devices == 0:
-                dynamic_rt = max(adaptive_min, dynamic_rt // 2)
-            elif new_devices >= 3:
-                dynamic_rt = min(adaptive_max, dynamic_rt + 10)
+        output.emit_progress(f"[survey] Starting: {mode_label}")
 
-        if args.live:
-            s = census.summary()
-            if not productive:
-                health = " | BlueZ: adapter not ready"
-            elif monitoring:
-                health = " | BlueZ: OK"
-            else:
-                health = ""
-            rt_label = f" | rt={dynamic_rt}s" if adaptive else ""
-            output.emit_progress(
-                f"[survey] round {round_num} | {s['total']} devices "
-                f"({s['le']} LE, {s['classic']} Classic, {s['dual']} Dual) | "
-                f"elapsed {int(elapsed)}s/{duration}s{rt_label}{health}"
+        round_num = 0
+        elapsed = 0.0
+        prev_count = census.device_count
+        t_start = time.monotonic()
+
+        # Multi-antenna path (D2): concurrent per-adapter collection on the shared
+        # main-loop.  Fills the same census, then falls through to the shared
+        # persist/format/write tail below (the single-adapter loop is skipped).
+        if collectors:
+            round_num, elapsed = run_multi_collector(
+                census, collectors, args, output, persist_db, enumerator=enumerator
             )
 
-        if checkpoint_interval and args.output:
-            now = time.monotonic()
-            if now - last_checkpoint >= checkpoint_interval:
-                _write_survey_checkpoint(census, args, output)
-                last_checkpoint = now
+        # SR-G1: periodic census checkpointing (0 = disabled).
+        checkpoint_interval = getattr(args, "checkpoint_interval", 0) or 0
+        last_checkpoint = t_start
 
-    # Restore original signal handlers and stop health monitoring
-    signal.signal(signal.SIGINT, prev_sigint)
-    signal.signal(signal.SIGTERM, prev_sigterm)
-    if monitoring:
-        _stop_health_monitor()
+        # Adapter-drop resilience: a round that cannot scan because the controller
+        # went not-ready must neither crash the run nor busy-loop.  Track skipped
+        # rounds for the final summary and bound in-run recovery attempts so a hard
+        # rfkill/hardware fault cannot loop forever.
+        auto_recover = getattr(args, "auto_recover", False)
+        skipped_rounds = 0
+        recovery_attempts = 0
+        _MAX_RECOVERY_ATTEMPTS = 3
 
-    # P2-B9: Persist survey-specific metadata to DB
-    if persist_db:
-        try:
-            from bleep.core import observations as _obs
-            for sighting in census._sightings.values():
-                extras: Dict[str, Any] = {}
-                if sighting.sighting_count > 0:
-                    extras["sighting_count"] = sighting.sighting_count
-                if sighting.fingerprint_changed:
-                    extras["fingerprint_changed"] = True
-                if sighting.uuids:
-                    extras["uuids"] = sorted(sighting.uuids)
-                if sighting.seen_by:
-                    extras["seen_by"] = sorted(sighting.seen_by)
-                if extras:
-                    _obs.upsert_device(sighting.mac, **extras)
-        except Exception as db_exc:
-            print_and_log(f"[survey] DB metadata persistence warning: {db_exc}", LOG__DEBUG)
+        while elapsed < duration and not _stop and not collectors:
+            round_num += 1
 
-    # Filter + format (shared with the SR-G1 checkpoint path)
-    formatted, filtered = _format_survey_output(census, args)
+            if _bluez_warning:
+                output.emit_progress(f"[survey] WARNING: {_bluez_warning}")
+                _bluez_warning = None
 
-    json_str = json.dumps(formatted, indent=2, ensure_ascii=False)
+            productive = False
+            round_error: Optional[BLEEPError] = None
+            scan_quiet = True
 
-    # Write output
-    if args.output:
-        with open(args.output, "w", encoding="utf-8") as f:
-            f.write(json_str + "\n")
-        output.emit_progress(f"[survey] Output written to {args.output}")
-        # Collection health goes to a sidecar, not into the census: the objects
-        # /grouped/simple payloads are top-level *lists* consumed by
-        # ``bleep aoi scan``, so adding a metadata wrapper would be a breaking
-        # schema change. Written whenever collectors ran, so its absence is not
-        # ambiguous. See docs/survey_mode.md.
-        health = getattr(census, "collection_health", None)
-        if health:
-            try:
-                with open(f"{args.output}.health.json", "w", encoding="utf-8") as f:
-                    f.write(json.dumps(health, indent=2) + "\n")
-                if health.get("degraded"):
-                    output.emit_progress(
-                        f"[survey] DEGRADED COVERAGE recorded in "
-                        f"{args.output}.health.json"
+            if transport in ("le", "both"):
+                remaining = duration - elapsed
+                rt = min(dynamic_rt, max(1, int(remaining)))
+                try:
+                    census.merge_le_results(
+                        _run_le_round(
+                            rt,
+                            quiet=scan_quiet,
+                            variant=getattr(args, "variant", "passive") or "passive",
+                            adapter_name=getattr(args, "adapter", None),
+                        ),
+                        round_num=round_num,
                     )
-            except Exception as exc:  # pragma: no cover - defensive
-                print_and_log(f"[survey] health sidecar failed: {exc}", LOG__DEBUG)
-        # SR-G1: the complete census is now on disk; drop any stale checkpoint.
+                    productive = True
+                except BLEEPError as exc:
+                    round_error = exc
+                elapsed = time.monotonic() - t_start
+                if _stop:
+                    break
+
+            if transport in ("bredr", "both") and elapsed < duration and not _stop:
+                remaining = duration - elapsed
+                rt = min(dynamic_rt, max(1, int(remaining)))
+                try:
+                    census.merge_classic_results(
+                        _run_classic_round(
+                            rt, adapter_name=args.adapter, persist_db=persist_db,
+                        ),
+                        round_num=round_num,
+                    )
+                    productive = True
+                except BLEEPError as exc:
+                    round_error = exc
+                elapsed = time.monotonic() - t_start
+
+            # A non-productive round means every attempted transport raised (the
+            # adapter is not ready).  Surface it, optionally attempt recovery, then
+            # pace the loop so we neither spin (100% CPU) nor spam warnings.
+            if not productive and not _stop:
+                skipped_rounds += 1
+                detail = f" ({round_error})" if round_error is not None else ""
+                output.emit_progress(
+                    f"[survey] WARNING: adapter not ready — skipped round "
+                    f"{round_num}{detail}"
+                )
+
+                if auto_recover and recovery_attempts < _MAX_RECOVERY_ATTEMPTS:
+                    recovery_attempts += 1
+                    output.emit_progress(
+                        f"[survey] Attempting adapter recovery "
+                        f"({recovery_attempts}/{_MAX_RECOVERY_ATTEMPTS})\u2026"
+                    )
+                    if _attempt_adapter_recovery(args.adapter):
+                        output.emit_progress("[survey] Adapter recovered — resuming")
+                        recovery_attempts = 0
+                        elapsed = time.monotonic() - t_start
+                        continue
+
+                remaining = duration - elapsed
+                if remaining > 0:
+                    _interruptible_sleep(max(1, min(dynamic_rt, int(remaining))))
+                    elapsed = time.monotonic() - t_start
+            elif productive:
+                recovery_attempts = 0
+
+            if adaptive:
+                new_devices = census.device_count - prev_count
+                prev_count = census.device_count
+                if new_devices == 0:
+                    dynamic_rt = max(adaptive_min, dynamic_rt // 2)
+                elif new_devices >= 3:
+                    dynamic_rt = min(adaptive_max, dynamic_rt + 10)
+
+            if args.live:
+                s = census.summary()
+                if not productive:
+                    health = " | BlueZ: adapter not ready"
+                elif monitoring:
+                    health = " | BlueZ: OK"
+                else:
+                    health = ""
+                rt_label = f" | rt={dynamic_rt}s" if adaptive else ""
+                output.emit_progress(
+                    f"[survey] round {round_num} | {s['total']} devices "
+                    f"({s['le']} LE, {s['classic']} Classic, {s['dual']} Dual) | "
+                    f"elapsed {int(elapsed)}s/{duration}s{rt_label}{health}"
+                )
+
+            if checkpoint_interval and args.output:
+                now = time.monotonic()
+                if now - last_checkpoint >= checkpoint_interval:
+                    _write_survey_checkpoint(census, args, output)
+                    last_checkpoint = now
+
+
+        # P2-B9: Persist survey-specific metadata to DB
+        if persist_db:
+            try:
+                from bleep.core import observations as _obs
+                for sighting in census._sightings.values():
+                    extras: Dict[str, Any] = {}
+                    if sighting.sighting_count > 0:
+                        extras["sighting_count"] = sighting.sighting_count
+                    if sighting.fingerprint_changed:
+                        extras["fingerprint_changed"] = True
+                    if sighting.uuids:
+                        extras["uuids"] = sorted(sighting.uuids)
+                    if sighting.seen_by:
+                        extras["seen_by"] = sorted(sighting.seen_by)
+                    if extras:
+                        _obs.upsert_device(sighting.mac, **extras)
+            except Exception as db_exc:
+                print_and_log(f"[survey] DB metadata persistence warning: {db_exc}", LOG__DEBUG)
+
+        # HFP/HSP AT enrichment for classic/dual devices (opt-in; passive=SDP-only by default).
+        # Guarded + footprint-bounded; runs post-discovery so it never perturbs the census merge.
         try:
-            partial = f"{args.output}.partial"
-            if os.path.exists(partial):
-                os.remove(partial)
-        except OSError:
-            pass
-    elif output.is_json:
-        output.emit_result(formatted)
-    else:
-        print(json_str)
+            _survey_hfp_enrich(census, args, getattr(args, "adapter", None))
+        except Exception as _hfp_exc:  # noqa: BLE001
+            print_and_log(f"[survey] HFP enrichment skipped: {_hfp_exc}", LOG__DEBUG)
 
-    # Final summary
-    s = census.summary()
-    excluded = census.device_count - len(filtered)
-    output.emit_progress(
-        f"[survey] Complete: {s['total']} unique devices in {round_num} round(s) "
-        f"over {int(elapsed)}s"
-    )
-    filters_desc = []
-    if args.exclude_cached:
-        filters_desc.append("exclude_cached")
-    if args.min_rssi is not None:
-        filters_desc.append(f"min_rssi={args.min_rssi}")
-    if args.min_sightings > 1:
-        filters_desc.append(f"min_sightings={args.min_sightings}")
-    if excluded and not filters_desc:
-        filters_desc.append(f"min_sightings={args.min_sightings}")
-    filter_note = f" (filtered out {excluded}: {', '.join(filters_desc)})" if excluded else ""
-    output.emit_progress(f"[survey] Output: {len(filtered)} devices written{filter_note}")
+        # Filter + format (shared with the SR-G1 checkpoint path)
+        formatted, filtered = _format_survey_output(census, args)
 
-    if skipped_rounds:
+        # A-17: evaluate the active recognizer over the final (filtered) sightings
+        # and fire alerts. Dedup is per-MAC for the session via the shared active
+        # recognizer, so a device seen across many track cycles alerts only once.
+        from bleep.analysis import recognition as _recognition
+        _rec = _recognition.get_active()
+        if not _rec.is_noop:
+            for _sighting in filtered:
+                _rec.process(_sighting, output)
+
+        json_str = json.dumps(formatted, indent=2, ensure_ascii=False)
+
+        # Write output
+        if args.output:
+            with open(args.output, "w", encoding="utf-8") as f:
+                f.write(json_str + "\n")
+            output.emit_progress(f"[survey] Output written to {args.output}")
+            # Collection health goes to a sidecar, not into the census: the objects
+            # /grouped/simple payloads are top-level *lists* consumed by
+            # ``bleep aoi scan``, so adding a metadata wrapper would be a breaking
+            # schema change. Written whenever collectors ran, so its absence is not
+            # ambiguous. See docs/survey_mode.md.
+            health = getattr(census, "collection_health", None)
+            if health:
+                try:
+                    with open(f"{args.output}.health.json", "w", encoding="utf-8") as f:
+                        f.write(json.dumps(health, indent=2) + "\n")
+                    if health.get("degraded"):
+                        output.emit_progress(
+                            f"[survey] DEGRADED COVERAGE recorded in "
+                            f"{args.output}.health.json"
+                        )
+                except Exception as exc:  # pragma: no cover - defensive
+                    print_and_log(f"[survey] health sidecar failed: {exc}", LOG__DEBUG)
+            # SR-G1: the complete census is now on disk; drop any stale checkpoint.
+            try:
+                partial = f"{args.output}.partial"
+                if os.path.exists(partial):
+                    os.remove(partial)
+            except OSError:
+                pass
+        elif output.is_json:
+            output.emit_result(formatted)
+        else:
+            # PL-1b: terminal result display is logged too (json mode uses emit_result
+            # above; file output is handled in the first branch). set_output_mode is
+            # already applied, so print_and_log prints to stdout here and logs it.
+            print_and_log(json_str, LOG__USER)
+
+        # Final summary
+        s = census.summary()
+        excluded = census.device_count - len(filtered)
         output.emit_progress(
-            f"[survey] WARNING: {skipped_rounds}/{round_num} round(s) skipped — "
-            f"the Bluetooth adapter was not ready. Output reflects only data "
-            f"collected while the adapter was up."
+            f"[survey] Complete: {s['total']} unique devices in {round_num} round(s) "
+            f"over {int(elapsed)}s"
         )
-        output.emit_progress(
-            "[survey]   Fix: keep the controller powered — 'rfkill unblock "
-            "bluetooth', set 'AutoEnable=true' in /etc/bluetooth/main.conf, "
-            "check 'dmesg' for controller resets, or re-run with --auto-recover."
-        )
+        filters_desc = []
+        if args.exclude_cached:
+            filters_desc.append("exclude_cached")
+        if args.min_rssi is not None:
+            filters_desc.append(f"min_rssi={args.min_rssi}")
+        if args.min_sightings > 1:
+            filters_desc.append(f"min_sightings={args.min_sightings}")
+        if excluded and not filters_desc:
+            filters_desc.append(f"min_sightings={args.min_sightings}")
+        filter_note = f" (filtered out {excluded}: {', '.join(filters_desc)})" if excluded else ""
+        output.emit_progress(f"[survey] Output: {len(filtered)} devices written{filter_note}")
 
-    if args.then_aoi:
-        if not args.output:
-            output.emit_progress("[survey] --then-aoi requires -o/--output to specify a file")
-            return 1
-        if not filtered:
-            output.emit_progress("[survey] --then-aoi: no devices to scan, skipping AoI")
-            return 0
-        aoi_adapter = enumerator[0] if enumerator else getattr(args, "adapter", None)
-        aoi_cmd = _then_aoi_argv(args.output, output, adapter=aoi_adapter)
-        output.emit_progress(f"[survey] Launching: {' '.join(aoi_cmd)}")
-        import subprocess as _sp
-        result = _sp.run(
-            aoi_cmd,
-            stdin=sys.stdin,
-            stdout=sys.stdout,
-            stderr=sys.stderr,
-        )
-        return result.returncode
+        if skipped_rounds:
+            output.emit_progress(
+                f"[survey] WARNING: {skipped_rounds}/{round_num} round(s) skipped — "
+                f"the Bluetooth adapter was not ready. Output reflects only data "
+                f"collected while the adapter was up."
+            )
+            output.emit_progress(
+                "[survey]   Fix: keep the controller powered — 'rfkill unblock "
+                "bluetooth', set 'AutoEnable=true' in /etc/bluetooth/main.conf, "
+                "check 'dmesg' for controller resets, or re-run with --auto-recover."
+            )
 
-    return 0
+        if args.then_aoi:
+            if not args.output:
+                output.emit_progress("[survey] --then-aoi requires -o/--output to specify a file")
+                return 1
+            if not filtered:
+                output.emit_progress("[survey] --then-aoi: no devices to scan, skipping AoI")
+                return 0
+            aoi_adapter = enumerator[0] if enumerator else getattr(args, "adapter", None)
+            aoi_cmd = _then_aoi_argv(args.output, output, adapter=aoi_adapter)
+            output.emit_progress(f"[survey] Launching: {' '.join(aoi_cmd)}")
+            import subprocess as _sp
+            result = _sp.run(
+                aoi_cmd,
+                stdin=sys.stdin,
+                stdout=sys.stdout,
+                stderr=sys.stderr,
+            )
+            return result.returncode
+
+        return 0
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -13,9 +13,9 @@ Architecture
 * **LEAdvertisingManager** — thin wrapper that discovers the manager interface
   on the adapter and exposes ``register``/``unregister``/capability queries.
 
-Reference: ``workDir/BlueZDocs/org.bluez.LEAdvertisement.rst``,
-``workDir/BlueZDocs/org.bluez.LEAdvertisingManager.rst``,
-``workDir/BlueZScripts/example-advertisement``.
+Reference: ``BlueZDocs/org.bluez.LEAdvertisement.rst``,
+``BlueZDocs/org.bluez.LEAdvertisingManager.rst``,
+``BlueZScripts/example-advertisement``.
 """
 
 from __future__ import annotations
@@ -266,6 +266,12 @@ class LEAdvertisingManager:
 
     def register(self, adv: LEAdvertisement, options: Optional[Dict] = None) -> bool:
         """Register *adv* with bluetoothd.  Returns True on success."""
+        from bleep.core import compat
+        compat.warn_if_unsupported(
+            "le_advertising",
+            "LEAdvertisingManager.RegisterAdvertisement",
+            adapter=self.adapter_path,
+        )
         return call_async_await(
             self._mgr_iface.RegisterAdvertisement,
             adv.get_path(),

@@ -1,0 +1,34 @@
+{
+  "name": "samsung-sm-g891a",
+  "source": "live sdptool browse + media-enum + active-stream SEP capture 2026-12-19 (SAMSUNG-SM-G891A, E4:FA:ED:83:D8:47, hci1). A2DP codec SEPs captured via BlueZ MediaEndpoint1 while the phone streamed to a BLEEP/BlueALSA A2DP sink (Option C). Expected identity values are persona placeholders, not real PII.",
+  "role": "a2dp_source",
+  "advertised_profiles": ["A2DP Source", "AVRCP Target", "AVRCP Controller", "HSP Audio Gateway", "HFP Audio Gateway"],
+  "a2dp": {
+    "role": "source",
+    "profile_version": "0x0103",
+    "avdtp_psm": 25,
+    "endpoints": [
+      {"sep": "sep8", "codec": "SBC", "codec_id": 0, "vendor_id": null, "vendor": null, "capabilities": [47, 255, 2, 53], "captured": true},
+      {"sep": "sep9", "codec": "AAC", "codec_id": 2, "vendor_id": null, "vendor": null, "capabilities": [128, 1, 4, 4, 226, 0], "captured": true},
+      {"sep": "sep10", "codec": "aptX", "codec_id": "0x0001", "vendor_id": "0x0000004F", "vendor": "APT Ltd / Qualcomm", "capabilities": [79, 0, 0, 0, 1, 0, 34], "captured": true},
+      {"sep": "sep12", "codec": "LDAC", "codec_id": "0x00AA", "vendor_id": "0x0000012D", "vendor": "Sony", "capabilities": [45, 1, 0, 0, 170, 0, 60, 3], "captured": true},
+      {"sep": "sep13", "codec": "Samsung vendor", "codec_id": "0x0102", "vendor_id": "0x00000075", "vendor": "Samsung Electronics", "capabilities": [117, 0, 0, 0, 2, 1, 34], "captured": true},
+      {"sep": "sep14", "codec": "Samsung vendor", "codec_id": "0x0103", "vendor_id": "0x00000075", "vendor": "Samsung Electronics", "capabilities": [117, 0, 0, 0, 3, 1, 40], "captured": true}
+    ],
+    "endpoints_captured": true,
+    "endpoints_note": "Captured 2026-12-19 via BlueZ MediaEndpoint1 while the phone (source) streamed to a BLEEP/BlueALSA A2DP sink on hci1. The SM-G891A offers a richer codec set than a baseline 2017 handset: SBC+AAC plus aptX (0x004F/0x0001), LDAC (0x012D/0x00AA), and two Samsung vendor codecs (0x0075/0x0102, 0x0075/0x0103 — Samsung Scalable/HD family).",
+    "negotiated_transport": {"codec": "SBC", "configuration": [33, 21, 2, 53], "state": "active", "direction": "phone(source) -> host(sink)", "note": "SBC negotiated because the host sink (BlueALSA) advertised only SBC; the phone offers the higher codecs listed above."}
+  },
+  "avrcp": {
+    "target": true,
+    "controller": true,
+    "profile_version": "0x0104",
+    "avctp_psm": 23,
+    "player": {
+      "present": null,
+      "note": "AVRCP player/metadata not captured (requires an active AVRCP session + media playback). TrackMetadata would be user content (PII) and is intentionally never captured; field presence only."
+    }
+  },
+  "class_of_device": "0x5A020C",
+  "notes": "Reference ground truth for the myrmecocystus A2DP/media honeypot surface (myrmecocystus media). Codec endpoints fully captured 2026-12-19 (Option C active-stream capture). No PII."
+}

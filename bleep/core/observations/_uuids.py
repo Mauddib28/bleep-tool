@@ -17,6 +17,7 @@ from __future__ import annotations
 from typing import Any, Dict, List, Optional
 
 from ._connection import _db_cursor
+from bleep.core.log import print_and_log, LOG__DEBUG
 
 # BT SIG base UUID suffix used to expand 16/32-bit UUIDs to canonical 128-bit.
 _BT_BASE_SUFFIX = "-0000-1000-8000-00805F9B34FB"
@@ -95,7 +96,9 @@ def get_observed_uuid_catalogue(
     with _db_cursor() as cur:
         try:
             rows = cur.execute(_CATALOGUE_UNION_SQL).fetchall()
-        except Exception:  # noqa: BLE001 - missing tables on very old DBs
+        except Exception as exc:  # noqa: BLE001 - missing tables on very old DBs
+            # T-DBUS-1: distinguish "no observed UUIDs" from a query error.
+            print_and_log(f"[observations] get_observed_uuid_catalogue query failed ({exc})", LOG__DEBUG)
             return []
         for row in rows:
             u = _canonical_uuid(row["uuid"]) if row["uuid"] else None

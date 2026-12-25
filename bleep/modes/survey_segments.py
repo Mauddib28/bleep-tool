@@ -368,7 +368,9 @@ def run_segmented(
                         f"[survey] merged health sidecar failed: {exc}", LOG__DEBUG
                     )
         else:
-            print(payload)
+            # PL-1b: log the merged result display (the --output file path and the
+            # json-mode path are handled in the branches above).
+            print_and_log(payload, LOG__USER)
 
         if scratch:
             shutil.rmtree(scratch, ignore_errors=True)
